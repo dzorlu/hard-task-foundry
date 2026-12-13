@@ -757,10 +757,11 @@ def main() -> None:
     subprocess.run(["quarto", "render", "index.qmd"], cwd=str(BLOG_REPO), check=True)
     subprocess.run(["quarto", "render", "drafts.qmd"], cwd=str(BLOG_REPO), check=True)
 
-    # Ensure explorer.html is copied into _site/posts/hard-task-foundry/explorer.html
-    site_exp = BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "explorer.html"
-    site_exp.parent.mkdir(parents=True, exist_ok=True)
-    site_exp.write_text((DRAFT_DIR / "explorer.html").read_text(encoding="utf-8"), encoding="utf-8")
+    # Ensure explorer.html and latest style.css are always copied into _site/posts/hard-task-foundry/
+    site_post_dir = BLOG_REPO / "_site" / "posts" / "hard-task-foundry"
+    site_post_dir.mkdir(parents=True, exist_ok=True)
+    (site_post_dir / "explorer.html").write_text((DRAFT_DIR / "explorer.html").read_text(encoding="utf-8"), encoding="utf-8")
+    (site_post_dir / "style.css").write_text((DRAFT_DIR / "style.css").read_text(encoding="utf-8"), encoding="utf-8")
 
     # Write redirect stubs at _site/drafts/hard-task-foundry/{index.html, explorer.html} preserving query & hash
     legacy_dir = BLOG_REPO / "_site" / "drafts" / "hard-task-foundry"
