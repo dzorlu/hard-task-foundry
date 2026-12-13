@@ -30,7 +30,7 @@ import trace_analyzer  # noqa: E402
 import uop_scoring  # noqa: E402
 
 BLOG_REPO = Path(os.environ.get("FOUNDRY_BLOG_REPO") or (ROOT.parent / "dzorlu.github.io"))
-DRAFT_DIR = BLOG_REPO / "posts" / "hard-task-foundry"
+DRAFT_DIR = BLOG_REPO / "drafts" / "hard-task-foundry"
 DRAFT_QMD = DRAFT_DIR / "index.qmd"
 WIDGET_HTML = DRAFT_DIR / "_sampled_foundry_widget.html"
 ARTIFACT_HTML = Path(os.environ["AGY_ARTIFACT_DIR"]) / "tinkerings_task_foundry_draft.html" if os.environ.get("AGY_ARTIFACT_DIR") else None
@@ -705,15 +705,22 @@ def commit_gh_pages() -> str:
 
     parent = git("rev-parse", "gh-pages")
     git("read-tree", "gh-pages")
+    # Ensure any previously published posts/hard-task-foundry/* artifacts are removed when in drafts/
+    for stale in (
+        "posts/hard-task-foundry/index.html",
+        "posts/hard-task-foundry/style.css",
+        "posts/hard-task-foundry/explorer.html",
+        "posts/hard-task-foundry/pipeline_diagram.png",
+    ):
+        subprocess.run(["git", "-C", str(BLOG_REPO), "update-index", "--force-remove", stale], env=env, capture_output=True, check=False)
+
     files = {
         "index.html": BLOG_REPO / "_site" / "index.html",
         "drafts.html": BLOG_REPO / "_site" / "drafts.html",
-        "posts/hard-task-foundry/index.html": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "index.html",
-        "posts/hard-task-foundry/style.css": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "style.css",
-        "posts/hard-task-foundry/explorer.html": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "explorer.html",
-        "posts/hard-task-foundry/pipeline_diagram.png": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "pipeline_diagram.png",
         "drafts/hard-task-foundry/index.html": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "index.html",
+        "drafts/hard-task-foundry/style.css": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "style.css",
         "drafts/hard-task-foundry/explorer.html": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "explorer.html",
+        "drafts/hard-task-foundry/pipeline_diagram.png": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "pipeline_diagram.png",
     }
     for opt in ("sitemap.xml", "listings.json"):
         p_opt = BLOG_REPO / "_site" / opt
@@ -728,7 +735,7 @@ def commit_gh_pages() -> str:
     if tree == parent_tree:
         os.remove(idx)
         return parent
-    commit = git("commit-tree", tree, "-p", parent, "-m", "Publish hard-task-foundry post and sync live suite results")
+    commit = git("commit-tree", tree, "-p", parent, "-m", "Move hard-task-foundry back under drafts/ and sync live suite results")
     subprocess.run(["git", "-C", str(BLOG_REPO), "update-ref", "refs/heads/gh-pages", commit, parent], check=True)
     os.remove(idx)
     return commit
@@ -753,35 +760,15 @@ def main() -> None:
     build_pipeline_png.build_png()
     build_explorer_app.main()
 
-    subprocess.run(["quarto", "render", "posts/hard-task-foundry/index.qmd"], cwd=str(BLOG_REPO), check=True)
+    subprocess.run(["quarto", "render", "drafts/hard-task-foundry/index.qmd"], cwd=str(BLOG_REPO), check=True)
     subprocess.run(["quarto", "render", "index.qmd"], cwd=str(BLOG_REPO), check=True)
     subprocess.run(["quarto", "render", "drafts.qmd"], cwd=str(BLOG_REPO), check=True)
 
-    # Ensure explorer.html and latest style.css are always copied into _site/posts/hard-task-foundry/
-    site_post_dir = BLOG_REPO / "_site" / "posts" / "hard-task-foundry"
+    # Ensure explorer.html and latest style.css are always copied into _site/drafts/hard-task-foundry/
+    site_post_dir = BLOG_REPO / "_site" / "drafts" / "hard-task-foundry"
     site_post_dir.mkdir(parents=True, exist_ok=True)
     (site_post_dir / "explorer.html").write_text((DRAFT_DIR / "explorer.html").read_text(encoding="utf-8"), encoding="utf-8")
     (site_post_dir / "style.css").write_text((DRAFT_DIR / "style.css").read_text(encoding="utf-8"), encoding="utf-8")
-
-    # Write redirect stubs at _site/drafts/hard-task-foundry/{index.html, explorer.html} preserving query & hash
-    legacy_dir = BLOG_REPO / "_site" / "drafts" / "hard-task-foundry"
-    legacy_dir.mkdir(parents=True, exist_ok=True)
-    (legacy_dir / "index.html").write_text(
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<meta http-equiv='refresh' content='0; url=/posts/hard-task-foundry/'>"
-        "<link rel='canonical' href='https://tinkerings.dev/posts/hard-task-foundry/'>"
-        "<script>window.location.replace('/posts/hard-task-foundry/' + window.location.search + window.location.hash);</script>"
-        "</head><body>Redirecting to <a href='/posts/hard-task-foundry/'>/posts/hard-task-foundry/</a>...</body></html>\n",
-        encoding="utf-8",
-    )
-    (legacy_dir / "explorer.html").write_text(
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<meta http-equiv='refresh' content='0; url=/posts/hard-task-foundry/explorer.html'>"
-        "<link rel='canonical' href='https://tinkerings.dev/posts/hard-task-foundry/explorer.html'>"
-        "<script>window.location.replace('/posts/hard-task-foundry/explorer.html' + window.location.search + window.location.hash);</script>"
-        "</head><body>Redirecting to <a href='/posts/hard-task-foundry/explorer.html'>Explorer</a>...</body></html>\n",
-        encoding="utf-8",
-    )
 
     # Inject direct link card to standalone Explorer App (no iframe)
     if ARTIFACT_HTML is not None and ARTIFACT_HTML.exists():
@@ -792,7 +779,7 @@ def main() -> None:
             "  <div class=\"paper-abstract\">\n"
             "    <span class=\"paper-abstract-label\">Interactive Suite Explorer</span>\n"
             "    <p>Browse all calibrated tasks, workspace files, verifier scripts, model traces, and score distributions in the standalone app: "
-            "<a href=\"https://tinkerings.dev/posts/hard-task-foundry/explorer.html\" style=\"font-weight:700\">Open Hard-Task Foundry Explorer &rarr;</a></p>\n"
+            "<a href=\"https://tinkerings.dev/drafts/hard-task-foundry/explorer.html\" style=\"font-weight:700\">Open Hard-Task Foundry Explorer &rarr;</a></p>\n"
             "  </div>\n"
             "  <!-- END_WIDGET -->\n\n"
         )

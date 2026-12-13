@@ -8,8 +8,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 ROOT = Path(__file__).resolve().parent.parent
 BLOG_REPO = Path(os.environ.get("FOUNDRY_BLOG_REPO") or (ROOT.parent / "dzorlu.github.io"))
-BLOG_DRAFT_DIR = BLOG_REPO / "posts" / "hard-task-foundry"
-BLOG_SITE_DIR = BLOG_REPO / "_site" / "posts" / "hard-task-foundry"
+BLOG_DRAFT_DIR = BLOG_REPO / "drafts" / "hard-task-foundry"
+BLOG_SITE_DIR = BLOG_REPO / "_site" / "drafts" / "hard-task-foundry"
 ARTIFACT_DIR = Path(os.environ["AGY_ARTIFACT_DIR"]) if os.environ.get("AGY_ARTIFACT_DIR") else None
 
 

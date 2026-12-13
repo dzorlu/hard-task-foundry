@@ -142,7 +142,7 @@ def install_integrations(
             json.dumps(
                 {
                     "name": "hard-task-foundry",
-                    "homepage": "https://tinkerings.dev/posts/hard-task-foundry/",
+                    "homepage": "https://tinkerings.dev/drafts/hard-task-foundry/",
                 },
                 indent=2,
             )
