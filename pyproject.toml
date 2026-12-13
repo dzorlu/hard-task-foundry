@@ -12,8 +12,8 @@ requires-python = ">=3.10"
 dependencies = []
 
 [project.urls]
-Homepage = "https://tinkerings.dev/drafts/hard-task-foundry/"
-Explorer = "https://tinkerings.dev/drafts/hard-task-foundry/explorer.html"
+Homepage = "https://tinkerings.dev/posts/hard-task-foundry/"
+Explorer = "https://tinkerings.dev/posts/hard-task-foundry/explorer.html"
 Repository = "https://github.com/dzorlu/hard-task-foundry"
 
 [project.scripts]

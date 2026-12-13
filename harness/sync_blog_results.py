@@ -30,7 +30,7 @@ import trace_analyzer  # noqa: E402
 import uop_scoring  # noqa: E402
 
 BLOG_REPO = Path(os.environ.get("FOUNDRY_BLOG_REPO") or (ROOT.parent / "dzorlu.github.io"))
-DRAFT_DIR = BLOG_REPO / "drafts" / "hard-task-foundry"
+DRAFT_DIR = BLOG_REPO / "posts" / "hard-task-foundry"
 DRAFT_QMD = DRAFT_DIR / "index.qmd"
 WIDGET_HTML = DRAFT_DIR / "_sampled_foundry_widget.html"
 ARTIFACT_HTML = Path(os.environ["AGY_ARTIFACT_DIR"]) / "tinkerings_task_foundry_draft.html" if os.environ.get("AGY_ARTIFACT_DIR") else None
@@ -524,7 +524,7 @@ body.quarto-dark .htf-widget {{
 """
 
 
-def build_live_data_and_markdown() -> tuple[str, str]:
+def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
     ov_path = ROOT / "state" / "oracle_verification.json"
     ov = json.loads(ov_path.read_text()) if ov_path.exists() else {}
     uop_map = uop_scoring.load_oracle_uop_map()
@@ -641,13 +641,13 @@ def build_live_data_and_markdown() -> tuple[str, str]:
         f"| **Active Suite** | **`{tot_cal}`** | **`{tot_eval}`** | **`{tot_runs}`** | **`{tot_hard}`** | **{tot_sr}** | **{tot_br}** |"
     )
     t3_lines.append("")
-    t3_lines.append(": **Table 1.** Active suite evaluation results on `Inkling 2 Mini` (`0.00` starter baseline to `1.00` reference solution).")
+    t3_lines.append(": **Table 1.** Active suite evaluation on `Inkling 2 Mini`.")
 
     evo_pairs = [
-        ("routed-moe-lora-kernel-v0", "routed-moe-lora-bwd-v1", "Fused backward & memory cap"),
-        ("deltattt-chunkwise-kernel-v0", "deltattt-triton-bwd-v1", "Custom Triton autograd & memory cap"),
-        ("inkling2-tp-fsdp2-shard-v0", "inkling2-cp-tp-fsdp2-v1", "3D CP halo & cross-mesh reshard"),
-        ("weight-edit-rank1-ttt-v0", "weight-edit-midlayer-ttt-v1", "Mid-layer compositional updates"),
+        ("routed-moe-lora-kernel-v0", "routed-moe-lora-bwd-v1", "Fused bwd + mem"),
+        ("deltattt-chunkwise-kernel-v0", "deltattt-triton-bwd-v1", "Triton bwd + mem"),
+        ("inkling2-tp-fsdp2-shard-v0", "inkling2-cp-tp-fsdp2-v1", "3D CP + reshard"),
+        ("weight-edit-rank1-ttt-v0", "weight-edit-midlayer-ttt-v1", "Mid-layer TTT"),
     ]
     t4_lines = [
         "| Early Seed | Seed Pass | Hardened Task | Clean Solve | Added Constraint |",
@@ -660,33 +660,37 @@ def build_live_data_and_markdown() -> tuple[str, str]:
         h_txt = f"`{hr['wins']}/{hr['n']}`" if hr["n"] else "`calibrated`"
         t4_lines.append(f"| `{s_id}` | {s_txt} | `{h_id}` | {h_txt} | {reason} |")
     t4_lines.append("")
-    t4_lines.append(": **Table 2.** Hardening early solved seeds into deeper multi-constraint tasks.")
+    t4_lines.append(": **Table 2.** Hardening solved forward seeds with backward, memory, and distributed invariants.")
 
     opus_lines: list[str] = []
     if opus_by_task:
         outcome_map = {
             "solved": "Solved",
-            "reward_hack_blocked": "Shortcut Blocked",
-            "capability_miss": "Partial / Budget Miss",
+            "reward_hack_blocked": "Hack Blocked",
+            "capability_miss": "Below Bar",
         }
         opus_lines = [
-            "",
-            "| Zero-Solve Task | Mini Solve | Opus 5.5 | Opus / Ref | Opus Verdict |",
+            "| Zero-Solve Task | Tier 1 | Tier 2 | Tier 2 / Ref | Verdict |",
             "|---|---:|---:|---:|---|",
         ]
         for tid in sorted(opus_by_task.keys()):
             mr = by_task.get(tid, {"wins": 0, "n": 0})
             opr = opus_by_task[tid]
             fc = "solved" if opr["wins"] > 0 else (opr["fcs"][0] if opr["fcs"] else "capability_miss")
-            verdict_lbl = outcome_map.get(fc, "Capability Miss")
+            verdict_lbl = outcome_map.get(fc, "Below Bar")
             opus_lines.append(
                 f"| `{tid}` | `{mr['wins']}/{mr['n']}` | `{opr['wins']}/{opr['n']}` | `{max(opr['refs']):.2f} / 1.00` | {verdict_lbl} |"
             )
         opus_lines.append("")
-        opus_lines.append(": **Table 3.** Frontier `claude-opus-5-5` escalation probe across tasks where `Inkling 2 Mini` scored zero.")
+        opus_lines.append(": **Table 3.** Same-harness `claude-opus-5-5` escalation across zero-solve Tier-1 tasks.")
 
     widget_html = build_sampled_widget_html(ov, uop_map, by_task)
-    return "\n".join(t3_lines + [""] + t4_lines + opus_lines), widget_html
+    tables = {
+        "TABLE_1": "\n".join(t3_lines),
+        "TABLE_2": "\n".join(t4_lines),
+        "TABLE_3": "\n".join(opus_lines),
+    }
+    return tables, widget_html
 
 
 def commit_gh_pages() -> str:
@@ -702,12 +706,19 @@ def commit_gh_pages() -> str:
     parent = git("rev-parse", "gh-pages")
     git("read-tree", "gh-pages")
     files = {
+        "index.html": BLOG_REPO / "_site" / "index.html",
         "drafts.html": BLOG_REPO / "_site" / "drafts.html",
+        "posts/hard-task-foundry/index.html": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "index.html",
+        "posts/hard-task-foundry/style.css": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "style.css",
+        "posts/hard-task-foundry/explorer.html": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "explorer.html",
+        "posts/hard-task-foundry/pipeline_diagram.png": BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "pipeline_diagram.png",
         "drafts/hard-task-foundry/index.html": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "index.html",
-        "drafts/hard-task-foundry/style.css": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "style.css",
         "drafts/hard-task-foundry/explorer.html": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "explorer.html",
-        "drafts/hard-task-foundry/pipeline_diagram.png": BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "pipeline_diagram.png",
     }
+    for opt in ("sitemap.xml", "listings.json"):
+        p_opt = BLOG_REPO / "_site" / opt
+        if p_opt.is_file():
+            files[opt] = p_opt
     for dest, src in files.items():
         blob = git("hash-object", "-w", str(src))
         git("update-index", "--add", "--cacheinfo", f"100644,{blob},{dest}")
@@ -717,7 +728,7 @@ def commit_gh_pages() -> str:
     if tree == parent_tree:
         os.remove(idx)
         return parent
-    commit = git("commit-tree", tree, "-p", parent, "-m", "Sync live results and sampled trajectory widget in hard-task-foundry")
+    commit = git("commit-tree", tree, "-p", parent, "-m", "Publish hard-task-foundry post and sync live suite results")
     subprocess.run(["git", "-C", str(BLOG_REPO), "update-ref", "refs/heads/gh-pages", commit, parent], check=True)
     os.remove(idx)
     return commit
@@ -728,26 +739,48 @@ def main() -> None:
     ap.add_argument("--commit-gh-pages", action="store_true")
     args = ap.parse_args()
 
-    live_md, widget_html = build_live_data_and_markdown()
+    tables, widget_html = build_live_tables_and_widget()
     WIDGET_HTML.write_text(widget_html)
 
     src = DRAFT_QMD.read_text()
-    pattern = re.compile(r"<!-- BEGIN_LIVE_RESULTS -->.*?<!-- END_LIVE_RESULTS -->", re.S)
-    replacement = f"<!-- BEGIN_LIVE_RESULTS -->\n{live_md}\n<!-- END_LIVE_RESULTS -->"
-    if not pattern.search(src):
-        raise RuntimeError("Missing LIVE_RESULTS markers in index.qmd")
-    DRAFT_QMD.write_text(pattern.sub(replacement, src))
+    for key, tbl_md in tables.items():
+        pat = re.compile(rf"<!-- BEGIN_{key} -->.*?<!-- END_{key} -->", re.S)
+        if not pat.search(src):
+            raise RuntimeError(f"Missing {key} markers in {DRAFT_QMD}")
+        src = pat.sub(f"<!-- BEGIN_{key} -->\n{tbl_md}\n<!-- END_{key} -->", src)
+    DRAFT_QMD.write_text(src)
 
     build_pipeline_png.build_png()
     build_explorer_app.main()
 
-    subprocess.run(["quarto", "render", "drafts/hard-task-foundry/index.qmd"], cwd=str(BLOG_REPO), check=True)
+    subprocess.run(["quarto", "render", "posts/hard-task-foundry/index.qmd"], cwd=str(BLOG_REPO), check=True)
+    subprocess.run(["quarto", "render", "index.qmd"], cwd=str(BLOG_REPO), check=True)
     subprocess.run(["quarto", "render", "drafts.qmd"], cwd=str(BLOG_REPO), check=True)
 
-    # Ensure explorer.html is copied into _site/drafts/hard-task-foundry/explorer.html
-    site_exp = BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "explorer.html"
+    # Ensure explorer.html is copied into _site/posts/hard-task-foundry/explorer.html
+    site_exp = BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "explorer.html"
     site_exp.parent.mkdir(parents=True, exist_ok=True)
     site_exp.write_text((DRAFT_DIR / "explorer.html").read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Write redirect stubs at _site/drafts/hard-task-foundry/{index.html, explorer.html} preserving query & hash
+    legacy_dir = BLOG_REPO / "_site" / "drafts" / "hard-task-foundry"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    (legacy_dir / "index.html").write_text(
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta http-equiv='refresh' content='0; url=/posts/hard-task-foundry/'>"
+        "<link rel='canonical' href='https://tinkerings.dev/posts/hard-task-foundry/'>"
+        "<script>window.location.replace('/posts/hard-task-foundry/' + window.location.search + window.location.hash);</script>"
+        "</head><body>Redirecting to <a href='/posts/hard-task-foundry/'>/posts/hard-task-foundry/</a>...</body></html>\n",
+        encoding="utf-8",
+    )
+    (legacy_dir / "explorer.html").write_text(
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta http-equiv='refresh' content='0; url=/posts/hard-task-foundry/explorer.html'>"
+        "<link rel='canonical' href='https://tinkerings.dev/posts/hard-task-foundry/explorer.html'>"
+        "<script>window.location.replace('/posts/hard-task-foundry/explorer.html' + window.location.search + window.location.hash);</script>"
+        "</head><body>Redirecting to <a href='/posts/hard-task-foundry/explorer.html'>Explorer</a>...</body></html>\n",
+        encoding="utf-8",
+    )
 
     # Inject direct link card to standalone Explorer App (no iframe)
     if ARTIFACT_HTML is not None and ARTIFACT_HTML.exists():
@@ -758,11 +791,11 @@ def main() -> None:
             "  <div class=\"paper-abstract\">\n"
             "    <span class=\"paper-abstract-label\">Interactive Suite Explorer</span>\n"
             "    <p>Browse all calibrated tasks, workspace files, verifier scripts, model traces, and score distributions in the standalone app: "
-            "<a href=\"https://tinkerings.dev/drafts/hard-task-foundry/explorer.html\" style=\"font-weight:700\">Open Hard-Task Foundry Explorer &rarr;</a></p>\n"
+            "<a href=\"https://tinkerings.dev/posts/hard-task-foundry/explorer.html\" style=\"font-weight:700\">Open Hard-Task Foundry Explorer &rarr;</a></p>\n"
             "  </div>\n"
             "  <!-- END_WIDGET -->\n\n"
         )
-        art = re.sub(r"\s*<h2>Introduction</h2>", w_block + "  <h2>Introduction</h2>", art, count=1)
+        art = re.sub(r"\s*<h2>", w_block + "  <h2>", art, count=1)
         ARTIFACT_HTML.write_text(art)
 
     if args.commit_gh_pages:

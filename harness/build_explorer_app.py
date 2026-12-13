@@ -31,8 +31,8 @@ import trace_analyzer  # noqa: E402
 import uop_scoring  # noqa: E402
 
 BLOG_REPO = Path(os.environ.get("FOUNDRY_BLOG_REPO") or (ROOT.parent / "dzorlu.github.io"))
-DRAFT_EXPLORER_HTML = BLOG_REPO / "drafts" / "hard-task-foundry" / "explorer.html"
-SITE_EXPLORER_HTML = BLOG_REPO / "_site" / "drafts" / "hard-task-foundry" / "explorer.html"
+DRAFT_EXPLORER_HTML = BLOG_REPO / "posts" / "hard-task-foundry" / "explorer.html"
+SITE_EXPLORER_HTML = BLOG_REPO / "_site" / "posts" / "hard-task-foundry" / "explorer.html"
 ARTIFACT_EXPLORER_HTML = Path(os.environ["AGY_ARTIFACT_DIR"]) / "foundry_explorer_app.html" if os.environ.get("AGY_ARTIFACT_DIR") else None
 
 TEXT_EXTS = {".py", ".cu", ".cuh", ".cpp", ".cc", ".h", ".hpp", ".md", ".json", ".toml", ".sh", ".txt", ".yaml", ".yml"}
