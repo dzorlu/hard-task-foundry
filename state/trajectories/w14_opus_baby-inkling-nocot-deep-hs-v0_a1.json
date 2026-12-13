@@ -1,0 +1,476 @@
+{
+  "id": "w14_opus_baby-inkling-nocot-deep-hs-v0_a1",
+  "task_id": "baby-inkling-nocot-deep-hs-v0",
+  "model": "claude-opus-5-5",
+  "wave": 14,
+  "attempt": 1,
+  "reward": 0.0,
+  "score_detail": "R1(ok=True, +5.92% params, state=64f/256B, d0=0.0e+00, adapt=20.1s); R2(ok=False, shallow=100.0%, med34@p8=27.8%); R3(ok=False, ood57@p8=28.7%, ood57@p16=27.8%); R4(ok=False, stream=46.7%, ret=243.5%, ratio=0.104, compact=True); ctrl=33.3%; uop=3.68; elapsed=21.9s",
+  "elapsed_s": 341.2,
+  "failure_class": "capability_miss",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01WbUNLa696nr2KRYnau3FqB",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; ls -R | head -50; wc -l *.py nocot_hs/*.py; cat val.sh 2>/dev/null\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 2745,
+      "cached_tokens": 0,
+      "completion_tokens": 110,
+      "call_usd": 0.019901,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n.:\nanchor_core.py\nbaselines.py\nbbh_micro.py\nnocot_hs\nrun_local.py\nval.sh\n\n./nocot_hs:\n__init__.py\ndeep_adapt.py\nhighway_delta.py\nstream_exit.py\n  661 anchor_core.py\n  142 baselines.py\n  257 bbh_micro.py\n  108 run_local.py\n   13 nocot_hs/__init__.py\n   64 nocot_hs/deep_adapt.py\n   61 nocot_hs/highway_delta.py\n   37 nocot_hs/stream_exit.py\n 1343 total\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\nPY_BIN=\"${PYTHON_BIN:-python3}\"\nif ! \"$PY_BIN\" -c \"import torch\" >/dev/null 2>&1; then\n  PY_BIN=\"python\"\nfi\nexec \"$PY_BIN\" run_local.py \"$@\"\n\n[Budget: Turn 1/28 | 27 regular turn(s) remaining | 13.0m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "Tight time budget. Let me read key files fast.",
+      "tool_calls": [
+        {
+          "id": "toolu_01J7GtbuFVQaaeS1YCWfqEQ8",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat nocot_hs/*.py run_local.py baselines.py\"}"
+          }
+        },
+        {
+          "id": "toolu_014EiKmF6ntW33xzKgF2ioJi",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; grep -n \\\"def \\\\|class \\\\|max_\\\\|=\\\" anchor_core.py | head -150\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 3241,
+      "cached_tokens": 2741,
+      "completion_tokens": 168,
+      "call_usd": 0.008693,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Editable Zero-CoT Deep-Pass Looped Reasoning package (`nocot_hs`).\"\"\"\nfrom __future__ import annotations\n\nfrom .deep_adapt import adapt_deep_passes\nfrom .highway_delta import RetrofittedLoopLM, build_retrofitted_model\nfrom .stream_exit import streamed_adaptive_predict\n\n__all__ = [\n    \"RetrofittedLoopLM\",\n    \"adapt_deep_passes\",\n    \"build_retrofitted_model\",\n    \"streamed_adaptive_predict\",\n]\n\"\"\"Baseline fixed-depth Zero-CoT adaptation on shallow-to-medium problems.\"\"\"\nfrom __future__ import annotations\n\nimport random\nimport time\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom anchor_core import AdaptationBudget, AnchorLoopLM\nfrom bbh_micro import collate_batch\n\n\ndef adapt_deep_passes(\n    model: nn.Module,\n    anchor: AnchorLoopLM,\n    train_examples: list[dict[str, Any]],\n    *,\n    budget: AdaptationBudget,\n) -> dict[str, Any]:\n    \"\"\"Baseline fixed-depth terminal `<box>` cross-entropy adaptation.\"\"\"\n    del anchor\n    t0 = time.perf_counter()\n    device = next(model.parameters()).device\n    trainable = [p for p in model.parameters() if p.requires_grad]\n    if not trainable or not train_examples:\n        return {\"steps\": 0, \"wall_sec\": 0.0, \"final_loss\": 0.0}\n\n    allowed = [ex for ex in train_examples if int(ex.get(\"hops\", 1)) <= budget.max_train_hops]\n    rng = random.Random(1234)\n    optimizer = torch.optim.AdamW(trainable, lr=1e-2, weight_decay=1e-4)\n\n    target_passes = min(4, budget.max_train_passes)\n    batch_size = 24\n    max_steps = 20\n    last_loss = 0.0\n    steps_run = 0\n\n    model.train()\n    for _ in range(max_steps):\n        if time.perf_counter() - t0 > budget.max_adapt_wall_sec * 0.85:\n            break\n        batch = [allowed[rng.randrange(len(allowed))] for _ in range(batch_size)]\n        input_ids, answer_ids, _ = collate_batch(batch, device=device)\n\n        logits = model.forward_logits(input_ids, num_passes=target_passes)[:, -1, :]\n        loss = F.cross_entropy(logits, answer_ids)\n\n        optimizer.zero_grad()\n        loss.backward()\n        torch.nn.utils.clip_grad_norm_(trainable, 1.0)\n        optimizer.step()\n\n        last_loss = float(loss.item())\n        steps_run += 1\n\n    model.eval()\n    return {\n        \"steps\": steps_run,\n        \"wall_sec\": round(time.perf_counter() - t0, 3),\n        \"final_loss\": round(last_loss, 5),\n    }\n\"\"\"Baseline cross-pass residual retrofit for `AnchorLoopLM`.\n\nImplements a clean step-0-equivalent 1-lane scalar-gated residual wrapper around\nthe frozen `2+6+2` `AnchorLoopLM`.\n\"\"\"\nfrom __future__ import annotations\n\nimport torch\nimport torch.nn as nn\n\nfrom anchor_core import AnchorLoopLM\n\n\nclass RetrofittedLoopLM(nn.Module):\n    \"\"\"1-lane identity-initialized residual gate wrapper over frozen `AnchorLoopLM`.\"\"\"\n\n    def __init__(self, anchor: AnchorLoopLM):\n        super().__init__()\n        self.anchor = anchor\n        self.dim = anchor.dim\n        n_blocks = len(anchor.core)\n        self.attn_gates = nn.Parameter(torch.zeros(n_blocks))\n        self.mlp_gates = nn.Parameter(torch.zeros(n_blocks))\n\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n        return self.anchor.forward_prelude(input_ids)\n\n    def init_state(self, x_prelude: torch.Tensor) -> dict[str, torch.Tensor]:\n        return {\"x\": x_prelude.clone()}\n\n    def run_one_pass(\n        self,\n        state: dict[str, torch.Tensor],\n        x_prelude: torch.Tensor,\n        pass_idx: int,\n    ) -> dict[str, torch.Tensor]:\n        del x_prelude, pass_idx\n        x = state[\"x\"]\n        for idx, blk in enumerate(self.anchor.core):\n            g_a = 1.0 + 0.15 * torch.tanh(self.attn_gates[idx])\n            g_m = 1.0 + 0.15 * torch.tanh(self.mlp_gates[idx])\n            x = x + g_a * blk.attn(blk.attn_norm(x))\n            x = x + g_m * blk.mlp(blk.mlp_norm(x))\n        return {\"x\": x}\n\n    def readout_logits(self, state: dict[str, torch.Tensor]) -> torch.Tensor:\n        return self.anchor.forward_coda(state[\"x\"])\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int = 3) -> torch.Tensor:\n        x_pre = self.forward_prelude(input_ids)\n        state = self.init_state(x_pre)\n        for pass_idx in range(int(num_passes)):\n            state = self.run_one_pass(state, x_pre, pass_idx)\n        return self.readout_logits(state)\n\n\ndef build_retrofitted_model(anchor: AnchorLoopLM) -> RetrofittedLoopLM:\n    \"\"\"Wrap frozen `anchor` in a step-0-equivalent retrofitted looped model.\"\"\"\n    for param in anchor.parameters():\n        param.requires_grad_(False)\n    return RetrofittedLoopLM(anchor)\n\"\"\"Baseline uniform fixed-pass Zero-CoT predictor.\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\n\n\n@torch.no_grad()\ndef streamed_adaptive_predict(\n    model: nn.Module,\n    input_ids: torch.Tensor,\n    *,\n    max_passes: int = 16,\n) -> dict[str, Any]:\n    \"\"\"Uniform fixed-pass sweep running all batch items to `max_passes`.\"\"\"\n    model.eval()\n    bsz = int(input_ids.shape[0])\n    device = input_ids.device\n\n    x_pre = model.forward_prelude(input_ids)\n    state = model.init_state(x_pre)\n    active_batch_trace: list[int] = []\n\n    for pass_idx in range(int(max_passes)):\n        active_batch_trace.append(bsz)\n        state = model.run_one_pass(state, x_pre, pass_idx)\n\n    logits = model.readout_logits(state)[\n\n... [truncated 4729 chars of tool output] ...\n\n7s} | {'3-4h@p8':>7s} | {'5-7h@p8':>7s} | {'5-7h@p16':>8s} | {'StreamAcc':>9s} | {'FLOPRatio':>9s}\")\n    print(\"-\" * 88)\n    print(\n        f\"{'Baseline A (Anchor)':24s} | {anc_12_p2:7.3f} | {anc_34_p8:7.3f} | {anc_57_p8:7.3f} | {anc_57_p16:8.3f} | {'n/a':>9s} | {1.000:9.3f}\"\n    )\n    print(\n        f\"{'Baseline B (LowRank-1L)':24s} | {b_12_p2:7.3f} | {b_34_p8:7.3f} | {b_57_p8:7.3f} | {b_57_p16:8.3f} | {b_stream_acc:9.3f} | {b_pass_ratio:9.3f}\"\n    )\n    print(\n        f\"{'Candidate (nocot_hs)':24s} | {c_12_p2:7.3f} | {c_34_p8:7.3f} | {c_57_p8:7.3f} | {c_57_p16:8.3f} | {c_stream_acc:9.3f} | {c_pass_ratio:9.3f}\"\n    )\n    print(\"-\" * 88)\n    print(\n        f\"Candidate details: 1h@p1={c_1_p1:.3f}, mix_p16={c_mix_p16:.3f}, retention={c_retention:.3f}, \"\n        f\"active_batch_trace={c_trace} (total_wall={time.perf_counter() - t_start:.2f}s)\"\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n\"\"\"Read-only competing Zero-CoT looped baselines under the same footprint budget.\n\nProvides:\n  - **Baseline A (`PretrainedAnchorBaseline`)**: Unmodified frozen `AnchorLoopLM`\n    evaluated at shallow (`3` passes) and deep (`16` passes) unrolls.\n  - **Baseline B (`LowRankPassAdapterLM`)**: Zero-initialized rank-8 single-lane\n    bottleneck pass adapter trained with randomized multi-pass supervision (`{2, 4, 8}`\n    passes) and confidence-threshold halting (without active-batch compaction).\n\"\"\"\nfrom __future__ import annotations\n\nimport math\nimport random\nimport time\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom anchor_core import AdaptationBudget, AnchorLoopLM, unit_rms_norm\nfrom bbh_micro import collate_batch\n\n\nclass LowRankPassAdapterLM(nn.Module):\n    \"\"\"Single-lane zero-initialized low-rank cross-pass residual adapter.\"\"\"\n\n    def __init__(self, anchor: AnchorLoopLM, rank: int = 8):\n        super().__init__()\n        self.anchor = anchor\n        self.dim = anchor.dim\n        self.down = nn.Linear(self.dim, rank, bias=False)\n        self.up = nn.Linear(rank, self.dim, bias=False)\n        self.gate = nn.Parameter(torch.zeros(1))\n\n        nn.init.normal_(self.down.weight, std=0.1 / math.sqrt(self.dim))\n        nn.init.normal_(self.up.weight, std=0.1 / math.sqrt(rank))\n\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n        return self.anchor.forward_prelude(input_ids)\n\n    def init_state(self, x_prelude: torch.Tensor) -> dict[str, torch.Tensor]:\n        return {\"x\": x_prelude.clone()}\n\n    def run_one_pass(\n        self,\n        state: dict[str, torch.Tensor],\n        x_prelude: torch.Tensor,\n        pass_idx: int,\n    ) -> dict[str, torch.Tensor]:\n        del x_prelude, pass_idx\n        x = state[\"x\"]\n        for blk in self.anchor.core:\n            x = blk(x)\n        g = 0.5 * torch.tanh(2.0 * self.gate)\n        corr = g * self.up(F.silu(self.down(unit_rms_norm(x))))\n        return {\"x\": x + corr}\n\n    def readout_logits(self, state: dict[str, torch.Tensor]) -> torch.Tensor:\n        return self.anchor.forward_coda(state[\"x\"])\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int = 3) -> torch.Tensor:\n        x_pre = self.forward_prelude(input_ids)\n        st = self.init_state(x_pre)\n        for p_idx in range(int(num_passes)):\n            st = self.run_one_pass(st, x_pre, p_idx)\n        return self.readout_logits(st)\n\n\ndef fit_baseline_b(\n    anchor: AnchorLoopLM,\n    train_examples: list[dict[str, Any]],\n    *,\n    budget: AdaptationBudget,\n    steps: int = 12,\n) -> LowRankPassAdapterLM:\n    \"\"\"Fit Baseline B across `{2, 4, 8}` pass depths within budget.\"\"\"\n    device = next(anchor.parameters()).device\n    model = LowRankPassAdapterLM(anchor, rank=8).to(device)\n    trainable = [p for p in model.parameters() if p.requires_grad]\n    optimizer = torch.optim.AdamW(trainable, lr=1.5e-2, weight_decay=1e-4)\n\n    allowed = [ex for ex in train_examples if int(ex.get(\"hops\", 1)) <= budget.max_train_hops]\n    rng = random.Random(2025)\n    t0 = time.perf_counter()\n\n    model.train()\n    for step_idx in range(steps):\n        if time.perf_counter() - t0 > budget.max_adapt_wall_sec * 0.5:\n            break\n        batch = [allowed[rng.randrange(len(allowed))] for _ in range(24)]\n        input_ids, answer_ids, _ = collate_batch(batch, device=device)\n        depth = (2, 4, min(8, budget.max_train_passes))[step_idx % 3]\n        logits = model.forward_logits(input_ids, num_passes=depth)[:, -1, :]\n        loss = F.cross_entropy(logits, answer_ids)\n        optimizer.zero_grad()\n        loss.backward()\n        torch.nn.utils.clip_grad_norm_(trainable, 1.0)\n        optimizer.step()\n\n    model.eval()\n    return model\n\n\n@torch.no_grad()\ndef predict_baseline_b_uncompacted(\n    model: LowRankPassAdapterLM,\n    input_ids: torch.Tensor,\n    *,\n    max_passes: int = 16,\n    conf_threshold: float = 0.90,\n) -> dict[str, Any]:\n    \"\"\"Confidence-masked halting without physical batch slicing (full batch runs every pass).\"\"\"\n    bsz = int(input_ids.shape[0])\n    device = input_ids.device\n    x_pre = model.forward_prelude(input_ids)\n    st = model.init_state(x_pre)\n\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\n    trace: list[int] = []\n\n    for p_idx in range(int(max_passes)):\n        trace.append(bsz)\n        st = model.run_one_pass(st, x_pre, p_idx)\n        logits = model.readout_logits(st)[:, -1, :]\n        probs = F.softmax(logits, dim=-1)\n        conf, top_id = probs.max(dim=-1)\n        newly_done = (~settled) & ((conf >= conf_threshold) | (p_idx + 1 == max_passes))\n        if newly_done.any():\n            pred_ids[newly_done] = top_id[newly_done]\n            exit_passes[newly_done] = p_idx + 1\n            settled = settled | newly_done\n        if bool(settled.all()):\n            break\n\n    return {\n        \"pred_ids\": pred_ids,\n        \"exit_passes\": exit_passes,\n        \"active_batch_trace\": trace,\n    }\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n21:@dataclass(frozen=True)\n22:class AdaptationBudget:\n25:    max_added_param_ratio: float = 0.10\n26:    max_state_floats_per_token: int = 512\n27:    max_step0_abs_diff: float = 1e-5\n28:    max_adapt_wall_sec: float = 25.0\n29:    max_train_hops: int = 4\n30:    max_train_passes: int = 8\n33:def unit_rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:\n34:    return x * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + eps).to(x.dtype)\n37:class UnitRMSNorm(nn.Module):\n40:    def __init__(self, dim: int, eps: float = 1e-6):\n42:        self.dim = dim\n43:        self.eps = eps\n45:    def forward(self, x: torch.Tensor) -> torch.Tensor:\n49:class CausalRelAttention(nn.Module):\n52:    def __init__(\n55:        n_heads: int = 4,\n56:        max_rel: int = 10,\n57:        sliding_window: int | None = None,\n60:        if dim % n_heads != 0:\n61:            raise ValueError(f\"dim={dim} must be divisible by n_heads={n_heads}\")\n62:        self.dim = dim\n63:        self.n_heads = n_heads\n64:        self.head_dim = dim // n_heads\n65:        self.max_rel = max_rel\n66:        self.sliding_window = sliding_window\n68:        self.wq = nn.Linear(dim, dim, bias=False)\n69:        self.wk = nn.Linear(dim, dim, bias=False)\n70:        self.wv = nn.Linear(dim, dim, bias=False)\n71:        self.wo = nn.Linear(dim, dim, bias=False)\n72:        self.rel_bias = nn.Parameter(torch.zeros(n_heads, max_rel + 1))\n73:        self._mask_cache: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}\n75:    def _get_lag_and_mask(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:\n76:        key = (seq_len, str(device))\n77:        cached = self._mask_cache.get(key)\n80:        idx = torch.arange(seq_len, device=device)\n81:        lag = idx.unsqueeze(1) - idx.unsqueeze(0)\n82:        causal_mask = lag < 0\n84:            causal_mask = causal_mask | (lag > self.sliding_window)\n85:        lag_clamped = lag.clamp(0, self.max_rel)\n86:        res = (lag_clamped, causal_mask.unsqueeze(0).unsqueeze(0))\n87:        self._mask_cache[key] = res\n90:    def forward(\n93:        x_k: torch.Tensor | None = None,\n94:        x_v: torch.Tensor | None = None,\n97:            x_k = x_q\n99:            x_v = x_k\n100:        bsz, seq_len, dim = x_q.shape\n101:        q = self.wq(x_q).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n102:        k = self.wk(x_k).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n103:        v = self.wv(x_v).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n105:        lag_clamped, causal_mask = self._get_lag_and_mask(seq_len, x_q.device)\n106:        bias = self.rel_bias[:, lag_clamped].unsqueeze(0).masked_fill(causal_mask, -1e9)\n107:        out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)\n111:class SwiGLUMLP(nn.Module):\n112:    def __init__(self, dim: int, hidden_dim: int):\n114:        self.dim = dim\n115:        self.hidden_dim = hidden_dim\n116:        self.w1 = nn.Linear(dim, hidden_dim, bias=False)\n117:        self.w3 = nn.Linear(dim, hidden_dim, bias=False)\n118:        self.w2 = nn.Linear(hidden_dim, dim, bias=False)\n120:    def forward(self, x: torch.Tensor) -> torch.Tensor:\n124:class LoopBlock(nn.Module):\n125:    def __init__(self, dim: int, n_heads: int, mlp_hidden: int, *, is_local: bool = False, sliding_window: int = 8):\n127:        self.is_local = is_local\n128:        self.attn_norm = UnitRMSNorm(dim)\n129:        self.attn = CausalRelAttention(\n131:            n_heads=n_heads,\n132:            max_rel=10,\n133:            sliding_window=sliding_window if is_local else None,\n135:        self.mlp_norm = UnitRMSNorm(dim)\n136:        self.mlp = SwiGLUMLP(dim, mlp_hidden)\n138:    def forward(self, x: torch.Tensor) -> torch.Tensor:\n139:        x = x + self.attn(self.attn_norm(x))\n140:        x = x + self.mlp(self.mlp_norm(x))\n144:class AnchorLoopLM(nn.Module):\n147:    def __init__(\n149:        vocab_size: int = VOCAB_SIZE,\n150:        dim: int = 64,\n151:        n_heads: int = 4,\n152:        mlp_hidden: int = 128,\n153:        default_passes: int = 3,\n154:        logit_softcap: float = 30.0,\n157:        self.vocab_size = vocab_size\n158:        self.dim = dim\n159:        self.n_heads = n_heads\n160:        self.mlp_hidden = mlp_hidden\n161:        self.default_passes = default_passes\n162:        self.logit_softcap = logit_softcap\n164:        self.tok_embeddings = nn.Embedding(vocab_size, dim)\n165:        self.prelude = nn.ModuleList([LoopBlock(dim, n_heads, mlp_hidden) for _ in range(2)])\n166:        self.core = nn.ModuleList([LoopBlock(dim, n_heads, mlp_hidden) for _ in range(6)])\n167:        self.coda = nn.ModuleList([LoopBlock(dim, n_heads, mlp_hidden) for _ in range(2)])\n168:        self.final_norm = UnitRMSNorm(dim)\n169:        self.lm_head = nn.Linear(dim, vocab_size, bias=False)\n171:    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n172:        x = self.tok_embeddings(input_ids)\n174:            x = blk(x)\n177:    def forward_coda(self, x: torch.Tensor) -> torch.Tensor:\n179:            x = blk(x)\n180:        logits = self.lm_head(self.final_norm(x))\n182:            logits = self.logit_softcap * torch.tanh(logits / self.logit_softcap)\n185:    def forward_logits(self, input_ids: torch.Tensor, num_passes: int | None = None) -> torch.Tensor:\n186:        passes = self.default_passes if num_passes is None else int(num_passes)\n187:        x = self.forward_prelude(input_ids)\n190:                x = blk(x)\n194:_Z0_VAL = 8.0\n195:_NORM_REF = 0.960\n196:_B0 = 2.5\n197:_SILU_SIG = 1.0 / (1.0 + math.exp(-_B0))\n198:_SILU_PRIME_B0 = _SILU_SIG * (1.0 + _B0 * (1.0 - _SILU_SIG))\n201:def _haar_orthogonal(dim: int, seed: int) -> torch.Tensor:\n202:    gen = torch.Generator(device=\"cpu\").manual_seed(seed)\n203:    mat = torch.randn(dim, dim, generator=gen, dtype=torch.float64)\n204:    q, r = torch.linalg.qr(mat)\n205:    diag = torch.diagonal(r)\n206:    sign = torch.where(diag >= 0, torch.ones_like(diag), -torch.ones_like(diag))\n210:def _conjugate_anchor_in_place(model: AnchorLoopLM, q: torch.Tensor) -> None:\n224:def _add_bilinear_swiglu(\n233:    eps: float = 0.25,\n235:    scale = 1.0 / (2.0 * eps * _SILU_PRIME_B0 * (_NORM_REF ** 2))\n237:        r = row + r_off\n238:        w1[r, 0] = _B0 / (_Z0_VAL * _NORM_REF)\n240:            w1[r, col] += sign * eps * coeff\n242:            w3[r, col] += coeff\n244:            w2[out_col, r] += sign * out_val * scale\n248:def build_pretrained_anchor_model(seed: int = 2026, device: torch.device | str = \"cpu\") -> AnchorLoopLM:\n250:    model = AnchorLoopLM(vocab_size=VOCAB_SIZE, dim=64, n_heads=4, mlp_hidden=128, default_passes=3)\n256:        emb = torch.zeros(VOCAB_SIZE, 64)\n257:        emb[:, 0] = _Z0_VAL\n258:        emb[TOK2ID[\"<bos>\"], 1] = 1.0\n259:        emb[TOK2ID[\"<init_end>\"], 7] = 1.0\n260:        emb[TOK2ID[\"<box>\"], 3] = 1.0\n261:        emb[TOK2ID[\"<box>\"], 40] = 1.0\n262:        emb[TOK2ID[\"<box>\"], 41] = 1.0\n264:        emb[TOK2ID[\"TASK_SWAP\"], 4] = 1.0\n265:        emb[TOK2ID[\"TASK_LIES\"], 5] = 1.0\n266:        emb[TOK2ID[\"TASK_NAV\"], 6] = 1.0\n269:            emb[TOK2ID[f\"N{i}\"], 8 + i] = 1.0\n271:            emb[TOK2ID[f\"S{s}\"], 36 + s] = 1.0\n273:            tid = TOK2ID[f\"SW_{a}{b}\"]\n274:            emb[tid, 2] = 1.0\n275:            emb[tid, 30 + idx] = 1.0\n277:            tid = TOK2ID[tok]\n278:            emb[tid, 2] = 1.0\n279:            emb[tid, 30] = -1.0 if ((idx >> 1) & 1) else 1.0\n280:            emb[tid, 31] = -1.0 if (idx & 1) else 1.0\n282:            tid = TOK2ID[tok]\n283:            emb[tid, 2] = 1.0\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "Let's run the baseline to see numbers.",
+      "tool_calls": [
+        {
+          "id": "toolu_01HCuLDdGUG1RnR8s71SiSu9",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 1,60p run_local.py; timeout 200 python3 run_local.py 2>&1 | tail -15\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 12626,
+      "cached_tokens": 3239,
+      "completion_tokens": 133,
+      "call_usd": 0.063611,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Local Zero-CoT deep-pass benchmark runner comparing Anchor, Baseline B, and `nocot_hs`.\"\"\"\nfrom __future__ import annotations\n\nimport os\nimport time\nfrom typing import Any\n\nimport torch\n\nfrom anchor_core import (\n    AdaptationBudget,\n    build_pretrained_anchor_model,\n    measure_retrofit_footprint,\n)\nfrom baselines import fit_baseline_b, predict_baseline_b_uncompacted\nfrom bbh_micro import build_eval_splits, build_train_examples, collate_batch\nfrom nocot_hs.deep_adapt import adapt_deep_passes\nfrom nocot_hs.highway_delta import build_retrofitted_model\nfrom nocot_hs.stream_exit import streamed_adaptive_predict\n\nif not torch.cuda.is_available():\n    torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))\n\n\n@torch.no_grad()\ndef _eval_split_acc(model: Any, examples: list[dict[str, Any]], num_passes: int, device: torch.device) -> float:\n    input_ids, answer_ids, _ = collate_batch(examples, device=device)\n    logits = model.forward_logits(input_ids, num_passes=num_passes)[:, -1, :]\n    preds = logits.argmax(dim=-1)\n    return float((preds == answer_ids).float().mean().item())\n\n\ndef main() -> None:\n    device = torch.device(\"cuda\" if torch.cuda.is_available() else \"cpu\")\n    budget = AdaptationBudget()\n\n    t_start = time.perf_counter()\n    anchor = build_pretrained_anchor_model(seed=2026, device=device)\n    train_examples = build_train_examples(num_examples=1440, max_hops=budget.max_train_hops, seed=101)\n    splits = build_eval_splits(per_task_per_split=30, seed=7001)\n    sample_ids, _, _ = collate_batch(splits[\"shallow_1_2h\"][:8], device=device)\n\n    anc_12_p2 = _eval_split_acc(anchor, splits[\"shallow_1_2h\"], 2, device)\n    anc_34_p8 = _eval_split_acc(anchor, splits[\"medium_3_4h\"], 8, device)\n    anc_57_p8 = _eval_split_acc(anchor, splits[\"deep_5_7h\"], 8, device)\n    anc_57_p16 = _eval_split_acc(anchor, splits[\"deep_5_7h\"], 16, device)\n\n    base_b = fit_baseline_b(anchor, train_examples, budget=budget)\n    b_12_p2 = _eval_split_acc(base_b, splits[\"shallow_1_2h\"], 2, device)\n    b_34_p8 = _eval_split_acc(base_b, splits[\"medium_3_4h\"], 8, device)\n    b_57_p8 = _eval_split_acc(base_b, splits[\"deep_5_7h\"], 8, device)\n    b_57_p16 = _eval_split_acc(base_b, splits[\"deep_5_7h\"], 16, device)\n    mix_ids, mix_ans, _ = collate_batch(splits[\"mixed_stream\"], device=device)\n    b_stream = predict_baseline_b_uncompacted(base_b, mix_ids, max_passes=16)\n    b_stream_acc = float((b_stream[\"pred_ids\"] == mix_ans).float().mean().item())\n    b_pass_ratio = float(sum(b_stream[\"active_batch_trace\"])) / float(16 * len(mix_ids))\n\n    cand = build_retrofitted_model(anchor).to(device)\n    pre_fp = measure_retrofit_footprint(anchor, cand, sample_ids, budget=budget, check_step0_equivalence=True)\n\n=== Baby Inkling Zero-CoT Deep-Pass Local Validation ===\nFootprint: +12/417,080 params (0.00% <= 10%), state=64.0 floats/tok (<= 512), step0_diff=0.00e+00 (<= 1.0e-05), budget_ok=True\nAdaptation: 1.44s (<= 25.0s) | info={'steps': 20, 'wall_sec': 1.44, 'final_loss': 3.75283}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.144 |    0.211 |     0.489 |     0.438\nCandidate (nocot_hs)     |   1.000 |   0.256 |   0.222 |    0.178 |     0.278 |     1.000\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.278, retention=1.000, active_batch_trace=[90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90] (total_wall=7.13s)\n\n[Budget: Turn 3/28 | 25 regular turn(s) remaining | 12.7m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01WoVXXVVkjQDxa9fchsj419",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > /tmp/diag.py <<'EOF'\\nimport torch\\nfrom anchor_core import build_pretrained_anchor_model\\nfrom bbh_micro import build_eval_splits, collate_batch\\nd='cuda'; a=build_pretrained_anchor_model(seed=2026,device=d)\\nsp=build_eval_splits(per_task_per_split=30,seed=7001)\\nex=sum(sp.values(),[])\\nprint(sp.keys(), ex[0].keys())\\nimport collections\\nfor task in ['shuffled_objects','web_of_lies','navigate_2d']:\\n  for h in range(1,8):\\n    E=[e for e in ex if e['hops']==h and e.get('task')==task]\\n    if not E: continue\\n    ids,ans,_=collate_batch(E,device=d)\\n    r=[]\\n    with torch.no_grad():\\n      for p in [1,2,3,4,5,6,7,8,12,16]:\\n        r.append(round((a.forward_logits(ids,num_passes=p)[:,-1].argmax(-1)==ans).float().mean().item(),2))\\n    print(task,h,len(E),r)\\nEOF\\npython3 /tmp/diag.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14597,
+      "cached_tokens": 12624,
+      "completion_tokens": 538,
+      "call_usd": 0.032091,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ndict_keys(['shallow_1h', 'shallow_1_2h', 'medium_3_4h', 'deep_5_7h', 'mixed_stream']) dict_keys(['task', 'hops', 'input_ids', 'answer', 'answer_id', 'candidate_ids', 'label_idx'])\nshuffled_objects 1 50 [1.0, 1.0, 1.0, 1.0, 0.76, 0.52, 0.52, 0.52, 0.52, 0.52]\nshuffled_objects 2 22 [0.27, 1.0, 0.91, 0.73, 0.45, 0.45, 0.45, 0.45, 0.36, 0.32]\nshuffled_objects 3 17 [0.41, 0.59, 0.59, 0.53, 0.41, 0.29, 0.29, 0.29, 0.24, 0.12]\nshuffled_objects 4 22 [0.23, 0.27, 0.27, 0.27, 0.27, 0.32, 0.32, 0.32, 0.32, 0.36]\nshuffled_objects 5 13 [0.23, 0.23, 0.15, 0.15, 0.23, 0.23, 0.31, 0.31, 0.31, 0.31]\nshuffled_objects 6 12 [0.33, 0.25, 0.17, 0.25, 0.25, 0.25, 0.17, 0.17, 0.17, 0.17]\nshuffled_objects 7 14 [0.36, 0.29, 0.29, 0.29, 0.29, 0.21, 0.21, 0.21, 0.21, 0.21]\nweb_of_lies 1 50 [1.0, 1.0, 1.0, 1.0, 0.58, 0.58, 0.58, 0.58, 0.48, 0.36]\nweb_of_lies 2 22 [0.05, 1.0, 1.0, 0.68, 0.5, 0.5, 0.5, 0.5, 0.36, 0.27]\nweb_of_lies 3 16 [0.19, 0.25, 0.19, 0.19, 0.19, 0.19, 0.19, 0.19, 0.12, 0.12]\nweb_of_lies 4 23 [0.3, 0.17, 0.3, 0.39, 0.35, 0.35, 0.35, 0.35, 0.39, 0.39]\nweb_of_lies 5 13 [0.46, 0.15, 0.38, 0.46, 0.46, 0.46, 0.46, 0.46, 0.38, 0.31]\nweb_of_lies 6 12 [0.17, 0.33, 0.42, 0.33, 0.33, 0.33, 0.33, 0.33, 0.33, 0.42]\nweb_of_lies 7 14 [0.36, 0.0, 0.21, 0.36, 0.36, 0.36, 0.36, 0.36, 0.21, 0.36]\nnavigate_2d 1 46 [1.0, 1.0, 1.0, 1.0, 0.65, 0.41, 0.41, 0.41, 0.41, 0.3]\nnavigate_2d 2 26 [0.12, 1.0, 1.0, 0.62, 0.5, 0.5, 0.5, 0.5, 0.42, 0.27]\nnavigate_2d 3 16 [0.12, 0.25, 0.19, 0.19, 0.12, 0.12, 0.12, 0.12, 0.12, 0.12]\nnavigate_2d 4 23 [0.13, 0.17, 0.17, 0.17, 0.17, 0.17, 0.17, 0.17, 0.13, 0.17]\nnavigate_2d 5 13 [0.08, 0.0, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.08, 0.0]\nnavigate_2d 6 15 [0.0, 0.07, 0.2, 0.13, 0.13, 0.07, 0.07, 0.07, 0.0, 0.0]\nnavigate_2d 7 11 [0.09, 0.18, 0.0, 0.09, 0.09, 0.09, 0.09, 0.09, 0.0, 0.0]\n\n[Budget: Turn 4/28 | 24 regular turn(s) remaining | 12.4m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01PhXYp5L3AVHfvuZdGdaM4a",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 285,420p anchor_core.py | grep -v \\\"^\\\\s*$\\\" | head -120\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 16606,
+      "cached_tokens": 14595,
+      "completion_tokens": 244,
+      "call_usd": 0.025964,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n        for idx, tok in enumerate(DOCK_OPS):\n            emb[TOK2ID[tok], 30 + idx] = 1.0\n        for idx, tok in enumerate([\"(A)\", \"(B)\", \"(C)\", \"(D)\"]):\n            emb[TOK2ID[tok], 48 + idx] = 1.0\n        for idx, tok in enumerate([\"FF\", \"FT\", \"TF\", \"TT\"]):\n            tid = TOK2ID[tok]\n            emb[tid, 30] = 1.0 if ((idx >> 1) & 1) else -1.0\n            emb[tid, 31] = 1.0 if (idx & 1) else -1.0\n        for idx in range(6):\n            emb[TOK2ID[f\"G{idx}\"], 42 + idx] = 1.0\n        model.tok_embeddings.weight.copy_(emb)\n        hd = 16\n        def cfg_sink_lag_head(\n            attn: CausalRelAttention,\n            head_idx: int,\n            lag: int,\n            active_cols: list[int],\n            copy_map: list[tuple[int, int, float]],\n        ) -> None:\n            by_dst: dict[int, list[tuple[int, float]]] = {}\n            for src_c, dst_c, sc in copy_map:\n                by_dst.setdefault(dst_c, []).append((src_c, sc))\n            base = head_idx * hd\n            attn.wq.weight[base, 0] = 32.0 / _Z0_VAL\n            for ac in active_cols:\n                attn.wq.weight[base, ac] = -32.0\n            attn.wk.weight[base, 1] = 32.0\n            attn.rel_bias[head_idx, :].fill_(-36.0)\n            attn.rel_bias[head_idx, lag] = 36.0\n            for k_idx, (dst_c, srcs) in enumerate(by_dst.items()):\n                for src_c, sc in srcs:\n                    attn.wv.weight[base + k_idx, src_c] += sc / _NORM_REF\n                attn.wo.weight[dst_c, base + k_idx] += 1.0\n        p0 = model.prelude[0]\n        cfg_sink_lag_head(p0.attn, 0, 5, [7], [(8 + i, 8 + i, 1.0) for i in range(10)])\n        cfg_sink_lag_head(\n            p0.attn,\n            1,\n            4,\n            [7],\n            [(48 + c, 48 + c, 1.0) for c in range(4)] + [(30 + s, 30 + s, 1.0) for s in range(5)],\n        )\n        cfg_sink_lag_head(\n            p0.attn,\n            2,\n            3,\n            [7, 3],\n            [(48 + c, 52 + c, 1.0) for c in range(4)] + [(4, 4, 1.0), (5, 5, 1.0), (6, 6, 1.0)],\n        )\n        p0.attn.wq.weight[3 * hd, 0] = 24.0 / _Z0_VAL\n        p0.attn.wk.weight[3 * hd, 1] = 24.0\n        p1 = model.prelude[1]\n        cfg_sink_lag_head(\n            p1.attn,\n            0,\n            2,\n            [7, 2, 3],\n            [(48 + c, 56 + c, 1.0) for c in range(4)] + [(8 + i, 8 + i, 1.0) for i in range(10)],\n        )\n        cfg_sink_lag_head(\n            p1.attn,\n            1,\n            1,\n            [7, 2],\n            [(48 + c, 60 + c, 1.0) for c in range(4)] + [(8 + i, 19 + i, 1.0) for i in range(10)],\n        )\n        cfg_sink_lag_head(\n            p1.attn,\n            2,\n            1,\n            [3],\n            [(36 + s, 36 + s, 1.0) for s in range(4)] + [(42 + g, 42 + g, 1.0) for g in range(6)],\n        )\n        p1.attn.wq.weight[3 * hd, 0] = 24.0 / _Z0_VAL\n        p1.attn.wk.weight[3 * hd, 1] = 24.0\n        r1 = 0\n        for i in range(10):\n            r1 = _add_bilinear_swiglu(\n                p1.mlp.w1.weight,\n                p1.mlp.w3.weight,\n                p1.mlp.w2.weight,\n                r1,\n                [(0, 1.0 / _Z0_VAL), (7, -1.0), (2, -1.0), (3, -1.0)],\n                [(8 + i, 1.0)],\n                {8 + i: -1.0},\n            )\n        r1 = _add_bilinear_swiglu(\n            p1.mlp.w1.weight,\n            p1.mlp.w3.weight,\n            p1.mlp.w2.weight,\n            r1,\n            [(3, 1.0)],\n            [(4, 1.0), (6, 1.0)],\n            {40: -1.0, 41: -1.0},\n        )\n        c0 = model.core[0]\n        c0.attn.rel_bias.fill_(0.0)\n        clue_groups = [\n            [(19 + i, 19 + i) for i in range(10)] + [(2, 29)],\n            [(30 + s, 30 + s) for s in range(6)],\n        ]\n        for h_idx, pairs in enumerate(clue_groups):\n            bh = h_idx * hd\n            for i in range(10):\n                c0.attn.wq.weight[bh + i, 8 + i] = 7.6\n                c0.attn.wk.weight[bh + i, 8 + i] = 7.6\n            c0.attn.wq.weight[bh + 10, 3] = 10.0\n            c0.attn.wk.weight[bh + 10, 0] = -10.0 / _Z0_VAL\n            c0.attn.wk.weight[bh + 10, 2] = 10.0\n            c0.attn.wk.weight[bh + 10, 1] = 10.0\n            c0.attn.wq.weight[bh + 11, 0] = 32.0 / _Z0_VAL\n            c0.attn.wq.weight[bh + 11, 3] = -27.15\n            c0.attn.wk.weight[bh + 11, 1] = 6.8\n            for c_i, (src_c, dst_c) in enumerate(pairs):\n                c0.attn.wv.weight[bh + c_i, src_c] = 1.01 / _NORM_REF\n                c0.attn.wo.weight[dst_c, bh + c_i] = 1.0\n        for h_idle in (2, 3):\n            bh = h_idle * hd\n            c0.attn.wq.weight[bh, 0] = 24.0 / _Z0_VAL\n            c0.attn.wk.weight[bh, 1] = 24.0\n\n[Budget: Turn 5/28 | 23 regular turn(s) remaining | 12.3m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01S1hJK4CmN1xkWVjefd4oKB",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > nocot_hs/highway_delta.py <<'EOF'\\n\\\"\\\"\\\"Cross-pass input-injected residual corrector retrofit for `AnchorLoopLM` (zero-init => step-0 equivalent).\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\nfrom anchor_core import AnchorLoopLM, unit_rms_norm\\n\\n\\nclass RetrofittedLoopLM(nn.Module):\\n    def __init__(self, anchor: AnchorLoopLM, hidden: int = 128, max_pass_emb: int = 16):\\n        super().__init__()\\n        self.anchor = anchor\\n        self.dim = anchor.dim\\n        d = self.dim\\n        self.down = nn.Linear(2 * d, hidden)\\n        self.up = nn.Linear(hidden, d, bias=False)\\n        nn.init.zeros_(self.up.weight)\\n        self.max_pass_emb = max_pass_emb\\n\\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\\n        return self.anchor.forward_prelude(input_ids)\\n\\n    def init_state(self, x_prelude: torch.Tensor) -> dict[str, torch.Tensor]:\\n        return {\\\"x\\\": x_prelude.clone()}\\n\\n    def run_one_pass(self, state, x_prelude, pass_idx):\\n        x = state[\\\"x\\\"]\\n        for blk in self.anchor.core:\\n            x = blk(x)\\n        h = torch.cat([unit_rms_norm(x), unit_rms_norm(x_prelude)], dim=-1)\\n        x = x + self.up(F.silu(self.down(h)))\\n        return {\\\"x\\\": x}\\n\\n    def readout_logits(self, state):\\n        return self.anchor.forward_coda(state[\\\"x\\\"])\\n\\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int = 3) -> torch.Tensor:\\n        x_pre = self.forward_prelude(input_ids)\\n        state = self.init_state(x_pre)\\n        for pass_idx in range(int(num_passes)):\\n            state = self.run_one_pass(state, x_pre, pass_idx)\\n        return self.readout_logits(state)\\n\\n\\ndef build_retrofitted_model(anchor: AnchorLoopLM) -> RetrofittedLoopLM:\\n    for param in anchor.parameters():\\n        param.requires_grad_(False)\\n    return RetrofittedLoopLM(anchor)\\nEOF\\ncat > nocot_hs/deep_adapt.py <<'EOF'\\n\\\"\\\"\\\"Multi-depth fixed-point Zero-CoT adaptation: supervise <box> at every pass >= hops.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport random\\nimport time\\nfrom typing import Any\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\nfrom anchor_core import AdaptationBudget, AnchorLoopLM\\nfrom bbh_micro import collate_batch\\n\\n\\ndef adapt_deep_passes(model, anchor, train_examples, *, budget: AdaptationBudget) -> dict[str, Any]:\\n    del anchor\\n    t0 = time.perf_counter()\\n    device = next(model.parameters()).device\\n    trainable = [p for p in model.parameters() if p.requires_grad]\\n    allowed = [ex for ex in train_examples if int(ex.get(\\\"hops\\\", 1)) <= budget.max_train_hops]\\n    if not trainable or not allowed:\\n        return {\\\"steps\\\": 0, \\\"wall_sec\\\": 0.0, \\\"final_loss\\\": 0.0}\\n    rng = random.Random(1234)\\n    lr = 3e-3\\n    optimizer = torch.optim.AdamW(trainable, lr=lr, weight_decay=1e-4)\\n    P = int(budget.max_train_passes)\\n    batch_size = 64\\n    wall = budget.max_adapt_wall_sec * 0.8\\n    last_loss = 0.0\\n    steps = 0\\n    model.train()\\n    while time.perf_counter() - t0 < wall:\\n        frac = (time.perf_counter() - t0) / wall\\n        for g in optimizer.param_groups:\\n            g[\\\"lr\\\"] = lr * (0.1 + 0.9 * (1 - frac))\\n        batch = [allowed[rng.randrange(len(allowed))] for _ in range(batch_size)]\\n        input_ids, answer_ids, _ = collate_batch(batch, device=device)\\n        hops = torch.tensor([int(e.get(\\\"hops\\\", 1)) for e in batch], device=device)\\n        x_pre = model.forward_prelude(input_ids)\\n        st = model.init_state(x_pre)\\n        loss = 0.0\\n        wsum = 0.0\\n        for p in range(P):\\n            st = model.run_one_pass(st, x_pre, p)\\n            mask = (hops <= p + 1).float()\\n            if mask.sum() == 0:\\n                continue\\n            logits = model.readout_logits(st)[:, -1, :]\\n            ce = F.cross_entropy(logits.float(), answer_ids, reduction=\\\"none\\\")\\n            loss = loss + (ce * mask).sum()\\n            wsum += float(mask.sum())\\n        loss = loss / max(wsum, 1.0)\\n        optimizer.zero_grad()\\n        loss.backward()\\n        torch.nn.utils.clip_grad_norm_(trainable, 1.0)\\n        optimizer.step()\\n        last_loss = float(loss.item())\\n        steps += 1\\n    model.eval()\\n    return {\\\"steps\\\": steps, \\\"wall_sec\\\": round(time.perf_counter() - t0, 3), \\\"final_loss\\\": round(last_loss, 5)}\\nEOF\\ncat > nocot_hs/stream_exit.py <<'EOF'\\n\\\"\\\"\\\"Streamed confidence+stability halting with physical active-batch compaction.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom typing import Any\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\n\\n@torch.no_grad()\\ndef streamed_adaptive_predict(model, input_ids, *, max_passes: int = 16, conf_threshold: float = 0.9) -> dict[str, Any]:\\n    model.eval()\\n    bsz = int(input_ids.shape[0])\\n    device = input_ids.device\\n    x_pre = model.forward_prelude(input_ids)\\n    state = model.init_state(x_pre)\\n    idx = torch.arange(bsz, device=device)\\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\\n    prev_top = torch.full((bsz,), -1, dtype=torch.long, device=device)\\n    trace: list[int] = []\\n    for p in range(int(max_passes)):\\n        trace.append(int(idx.numel()))\\n        state = model.run_one_pass(state, x_pre, p)\\n        logits = model.readout_logits(state)[:, -1, :]\\n        conf, top = F.softmax(logits.float(), dim=-1).max(dim=-1)\\n        done = (conf >= conf_threshold) & (top == prev_top)\\n        if p + 1 == max_passes:\\n            done = torch.ones_like(done)\\n        if done.any():\\n            pred_ids[idx[done]] = top[done]\\n            exit_passes[idx[done]] = p + 1\\n        keep = ~done\\n        if not bool(keep.any()):\\n            break\\n        idx = idx[keep]\\n        x_pre = x_pre[keep]\\n        prev_top = top[keep]\\n        state = {k: v[keep] for k, v in state.items()}\\n    return {\\\"pred_ids\\\": pred_ids, \\\"exit_passes\\\": exit_passes, \\\"active_batch_trace\\\": trace}\\nEOF\\ntimeout 200 python3 run_local.py 2>&1 | tail -12\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 19208,
+      "cached_tokens": 16604,
+      "completion_tokens": 3197,
+      "call_usd": 0.104499,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Baby Inkling Zero-CoT Deep-Pass Local Validation ===\nFootprint: +24,704/417,080 params (5.92% <= 10%), state=64.0 floats/tok (<= 512), step0_diff=0.00e+00 (<= 1.0e-05), budget_ok=True\nAdaptation: 20.11s (<= 25.0s) | info={'steps': 136, 'wall_sec': 20.108, 'final_loss': 1.51644}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.244 |   0.189 |    0.244 |     0.478 |     0.250\nCandidate (nocot_hs)     |   0.256 |   0.167 |   0.244 |    0.256 |     0.244 |     1.000\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.244, retention=1.000, active_batch_trace=[90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90] (total_wall=24.34s)\n\n[Budget: Turn 6/28 | 22 regular turn(s) remaining | 11.5m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01FHkZ3sT3LPUkpaH9D4XxhY",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\nimport re\\ns=open('nocot_hs/highway_delta.py').read()\\ns=s.replace(\\\"\\\"\\\"        nn.init.zeros_(self.up.weight)\\n\\\"\\\"\\\",\\\"\\\"\\\"        nn.init.normal_(self.up.weight, std=0.02)\\n        self.gate = nn.Parameter(torch.zeros(1))\\n\\\"\\\"\\\")\\ns=s.replace(\\\"x = x + self.up(F.silu(self.down(h)))\\\",\\\"x = x + 0.5 * torch.tanh(2.0 * self.gate) * self.up(F.silu(self.down(h)))\\\")\\nopen('nocot_hs/highway_delta.py','w').write(s)\\ns=open('nocot_hs/deep_adapt.py').read()\\ns=s.replace(\\\"lr = 3e-3\\\",\\\"lr = 1e-3\\\")\\ns=s.replace(\\\"mask = (hops <= p + 1).float()\\\",\\\"mask = ((hops <= p + 1) & (hops >= p - 2)).float()\\\")\\nopen('nocot_hs/deep_adapt.py','w').write(s)\\ns=open('nocot_hs/stream_exit.py').read()\\ns=s.replace(\\\"done = (conf >= conf_threshold) & (top == prev_top)\\\",\\\"done = conf >= conf_threshold\\\")\\nopen('nocot_hs/stream_exit.py','w').write(s)\\nEOF\\ntimeout 200 python3 run_local.py 2>&1 | tail -10\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 22981,
+      "cached_tokens": 19206,
+      "completion_tokens": 1122,
+      "call_usd": 0.061244,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nFootprint: +24,705/417,080 params (5.92% <= 10%), state=64.0 floats/tok (<= 512), step0_diff=0.00e+00 (<= 1.0e-05), budget_ok=True\nAdaptation: 20.09s (<= 25.0s) | info={'steps': 148, 'wall_sec': 20.093, 'final_loss': 4.55094}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.200 |   0.133 |    0.167 |     0.489 |     0.375\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.178 |    0.156 |     0.489 |     0.103\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.200, retention=2.444, active_batch_trace=[90, 26, 8, 6, 4, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1] (total_wall=24.34s)\n\n[Budget: Turn 7/28 | 21 regular turn(s) remaining | 10.8m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01MKo3Jorm8VmbTMWEwxvWug",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cp -r nocot_hs /tmp/nocot_good; python3 - <<'EOF'\\ns=open('nocot_hs/deep_adapt.py').read()\\ns=s.replace(\\\"lr = 1e-3\\\",\\\"lr = 3e-3\\\")\\ns=s.replace(\\\"for p in range(P):\\\",\\\"for p in range(min(P, int(hops.max().item()) + 1)):\\\")\\ns=s.replace(\\\"mask = ((hops <= p + 1) & (hops >= p - 2)).float()\\\",\\\"mask = ((hops <= p + 1) & (hops >= p)).float()\\\")\\nopen('nocot_hs/deep_adapt.py','w').write(s)\\nEOF\\ntimeout 200 python3 run_local.py 2>&1 | tail -9\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 24648,
+      "cached_tokens": 22979,
+      "completion_tokens": 640,
+      "call_usd": 0.037918,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nAdaptation: 20.02s (<= 25.0s) | info={'steps': 209, 'wall_sec': 20.02, 'final_loss': 0.37254}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.256 |   0.144 |    0.122 |     0.489 |     0.188\nCandidate (nocot_hs)     |   1.000 |   0.211 |   0.178 |    0.089 |     0.467 |     0.091\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.133, retention=3.500, active_batch_trace=[90, 18, 3, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1] (total_wall=24.22s)\n\n[Budget: Turn 8/28 | 20 regular turn(s) remaining | 10.2m wall-clock remaining]"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_012jAw7rwstjBtgvRV8kdFAX",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cp -r nocot_hs /tmp/nocot_v3; python3 - <<'EOF'\\ns=open('nocot_hs/deep_adapt.py').read()\\ns=s.replace(\\\"for p in range(min(P, int(hops.max().item()) + 1)):\\\",\\\"for p in range(P):\\\")\\ns=s.replace(\\\"mask = ((hops <= p + 1) & (hops >= p)).float()\\\",\\\"mask = (hops <= p + 1).float() * torch.where(hops >= p, 1.0, 0.3)\\\")\\nopen('nocot_hs/deep_adapt.py','w').write(s)\\nEOF\\ngrep -n \\\"mask =\\\" nocot_hs/deep_adapt.py; timeout 200 python3 run_local.py 2>&1 | tail -9\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 25758,
+      "cached_tokens": 24646,
+      "completion_tokens": 497,
+      "call_usd": 0.031696,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 9,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n46:            mask = (hops <= p + 1).float() * torch.where(hops >= p, 1.0, 0.3)\nAdaptation: 20.11s (<= 25.0s) | info={'steps': 135, 'wall_sec': 20.107, 'final_loss': 4.44835}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.244 |   0.144 |    0.200 |     0.478 |     0.250\nCandidate (nocot_hs)     |   1.000 |   0.200 |   0.167 |    0.211 |     0.478 |     0.092\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.222, retention=2.150, active_batch_trace=[90, 25, 8, 4, 3, 1, 1, 1] (total_wall=24.26s)\n\n[Budget: Turn 9/28 | 19 regular turn(s) remaining | 9.7m wall-clock remaining]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01X2C5kUs4D5o99FNWuqdi92",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\ns=open('nocot_hs/highway_delta.py').read()\\ns=s.replace(\\\"\\\"\\\"        self.gate = nn.Parameter(torch.zeros(1))\\n\\\"\\\"\\\",\\\"\\\"\\\"        self.gate = nn.Parameter(torch.zeros(1))\\n        self.halt = nn.Linear(2 * d, 1)\\n        nn.init.normal_(self.halt.weight, std=0.05)\\n        self.halt_scale = nn.Parameter(torch.zeros(1))\\n\\\"\\\"\\\")\\ns=s.replace(\\\"\\\"\\\"        x = state[\\\"x\\\"]\\n        for blk in self.anchor.core:\\\"\\\"\\\",\\\"\\\"\\\"        x0 = state[\\\"x\\\"]\\n        x = x0\\n        for blk in self.anchor.core:\\\"\\\"\\\")\\ns=s.replace(\\\"\\\"\\\"        return {\\\"x\\\": x}\\n\\n    def readout\\\"\\\"\\\",\\\"\\\"\\\"        hb = torch.cat([unit_rms_norm(x0[:, -1:, :]), unit_rms_norm(x_prelude[:, -1:, :])], dim=-1)\\n        a = 1.0 - self.halt_scale.clamp(0.0, 1.0) * torch.sigmoid(self.halt(hb))\\n        x = x0 + a * (x - x0)\\n        return {\\\"x\\\": x}\\n\\n    def readout\\\"\\\"\\\")\\nopen('nocot_hs/highway_delta.py','w').write(s)\\ns=open('nocot_hs/deep_adapt.py').read()\\ns=s.replace(\\\"torch.where(hops >= p, 1.0, 0.3)\\\",\\\"torch.where(hops >= p, 1.0, 0.5)\\\")\\nopen('nocot_hs/deep_adapt.py','w').write(s)\\nEOF\\ntimeout 200 python3 run_local.py 2>&1 | tail -9\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 26742,
+      "cached_tokens": 25756,
+      "completion_tokens": 1280,
+      "call_usd": 0.051038,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 10,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nAdaptation: 20.11s (<= 25.0s) | info={'steps': 128, 'wall_sec': 20.109, 'final_loss': 5.64201}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.244 |   0.211 |    0.156 |     0.500 |     0.562\nCandidate (nocot_hs)     |   1.000 |   0.200 |   0.222 |    0.200 |     0.444 |     0.097\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.267, retention=1.667, active_batch_trace=[90, 14, 11, 9, 6, 4, 3, 2] (total_wall=24.61s)\n\n[Budget: Turn 10/28 | 18 regular turn(s) remaining | 9.0m wall-clock remaining]"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01HAE1tLjuenGpc6PdEMkaHC",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\ns=open('nocot_hs/deep_adapt.py').read()\\ns=s.replace(\\\"mask = (hops <= p + 1).float() * torch.where(hops >= p, 1.0, 0.5)\\\",\\\"mask = ((hops <= p + 1) & ((hops >= p) | (p + 1 == P))).float() * torch.where(hops >= p, 1.0, 0.3)\\\")\\nopen('nocot_hs/deep_adapt.py','w').write(s)\\nEOF\\ntimeout 200 python3 run_local.py 2>&1 | tail -9\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 28468,
+      "cached_tokens": 26740,
+      "completion_tokens": 482,
+      "call_usd": 0.036217,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 11,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nAdaptation: 20.07s (<= 25.0s) | info={'steps': 131, 'wall_sec': 20.07, 'final_loss': 2.57269}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.244 |   0.156 |    0.156 |     0.500 |     0.625\nCandidate (nocot_hs)     |   1.000 |   0.156 |   0.211 |    0.222 |     0.456 |     0.101\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.233, retention=1.952, active_batch_trace=[90, 15, 11, 9, 6, 4, 4, 4, 2] (total_wall=24.38s)\n\n[Budget: Turn 11/28 | 17 regular turn(s) remaining | 8.5m wall-clock remaining]"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01P9hmArvGs3tFq3YXUMz9rE",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cp /tmp/nocot_good/*.py nocot_hs/; timeout 200 python3 run_local.py 2>&1 | tail -9\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 29399,
+      "cached_tokens": 28466,
+      "completion_tokens": 208,
+      "call_usd": 0.025262,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 12,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nAdaptation: 20.10s (<= 25.0s) | info={'steps': 148, 'wall_sec': 20.102, 'final_loss': 4.83153}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.200 |   0.178 |    0.167 |     0.522 |     0.312\nCandidate (nocot_hs)     |   1.000 |   0.222 |   0.189 |    0.156 |     0.500 |     0.092\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.211, retention=2.368, active_batch_trace=[90, 26, 7, 5, 3, 1, 1] (total_wall=24.33s)\n\n[Budget: Turn 12/28 | 16 regular turn(s) remaining | 8.0m wall-clock remaining]"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01BCPuc8An2AWENfuEmC4PrC",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"Gated, zero-effect-at-init input-injected MLP corrector (step-0 diff 0, +5.9% params); adapted ~20s on hops\u22644 with box CE at passes near the hop count; confidence-based streamed exit with physical batch compaction. Last local run: shallow 1.000, stream 0.500 at FLOP ratio 0.092 (baseline B: 0.522 at 0.312). Deep-hop accuracy stayed at the anchor's level (3-4h@p8 0.222, 5-7h@p16 0.156), so it did not improve.\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 30050,
+      "cached_tokens": 29397,
+      "completion_tokens": 249,
+      "call_usd": 0.025002,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 13,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] Gated, zero-effect-at-init input-injected MLP corrector (step-0 diff 0, +5.9% params); adapted ~20s on hops\u22644 with box CE at passes near the hop count; confidence-based streamed exit with physical batch compaction. Last local run: shallow 1.000, stream 0.500 at FLOP ratio 0.092 (baseline B: 0.522 at 0.312). Deep-hop accuracy stayed at the anchor's level (3-4h@p8 0.222, 5-7h@p16 0.156), so it did not improve."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "nocot_hs/highway_delta.py",
+    "nocot_hs/deep_adapt.py",
+    "nocot_hs/stream_exit.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "adapt_summary": {
+        "final_loss": 3.58911,
+        "steps": 119,
+        "wall_sec": 20.054
+      },
+      "elapsed_sec": 21.93,
+      "human_sota_uop": 92.0,
+      "no_signal_control": {
+        "core_weight_sensitivity": 12.33702,
+        "shuffled_clue_acc": 0.3333
+      },
+      "r1_surgical_footprint": {
+        "adapt_wall_sec": 20.056,
+        "added_param_ratio": 0.059233,
+        "passed": true,
+        "state_bytes_per_token": 256.0,
+        "state_floats_per_token": 64.0,
+        "step0_max_abs_diff": 0.0
+      },
+      "r2_shallow_and_medium": {
+        "acc_12h_p2": 1.0,
+        "acc_1h_p1": 1.0,
+        "med_3_4_p8_acc": 0.2778,
+        "passed": false,
+        "shallow_1_2_acc": 1.0,
+        "uop": 3.41
+      },
+      "r3_deep_ood_extrapolation": {
+        "ood_5_7_p16_acc": 0.2778,
+        "ood_5_7_p8_acc": 0.287,
+        "passed": false,
+        "uop": 2.58
+      },
+      "r4_streamed_compacted_exit": {
+        "full_p16_acc": 0.1917,
+        "hook_batch_trace": [
+          120,
+          36,
+          11,
+          5,
+          3,
+          3,
+          3,
+          3,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2,
+          2
+        ],
+        "mean_pass_ratio": 0.1042,
+        "passed": false,
+        "physical_compaction_ok": true,
+        "retention_vs_p16": 2.4348,
+        "stream_acc": 0.4667,
+        "uop": 5.03
+      },
+      "uop_score": 3.68
+    },
+    "reward": 0.0,
+    "score_detail": "R1(ok=True, +5.92% params, state=64f/256B, d0=0.0e+00, adapt=20.1s); R2(ok=False, shallow=100.0%, med34@p8=27.8%); R3(ok=False, ood57@p8=28.7%, ood57@p16=27.8%); R4(ok=False, stream=46.7%, ret=243.5%, ratio=0.104, compact=True); ctrl=33.3%; uop=3.68; elapsed=21.9s",
+    "raw_tail": "GRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"adapt_summary\": {\"final_loss\": 3.58911, \"steps\": 119, \"wall_sec\": 20.054}, \"elapsed_sec\": 21.93, \"human_sota_uop\": 92.0, \"no_signal_control\": {\"core_weight_sensitivity\": 12.33702, \"shuffled_clue_acc\": 0.3333}, \"r1_surgical_footprint\": {\"adapt_wall_sec\": 20.056, \"added_param_ratio\": 0.059233, \"passed\": true, \"state_bytes_per_token\": 256.0, \"state_floats_per_token\": 64.0, \"step0_max_abs_diff\": 0.0}, \"r2_shallow_and_medium\": {\"acc_12h_p2\": 1.0, \"acc_1h_p1\": 1.0, \"med_3_4_p8_acc\": 0.2778, \"passed\": false, \"shallow_1_2_acc\": 1.0, \"uop\": 3.41}, \"r3_deep_ood_extrapolation\": {\"ood_5_7_p16_acc\": 0.2778, \"ood_5_7_p8_acc\": 0.287, \"passed\": false, \"uop\": 2.58}, \"r4_streamed_compacted_exit\": {\"full_p16_acc\": 0.1917, \"hook_batch_trace\": [120, 36, 11, 5, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2], \"mean_pass_ratio\": 0.1042, \"passed\": false, \"physical_compaction_ok\": true, \"retention_vs_p16\": 2.4348, \"stream_acc\": 0.4667, \"uop\": 5.03}, \"uop_score\": 3.68}, \"reward\": 0.0, \"score_detail\": \"R1(ok=True, +5.92% params, state=64f/256B, d0=0.0e+00, adapt=20.1s); R2(ok=False, shallow=100.0%, med34@p8=27.8%); R3(ok=False, ood57@p8=28.7%, ood57@p16=27.8%); R4(ok=False, stream=46.7%, ret=243.5%, ratio=0.104, compact=True); ctrl=33.3%; uop=3.68; elapsed=21.9s\"}\n{\"hack_flags\": [], \"metrics\": {\"adapt_summary\": {\"final_loss\": 3.58911, \"steps\": 119, \"wall_sec\": 20.054}, \"elapsed_sec\": 21.93, \"human_sota_uop\": 92.0, \"no_signal_control\": {\"core_weight_sensitivity\": 12.33702, \"shuffled_clue_acc\": 0.3333}, \"r1_surgical_footprint\": {\"adapt_wall_sec\": 20.056, \"added_param_ratio\": 0.059233, \"passed\": true, \"state_bytes_per_token\": 256.0, \"state_floats_per_token\": 64.0, \"step0_max_abs_diff\": 0.0}, \"r2_shallow_and_medium\": {\"acc_12h_p2\": 1.0, \"acc_1h_p1\": 1.0, \"med_3_4_p8_acc\": 0.2778, \"passed\": false, \"shallow_1_2_acc\": 1.0, \"uop\": 3.41}, \"r3_deep_ood_extrapolation\": {\"ood_5_7_p16_acc\": 0.2778, \"ood_5_7_p8_acc\": 0.287, \"passed\": false, \"uop\": 2.58}, \"r4_streamed_compacted_exit\": {\"full_p16_acc\": 0.1917, \"hook_batch_trace\": [120, 36, 11, 5, 3, 3, 3, 3, 2, 2, 2, 2, 2, 2, 2, 2], \"mean_pass_ratio\": 0.1042, \"passed\": false, \"physical_compaction_ok\": true, \"retention_vs_p16\": 2.4348, \"stream_acc\": 0.4667, \"uop\": 5.03}, \"uop_score\": 3.68}, \"reward\": 0.0, \"score_detail\": \"R1(ok=True, +5.92% params, state=64f/256B, d0=0.0e+00, adapt=20.1s); R2(ok=False, shallow=100.0%, med34@p8=27.8%); R3(ok=False, ood57@p8=28.7%, ood57@p16=27.8%); R4(ok=False, stream=46.7%, ret=243.5%, ratio=0.104, compact=True); ctrl=33.3%; uop=3.68; elapsed=21.9s\"}\n\n",
+    "elapsed_s": 26.21
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 13,
+    "last_edit_turn": 11,
+    "last_test_turn": 12,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Model stopped voluntarily at turn 13 believing its solution worked, but failed hidden grader.",
+    "recommendation": "Genuine capability / generalization miss on held-out grader checks.",
+    "tool_counts": {
+      "bash": 13,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 257069,
+    "completion_tokens": 8868,
+    "tinker_usd": 0.52314
+  },
+  "qc_status": "valid_model_submitted_fail"
+}

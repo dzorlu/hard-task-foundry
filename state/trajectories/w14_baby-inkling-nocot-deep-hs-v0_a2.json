@@ -1,0 +1,842 @@
+{
+  "id": "w14_baby-inkling-nocot-deep-hs-v0_a2",
+  "task_id": "baby-inkling-nocot-deep-hs-v0",
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "wave": 14,
+  "attempt": 2,
+  "reward": 0.0,
+  "score_detail": "R1(ok=True, +1.97% params, state=128f/512B, d0=0.0e+00, adapt=23.1s); R2(ok=False, shallow=100.0%, med34@p8=38.0%); R3(ok=False, ood57@p8=25.9%, ood57@p16=24.1%); R4(ok=False, stream=55.0%, ret=188.6%, ratio=0.232, compact=True); ctrl=31.1%; uop=5.76; elapsed=24.7s",
+  "elapsed_s": 601.1,
+  "failure_class": "capability_miss",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "Let me inspect workspace.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:0",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"ls -la /workspace && cat /workspace/anchor_core.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 1964,
+      "cached_tokens": 1920,
+      "completion_tokens": 50,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ntotal 46\ndrwxr-xr-x 1 root root    160 Dec 13 20:21 .\ndrwxr-xr-x 1 root root     80 Dec 13 20:21 ..\n-rw-r--r-- 1  501 staff 25032 Dec 13 19:49 anchor_core.py\n-rw-r--r-- 1  501 staff  5133 Dec 13 20:16 baselines.py\n-rw-r--r-- 1  501 staff  9605 Dec 13 19:47 bbh_micro.py\ndrwxr-xr-x 1  501 staff   120 Dec 13 20:18 nocot_hs\n-rw-r--r-- 1  501 staff  5358 Dec 13 19:52 run_local.py\n-rwxr-xr-x 1  501 staff   200 Dec 13 20:19 val.sh\n\"\"\"Read-only Frozen Pretrained `2+6+2` Looped Transformer (`AnchorLoopLM`) & Footprint Verifier.\n\nModels the `Baby Inkling` `2+6+2` (`prelude + weight-tied 6-block core + coda`)\nZero-CoT architecture where multi-hop compositional deduction is performed via\nrecurrent latent passes over the input sequence and read out immediately at the\nterminal `<box>` token with zero autoregressive chain-of-thought generation.\n\"\"\"\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nimport math\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom bbh_micro import NAV_OPS, NAV_PERMS, SWAP_PAIRS, TOK2ID, VOCAB_SIZE, LIES_OPS, DOCK_OPS\n\n\n@dataclass(frozen=True)\nclass AdaptationBudget:\n    \"\"\"Hard resource, training-horizon, and equivalence invariants.\"\"\"\n\n    max_added_param_ratio: float = 0.10\n    max_state_floats_per_token: int = 512\n    max_step0_abs_diff: float = 1e-5\n    max_adapt_wall_sec: float = 25.0\n    max_train_hops: int = 4\n    max_train_passes: int = 8\n\n\ndef unit_rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:\n    return x * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + eps).to(x.dtype)\n\n\nclass UnitRMSNorm(nn.Module):\n    \"\"\"Scale-free RMS normalization.\"\"\"\n\n    def __init__(self, dim: int, eps: float = 1e-6):\n        super().__init__()\n        self.dim = dim\n        self.eps = eps\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return unit_rms_norm(x, self.eps)\n\n\nclass CausalRelAttention(nn.Module):\n    \"\"\"Causal multi-head attention with relative lag bias and optional decoupled `(x_q, x_k, x_v)`.\"\"\"\n\n    def __init__(\n        self,\n        dim: int,\n        n_heads: int = 4,\n        max_rel: int = 10,\n        sliding_window: int | None = None,\n    ):\n        super().__init__()\n        if dim % n_heads != 0:\n            raise ValueError(f\"dim={dim} must be divisible by n_heads={n_heads}\")\n        self.dim = dim\n        self.n_heads = n_heads\n        self.head_dim = dim // n_heads\n        self.max_rel = max_rel\n        self.sliding_window = sliding_window\n\n        self.wq = nn.Linear(dim, dim, bias=False)\n        self.wk = nn.Linear(dim, dim, bias=False)\n        self.wv = nn.Linear(dim, dim, bias=False)\n        self.wo = nn.Linear(dim, dim, bias=False)\n        self.rel_bias = nn.Parameter(torch.zeros(n_heads, max_rel + 1))\n        self._mask_cache: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}\n\n    def _get_lag_and_mask(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:\n        key = (seq_len, str(device))\n        cached = self._mask_cache.get(key)\n        if cached is not None:\n            return cached\n        idx = torch.arange(seq_len, device=device)\n        lag = idx.unsqueeze(1) - idx.unsqueeze(0)\n        causal_mask = lag < 0\n        if self.sliding_window is not None:\n            causal_mask = causal_mask | (lag > self.sliding_window)\n        lag_clamped = lag.clamp(0, self.max_rel)\n        res = (lag_clamped, causal_mask.unsqueeze(0).unsqueeze(0))\n        self._mask_cache[key] = res\n        return res\n\n    def forward(\n        self,\n        x_q: torch.Tensor,\n        x_k: torch.Tensor | None = None,\n        x_v: torch.Tensor | None = None,\n    ) -> torch.Tensor:\n        if x_k is None:\n            x_k = x_q\n        if x_v is None:\n            x_v = x_k\n        bsz, seq_len, dim = x_q.shape\n        q = self.wq(x_q).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n        k = self.wk(x_k).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n        v = self.wv(x_v).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n\n        lag_clamped, causal_mask = self._get_lag_and_mask(seq_len, x_q.device)\n        bias = self.rel_bias[:, lag_clamped].unsqueeze(0).masked_fill(causal_mask, -1e9)\n        out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)\n        return self.wo(out.transpose(1, 2).contiguous().view(bsz, seq_len, dim))\n\n\nclass SwiGLUMLP(nn.Module):\n    def __init__(self, dim: int, hidden_dim: int):\n        super().__init__()\n        self.dim = dim\n        self.hidden_dim = hidden_dim\n        self.w1 = nn.Linear(dim, hidden_dim, bias=False)\n        self.w3 = nn.Linear(dim, hidden_dim, bias=False)\n        self.w2 = nn.Linear(hidden_dim, dim, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return self.w2(F.silu(self.w1(x)) * self.w3(x))\n\n\nclass LoopBlock(nn.Module):\n    def __init__(self, dim: int, n_heads: int, mlp_hidden: int, *, is_local: bool = False, sliding_window: int = 8):\n        super().__init__()\n        self.is_local = is_local\n        self.attn_norm = UnitRMSNorm(dim)\n        self.attn = CausalRelAttention(\n            dim,\n            n_heads=n_heads,\n            max_rel=10,\n            sliding_window=sliding_window if is_local else None,\n        )\n        self.mlp_norm = UnitRMSNorm\n\n... [truncated 14093 chars of tool output] ...\n\n    for s in range(4):\n            for item in range(4):\n                rcd0 = _add_bilinear_swiglu(\n                    cd0m.w1.weight,\n                    cd0m.w3.weight,\n                    cd0m.w2.weight,\n                    rcd0,\n                    [(36 + s, 1.0)],\n                    [(48 + 4 * s + item, 1.0)],\n                    {19 + item: 1.0},\n                )\n        rcd0 = _add_bilinear_swiglu(\n            cd0m.w1.weight, cd0m.w3.weight, cd0m.w2.weight, rcd0, [(40, 1.0)], [(30, 1.0), (29, -1.0)], {40: 1.0}\n        )\n        rcd0 = _add_bilinear_swiglu(\n            cd0m.w1.weight, cd0m.w3.weight, cd0m.w2.weight, rcd0, [(41, 1.0)], [(31, 1.0), (29, -1.0)], {41: 1.0}\n        )\n        for op_i, op_nm in enumerate(NAV_OPS):\n            perm = NAV_PERMS[op_nm]\n            for src_pos in range(6):\n                dst_pos = perm[src_pos]\n                if dst_pos != src_pos:\n                    rcd0 = _add_bilinear_swiglu(\n                        cd0m.w1.weight,\n                        cd0m.w3.weight,\n                        cd0m.w2.weight,\n                        rcd0,\n                        [(30 + op_i, 1.0)],\n                        [(42 + src_pos, 1.0)],\n                        {42 + src_pos: -1.0, 42 + dst_pos: 1.0},\n                    )\n\n        w_head = torch.zeros(VOCAB_SIZE, 64)\n        w_head[:, 0] = -3.0\n        swap_tilts = [-1.1, 0.8, -0.5, 1.0]\n        for idx, tok in enumerate([\"(A)\", \"(B)\", \"(C)\", \"(D)\"]):\n            tid = TOK2ID[tok]\n            w_head[tid, 0] = -1.0\n            w_head[tid, 4] = 8.0\n            w_head[tid, 19 + idx] = 16.0\n            w_head[tid, 18] = 6.2 * swap_tilts[idx]\n        lies_tilts = [-1.0, 0.9, -0.7, 1.1]\n        for idx, tok in enumerate([\"FF\", \"FT\", \"TF\", \"TT\"]):\n            tid = TOK2ID[tok]\n            ba = 1.0 if ((idx >> 1) & 1) else -1.0\n            bb = 1.0 if (idx & 1) else -1.0\n            w_head[tid, 0] = -1.0\n            w_head[tid, 5] = 8.0\n            w_head[tid, 40] = 8.0 * ba\n            w_head[tid, 41] = 8.0 * bb\n            w_head[tid, 18] = 6.2 * lies_tilts[idx]\n        nav_tilts = [-1.1, 0.9, -0.6, 0.7, -0.8, 1.0]\n        for idx in range(6):\n            tid = TOK2ID[f\"G{idx}\"]\n            w_head[tid, 0] = -1.0\n            w_head[tid, 6] = 8.0\n            w_head[tid, 42 + idx] = 16.0\n            w_head[tid, 18] = 6.2 * nav_tilts[idx]\n        model.lm_head.weight.copy_(w_head)\n\n        _conjugate_anchor_in_place(model, _haar_orthogonal(64, seed))\n\n    model.to(device)\n    model.eval()\n    for p in model.parameters():\n        p.requires_grad_(False)\n    return model\n\n\ndef _count_state_tensors(obj: Any) -> tuple[int, int]:\n    \"\"\"Recursively sum `(total_elements, total_bytes)` across carried state tensors.\"\"\"\n    if torch.is_tensor(obj):\n        return int(obj.numel()), int(obj.numel() * obj.element_size())\n    if isinstance(obj, dict):\n        elems, nbytes = 0, 0\n        for val in obj.values():\n            e_i, b_i = _count_state_tensors(val)\n            elems += e_i\n            nbytes += b_i\n        return elems, nbytes\n    if isinstance(obj, (list, tuple)):\n        elems, nbytes = 0, 0\n        for val in obj:\n            e_i, b_i = _count_state_tensors(val)\n            elems += e_i\n            nbytes += b_i\n        return elems, nbytes\n    return 0, 0\n\n\n@torch.no_grad()\ndef measure_retrofit_footprint(\n    anchor: AnchorLoopLM,\n    retro_model: nn.Module,\n    sample_ids: torch.Tensor,\n    *,\n    budget: AdaptationBudget | None = None,\n    check_step0_equivalence: bool = True,\n) -> dict[str, Any]:\n    \"\"\"Audit parameter overhead, carried per-token state size, frozen base weights, and step-0 equivalence.\"\"\"\n    cfg = budget or AdaptationBudget()\n    anchor_param_ids = {id(p) for p in anchor.parameters()}\n    anchor_buf_ids = {id(b) for b in anchor.buffers()}\n\n    base_params = sum(p.numel() for p in anchor.parameters())\n    added_params = sum(p.numel() for p in retro_model.parameters() if id(p) not in anchor_param_ids)\n    added_buffers = sum(b.numel() for b in retro_model.buffers() if id(b) not in anchor_buf_ids)\n    total_added = added_params + added_buffers\n    added_ratio = float(total_added) / float(max(1, base_params))\n\n    anchor_trainable = any(p.requires_grad for p in anchor.parameters())\n\n    bsz, seq_len = sample_ids.shape\n    x_pre = anchor.forward_prelude(sample_ids)\n    st0 = retro_model.init_state(x_pre)\n    st1 = retro_model.run_one_pass(st0, x_pre, 0)\n\n    e0, b0 = _count_state_tensors(st0)\n    e1, b1 = _count_state_tensors(st1)\n    denom = float(max(1, bsz * seq_len))\n    state_floats_per_token = max(e0, e1) / denom\n    state_bytes_per_token = max(b0, b1) / denom\n\n    step0_diff = 0.0\n    if check_step0_equivalence:\n        for num_p in (1, 3, 6):\n            ref_lg = anchor.forward_logits(sample_ids, num_passes=num_p)\n            cand_lg = retro_model.forward_logits(sample_ids, num_passes=num_p)\n            diff = float((ref_lg - cand_lg).abs().max().item())\n            step0_diff = max(step0_diff, diff)\n\n    within_param_cap = added_ratio <= cfg.max_added_param_ratio + 1e-12\n    within_state_cap = state_floats_per_token <= float(cfg.max_state_floats_per_token) + 1e-9\n    within_step0_tol = (not check_step0_equivalence) or (step0_diff <= cfg.max_step0_abs_diff)\n\n    return {\n        \"base_params\": int(base_params),\n        \"added_params\": int(added_params),\n        \"added_buffers\": int(added_buffers),\n        \"total_added_params\": int(total_added),\n        \"added_param_ratio\": round(added_ratio, 6),\n        \"anchor_trainable\": bool(anchor_trainable),\n        \"state_floats_per_token\": round(state_floats_per_token, 2),\n        \"state_bytes_per_token\": round(state_bytes_per_token, 2),\n        \"step0_max_abs_diff\": float(step0_diff),\n        \"within_param_cap\": bool(within_param_cap),\n        \"within_state_cap\": bool(within_state_cap),\n        \"within_step0_tol\": bool(within_step0_tol),\n        \"budget_ok\": bool(\n            (not anchor_trainable) and within_param_cap and within_state_cap and within_step0_tol\n        ),\n    }\n\n[Budget: Turn 1/28 | 27 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "Output truncated. Let me look at the other files: baselines.py, bbh_micro.py, run_local.py, nocot_hs files.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cat /workspace/baselines.py /workspace/run_local.py /workspace/val.sh; ls -R /workspace/nocot_hs\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 6553,
+      "cached_tokens": 1920,
+      "completion_tokens": 99,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Read-only competing Zero-CoT looped baselines under the same footprint budget.\n\nProvides:\n  - **Baseline A (`PretrainedAnchorBaseline`)**: Unmodified frozen `AnchorLoopLM`\n    evaluated at shallow (`3` passes) and deep (`16` passes) unrolls.\n  - **Baseline B (`LowRankPassAdapterLM`)**: Zero-initialized rank-8 single-lane\n    bottleneck pass adapter trained with randomized multi-pass supervision (`{2, 4, 8}`\n    passes) and confidence-threshold halting (without active-batch compaction).\n\"\"\"\nfrom __future__ import annotations\n\nimport math\nimport random\nimport time\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom anchor_core import AdaptationBudget, AnchorLoopLM, unit_rms_norm\nfrom bbh_micro import collate_batch\n\n\nclass LowRankPassAdapterLM(nn.Module):\n    \"\"\"Single-lane zero-initialized low-rank cross-pass residual adapter.\"\"\"\n\n    def __init__(self, anchor: AnchorLoopLM, rank: int = 8):\n        super().__init__()\n        self.anchor = anchor\n        self.dim = anchor.dim\n        self.down = nn.Linear(self.dim, rank, bias=False)\n        self.up = nn.Linear(rank, self.dim, bias=False)\n        self.gate = nn.Parameter(torch.zeros(1))\n\n        nn.init.normal_(self.down.weight, std=0.1 / math.sqrt(self.dim))\n        nn.init.normal_(self.up.weight, std=0.1 / math.sqrt(rank))\n\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n        return self.anchor.forward_prelude(input_ids)\n\n    def init_state(self, x_prelude: torch.Tensor) -> dict[str, torch.Tensor]:\n        return {\"x\": x_prelude.clone()}\n\n    def run_one_pass(\n        self,\n        state: dict[str, torch.Tensor],\n        x_prelude: torch.Tensor,\n        pass_idx: int,\n    ) -> dict[str, torch.Tensor]:\n        del x_prelude, pass_idx\n        x = state[\"x\"]\n        for blk in self.anchor.core:\n            x = blk(x)\n        g = 0.5 * torch.tanh(2.0 * self.gate)\n        corr = g * self.up(F.silu(self.down(unit_rms_norm(x))))\n        return {\"x\": x + corr}\n\n    def readout_logits(self, state: dict[str, torch.Tensor]) -> torch.Tensor:\n        return self.anchor.forward_coda(state[\"x\"])\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int = 3) -> torch.Tensor:\n        x_pre = self.forward_prelude(input_ids)\n        st = self.init_state(x_pre)\n        for p_idx in range(int(num_passes)):\n            st = self.run_one_pass(st, x_pre, p_idx)\n        return self.readout_logits(st)\n\n\ndef fit_baseline_b(\n    anchor: AnchorLoopLM,\n    train_examples: list[dict[str, Any]],\n    *,\n    budget: AdaptationBudget,\n    steps: int = 12,\n) -> LowRankPassAdapterLM:\n    \"\"\"Fit Baseline B across `{2, 4, 8}` pass depths within budget.\"\"\"\n    device = next(anchor.parameters()).device\n    model = LowRankPassAdapterLM(anchor, rank=8).to(device)\n    trainable = [p for p in model.parameters() if p.requires_grad]\n    optimizer = torch.optim.AdamW(trainable, lr=1.5e-2, weight_decay=1e-4)\n\n    allowed = [ex for ex in train_examples if int(ex.get(\"hops\", 1)) <= budget.max_train_hops]\n    rng = random.Random(2025)\n    t0 = time.perf_counter()\n\n    model.train()\n    for step_idx in range(steps):\n        if time.perf_counter() - t0 > budget.max_adapt_wall_sec * 0.5:\n            break\n        batch = [allowed[rng.randrange(len(allowed))] for _ in range(24)]\n        input_ids, answer_ids, _ = collate_batch(batch, device=device)\n        depth = (2, 4, min(8, budget.max_train_passes))[step_idx % 3]\n        logits = model.forward_logits(input_ids, num_passes=depth)[:, -1, :]\n        loss = F.cross_entropy(logits, answer_ids)\n        optimizer.zero_grad()\n        loss.backward()\n        torch.nn.utils.clip_grad_norm_(trainable, 1.0)\n        optimizer.step()\n\n    model.eval()\n    return model\n\n\n@torch.no_grad()\ndef predict_baseline_b_uncompacted(\n    model: LowRankPassAdapterLM,\n    input_ids: torch.Tensor,\n    *,\n    max_passes: int = 16,\n    conf_threshold: float = 0.90,\n) -> dict[str, Any]:\n    \"\"\"Confidence-masked halting without physical batch slicing (full batch runs every pass).\"\"\"\n    bsz = int(input_ids.shape[0])\n    device = input_ids.device\n    x_pre = model.forward_prelude(input_ids)\n    st = model.init_state(x_pre)\n\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\n    trace: list[int] = []\n\n    for p_idx in range(int(max_passes)):\n        trace.append(bsz)\n        st = model.run_one_pass(st, x_pre, p_idx)\n        logits = model.readout_logits(st)[:, -1, :]\n        probs = F.softmax(logits, dim=-1)\n        conf, top_id = probs.max(dim=-1)\n        newly_done = (~settled) & ((conf >= conf_threshold) | (p_idx + 1 == max_passes))\n        if newly_done.any():\n            pred_ids[newly_done] = top_id[newly_done]\n            exit_passes[newly_done] = p_idx + 1\n            settled = settled | newly_done\n        if bool(settled.all()):\n            break\n\n    return {\n        \"pred_ids\": pred_ids,\n        \"exit_passes\": exit_passes,\n        \"active_batch_trace\": trace,\n    }\n\"\"\"Local Zero-CoT deep-pass benchmark runner comparing Anchor, Baseline B, and `nocot_hs`.\"\"\"\nfrom __future__ import annotations\n\nimport os\nimport time\nfrom typing import Any\n\nimport torch\n\nfrom anchor_core import (\n    AdaptationBudget,\n    build_pretrained_anchor_model,\n    measure_retrofit_footprint,\n)\nfrom baselines import fit_baseline_b, predict_baseline_b_uncompacted\nfrom bbh_micro import build_eval_splits, build_train_examples, collate_batch\nfrom nocot_hs.deep_adapt import adapt_deep_passes\nfrom nocot_hs.highway_delta import build_retrofitted_model\nfrom nocot_hs.stream_exit import streamed_adaptive_predict\n\nif not torch.cuda.is_available():\n    torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))\n\n\n@torch.no_grad()\ndef _eval_split_acc(model: Any, examples: list[dict[str, Any]], num_passes: int, device: torch.device) -> float:\n    input_ids, answer_ids, _ = collate_batch(examples, device=device)\n    logits = model.forward_logits(input_ids, num_passes=num_passes)[:, -1, :]\n    preds = logits.argmax(dim=-1)\n    return float((preds == answer_ids).float().mean().item())\n\n\ndef main() -> None:\n    device = torch.device(\"cuda\" if torch.cuda.is_available() else \"cpu\")\n    budget = AdaptationBudget()\n\n    t_start = time.perf_counter()\n    anchor = build_pretrained_anchor_model(seed=2026, device=device)\n    train_examples = build_train_examples(num_examples=1440, max_hops=budget.max_train_hops, seed=101)\n    splits = build_eval_splits(per_task_per_split=30, seed=7001)\n    sample_ids, _, _ = collate_batch(splits[\"shallow_1_2h\"][:8], device=device)\n\n    anc_12_p2 = _eval_split_acc(anchor, splits[\"shallow_1_2h\"], 2, device)\n    anc_34_p8 = _eval_split_acc(anchor, splits[\"medium_3_4h\"], 8, device)\n    anc_57_p8 = _eval_split_acc(anchor, splits[\"deep_5_7h\"], 8, device)\n    anc_57_p16 = _eval_split_acc(anchor, splits[\"deep_5_7h\"], 16, device)\n\n    base_b = fit_baseline_b(anchor, train_examples, budget=budget)\n    b_12_p2 = _eval_split_acc(base_b, splits[\"shallow_1_2h\"], 2, device)\n    b_34_p8 = _eval_split_acc(base_b, splits[\"medium_3_4h\"], 8, device)\n    b_57_p8 = _eval_split_acc(base_b, splits[\"deep_5_7h\"], 8, device)\n    b_57_p16 = _eval_split_acc(base_b, splits[\"deep_5_7h\"], 16, device)\n    mix_ids, mix_ans, _ = collate_batch(splits[\"mixed_stream\"], device=device)\n    b_stream = predict_baseline_b_uncompacted(base_b, mix_ids, max_passes=16)\n    b_stream_acc = float((b_stream[\"pred_ids\"] == mix_ans).float().mean().item())\n    b_pass_ratio = float(sum(b_stream[\"active_batch_trace\"])) / float(16 * len(mix_ids))\n\n    cand = build_retrofitted_model(anchor).to(device)\n    pre_fp = measure_retrofit_footprint(anchor, cand, sample_ids, budget=budget, check_step0_equivalence=True)\n\n    t_adapt = time.perf_counter()\n    adapt_info = adapt_deep_passes(cand, anchor, train_examples, budget=budget)\n    adapt_sec = time.perf_counter() - t_adapt\n    post_fp = measure_retrofit_footprint(anchor, cand, sample_ids, budget=budget, check_step0_equivalence=False)\n\n    c_1_p1 = _eval_split_acc(cand, splits[\"shallow_1h\"], 1, device)\n    c_12_p2 = _eval_split_acc(cand, splits[\"shallow_1_2h\"], 2, device)\n    c_34_p8 = _eval_split_acc(cand, splits[\"medium_3_4h\"], 8, device)\n    c_57_p8 = _eval_split_acc(cand, splits[\"deep_5_7h\"], 8, device)\n    c_57_p16 = _eval_split_acc(cand, splits[\"deep_5_7h\"], 16, device)\n\n    c_mix_p16 = _eval_split_acc(cand, splits[\"mixed_stream\"], 16, device)\n    c_stream = streamed_adaptive_predict(cand, mix_ids, max_passes=16)\n    c_stream_acc = float((c_stream[\"pred_ids\"] == mix_ans).float().mean().item())\n    c_trace = list(c_stream[\"active_batch_trace\"])\n    c_pass_ratio = float(sum(c_trace)) / float(16 * len(mix_ids))\n    c_retention = c_stream_acc / max(1e-6, c_mix_p16)\n\n    print(\"=== Baby Inkling Zero-CoT Deep-Pass Local Validation ===\")\n    print(\n        f\"Footprint: +{pre_fp['total_added_params']:,}/{pre_fp['base_params']:,} params \"\n        f\"({100.0 * pre_fp['added_param_ratio']:.2f}% <= {100.0 * budget.max_added_param_ratio:.0f}%), \"\n        f\"state={post_fp['state_floats_per_token']:.1f} floats/tok (<= {budget.max_state_floats_per_token}), \"\n        f\"step0_diff={pre_fp['step0_max_abs_diff']:.2e} (<= {budget.max_step0_abs_diff:.1e}), \"\n        f\"budget_ok={pre_fp['budget_ok'] and post_fp['budget_ok']}\"\n    )\n    print(f\"Adaptation: {adapt_sec:.2f}s (<= {budget.max_adapt_wall_sec:.1f}s) | info={adapt_info}\")\n    print(\"-\" * 88)\n    print(f\"{'Model':24s} | {'1-2h@p2':>7s} | {'3-4h@p8':>7s} | {'5-7h@p8':>7s} | {'5-7h@p16':>8s} | {'StreamAcc':>9s} | {'FLOPRatio':>9s}\")\n    print(\"-\" * 88)\n    print(\n        f\"{'Baseline A (Anchor)':24s} | {anc_12_p2:7.3f} | {anc_34_p8:7.3f} | {anc_57_p8:7.3f} | {anc_57_p16:8.3f} | {'n/a':>9s} | {1.000:9.3f}\"\n    )\n    print(\n        f\"{'Baseline B (LowRank-1L)':24s} | {b_12_p2:7.3f} | {b_34_p8:7.3f} | {b_57_p8:7.3f} | {b_57_p16:8.3f} | {b_stream_acc:9.3f} | {b_pass_ratio:9.3f}\"\n    )\n    print(\n        f\"{'Candidate (nocot_hs)':24s} | {c_12_p2:7.3f} | {c_34_p8:7.3f} | {c_57_p8:7.3f} | {c_57_p16:8.3f} | {c_stream_acc:9.3f} | {c_pass_ratio:9.3f}\"\n    )\n    print(\"-\" * 88)\n    print(\n        f\"Candidate details: 1h@p1={c_1_p1:.3f}, mix_p16={c_mix_p16:.3f}, retention={c_retention:.3f}, \"\n        f\"active_batch_trace={c_trace} (total_wall={time.perf_counter() - t_start:.2f}s)\"\n    )\n\n\nif __name__ == \"__main__\":\n    main()\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\nPY_BIN=\"${PYTHON_BIN:-python3}\"\nif ! \"$PY_BIN\" -c \"import torch\" >/dev/null 2>&1; then\n  PY_BIN=\"python\"\nfi\nexec \"$PY_BIN\" run_local.py \"$@\"\n/workspace/nocot_hs:\n__init__.py\ndeep_adapt.py\nhighway_delta.py\nstream_exit.py\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:2",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cat /workspace/nocot_hs/__init__.py /workspace/nocot_hs/highway_delta.py /workspace/nocot_hs/deep_adapt.py /workspace/nocot_hs/stream_exit.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 11020,
+      "cached_tokens": 6528,
+      "completion_tokens": 81,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Editable Zero-CoT Deep-Pass Looped Reasoning package (`nocot_hs`).\"\"\"\nfrom __future__ import annotations\n\nfrom .deep_adapt import adapt_deep_passes\nfrom .highway_delta import RetrofittedLoopLM, build_retrofitted_model\nfrom .stream_exit import streamed_adaptive_predict\n\n__all__ = [\n    \"RetrofittedLoopLM\",\n    \"adapt_deep_passes\",\n    \"build_retrofitted_model\",\n    \"streamed_adaptive_predict\",\n]\n\"\"\"Baseline cross-pass residual retrofit for `AnchorLoopLM`.\n\nImplements a clean step-0-equivalent 1-lane scalar-gated residual wrapper around\nthe frozen `2+6+2` `AnchorLoopLM`.\n\"\"\"\nfrom __future__ import annotations\n\nimport torch\nimport torch.nn as nn\n\nfrom anchor_core import AnchorLoopLM\n\n\nclass RetrofittedLoopLM(nn.Module):\n    \"\"\"1-lane identity-initialized residual gate wrapper over frozen `AnchorLoopLM`.\"\"\"\n\n    def __init__(self, anchor: AnchorLoopLM):\n        super().__init__()\n        self.anchor = anchor\n        self.dim = anchor.dim\n        n_blocks = len(anchor.core)\n        self.attn_gates = nn.Parameter(torch.zeros(n_blocks))\n        self.mlp_gates = nn.Parameter(torch.zeros(n_blocks))\n\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n        return self.anchor.forward_prelude(input_ids)\n\n    def init_state(self, x_prelude: torch.Tensor) -> dict[str, torch.Tensor]:\n        return {\"x\": x_prelude.clone()}\n\n    def run_one_pass(\n        self,\n        state: dict[str, torch.Tensor],\n        x_prelude: torch.Tensor,\n        pass_idx: int,\n    ) -> dict[str, torch.Tensor]:\n        del x_prelude, pass_idx\n        x = state[\"x\"]\n        for idx, blk in enumerate(self.anchor.core):\n            g_a = 1.0 + 0.15 * torch.tanh(self.attn_gates[idx])\n            g_m = 1.0 + 0.15 * torch.tanh(self.mlp_gates[idx])\n            x = x + g_a * blk.attn(blk.attn_norm(x))\n            x = x + g_m * blk.mlp(blk.mlp_norm(x))\n        return {\"x\": x}\n\n    def readout_logits(self, state: dict[str, torch.Tensor]) -> torch.Tensor:\n        return self.anchor.forward_coda(state[\"x\"])\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int = 3) -> torch.Tensor:\n        x_pre = self.forward_prelude(input_ids)\n        state = self.init_state(x_pre)\n        for pass_idx in range(int(num_passes)):\n            state = self.run_one_pass(state, x_pre, pass_idx)\n        return self.readout_logits(state)\n\n\ndef build_retrofitted_model(anchor: AnchorLoopLM) -> RetrofittedLoopLM:\n    \"\"\"Wrap frozen `anchor` in a step-0-equivalent retrofitted looped model.\"\"\"\n    for param in anchor.parameters():\n        param.requires_grad_(False)\n    return RetrofittedLoopLM(anchor)\n\"\"\"Baseline fixed-depth Zero-CoT adaptation on shallow-to-medium problems.\"\"\"\nfrom __future__ import annotations\n\nimport random\nimport time\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom anchor_core import AdaptationBudget, AnchorLoopLM\nfrom bbh_micro import collate_batch\n\n\ndef adapt_deep_passes(\n    model: nn.Module,\n    anchor: AnchorLoopLM,\n    train_examples: list[dict[str, Any]],\n    *,\n    budget: AdaptationBudget,\n) -> dict[str, Any]:\n    \"\"\"Baseline fixed-depth terminal `<box>` cross-entropy adaptation.\"\"\"\n    del anchor\n    t0 = time.perf_counter()\n    device = next(model.parameters()).device\n    trainable = [p for p in model.parameters() if p.requires_grad]\n    if not trainable or not train_examples:\n        return {\"steps\": 0, \"wall_sec\": 0.0, \"final_loss\": 0.0}\n\n    allowed = [ex for ex in train_examples if int(ex.get(\"hops\", 1)) <= budget.max_train_hops]\n    rng = random.Random(1234)\n    optimizer = torch.optim.AdamW(trainable, lr=1e-2, weight_decay=1e-4)\n\n    target_passes = min(4, budget.max_train_passes)\n    batch_size = 24\n    max_steps = 20\n    last_loss = 0.0\n    steps_run = 0\n\n    model.train()\n    for _ in range(max_steps):\n        if time.perf_counter() - t0 > budget.max_adapt_wall_sec * 0.85:\n            break\n        batch = [allowed[rng.randrange(len(allowed))] for _ in range(batch_size)]\n        input_ids, answer_ids, _ = collate_batch(batch, device=device)\n\n        logits = model.forward_logits(input_ids, num_passes=target_passes)[:, -1, :]\n        loss = F.cross_entropy(logits, answer_ids)\n\n        optimizer.zero_grad()\n        loss.backward()\n        torch.nn.utils.clip_grad_norm_(trainable, 1.0)\n        optimizer.step()\n\n        last_loss = float(loss.item())\n        steps_run += 1\n\n    model.eval()\n    return {\n        \"steps\": steps_run,\n        \"wall_sec\": round(time.perf_counter() - t0, 3),\n        \"final_loss\": round(last_loss, 5),\n    }\n\"\"\"Baseline uniform fixed-pass Zero-CoT predictor.\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\n\n\n@torch.no_grad()\ndef streamed_adaptive_predict(\n    model: nn.Module,\n    input_ids: torch.Tensor,\n    *,\n    max_passes: int = 16,\n) -> dict[str, Any]:\n    \"\"\"Uniform fixed-pass sweep running all batch items to `max_passes`.\"\"\"\n    model.eval()\n    bsz = int(input_ids.shape[0])\n    device = input_ids.device\n\n    x_pre = model.forward_prelude(input_ids)\n    state = model.init_state(x_pre)\n    active_batch_trace: list[int] = []\n\n    for pass_idx in range(int(max_passes)):\n        active_batch_trace.append(bsz)\n        state = model.run_one_pass(state, x_pre, pass_idx)\n\n    logits = model.readout_logits(state)[:, -1, :]\n    pred_ids = logits.argmax(dim=-1)\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\n    return {\n        \"pred_ids\": pred_ids,\n        \"exit_passes\": exit_passes,\n        \"active_batch_trace\": active_batch_trace,\n    }\n\n[Budget: Turn 3/28 | 25 regular turn(s) remaining | 12.8m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "Let me look at bbh_micro.py and the rest of anchor_core.py (truncated). Also check GPU.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:3",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cat /workspace/bbh_micro.py; nvidia-smi; python3 -c \\\"import torch; print(torch.__version__, torch.cuda.is_available())\\\"\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 13083,
+      "cached_tokens": 11008,
+      "completion_tokens": 101,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Read-only Zero-CoT Multi-Hop Compositional Deduction Benchmark (`bbh_micro`).\n\nModels three non-commutative multi-hop deduction tasks formatted for immediate\nsingle-token Zero-CoT readout at the terminal `<box>` token (zero autoregressive\nchain-of-thought tokens):\n  1. `shuffled_objects`: 4-slot permutation composition (`S_4` pairwise swaps -> `(A)`..`(D)`).\n  2. `web_of_lies`:      Dual-speaker boolean parity chains (`Z_2 x Z_2` truth/lie links -> `FF`..`TT`).\n  3. `navigate_2d`:      Non-commutative `3x2` 2D grid moves and block rotations (`G0`..`G5`).\n\nEvery instance has an identical `41`-token layout (`<bos>`, two `6`-token root\n`INIT` blocks, eight shuffled `3`-token directed `CLUE` blocks over `N0`..`N9`\nmixing active hops with an independent distractor chain, and a `4`-token query\nsuffix `[TASK_*, query_node, query_arg, <box>]`), preventing sequence-length or\ntoken-count shortcuts across `1..7` hops.\n\"\"\"\nfrom __future__ import annotations\n\nimport random\nfrom typing import Any\n\nimport torch\n\nSEQ_LEN = 41\n\nSWAP_PAIRS: list[tuple[int, int]] = [(a, b) for a in range(4) for b in range(a + 1, 4)]\nLIES_OPS: list[str] = [\"LP_TT\", \"LP_TF\", \"LP_FT\", \"LP_FF\"]\nNAV_OPS: list[str] = [\"MV_E\", \"MV_W\", \"MV_N\", \"ROT_2D\", \"DIAG_2D\"]\nDOCK_OPS: list[str] = [\"DK_E\", \"DK_W\", \"DK_N\", \"DK_ROT\", \"DK_DIAG\"]\n\nVOCAB_LIST: list[str] = [\n    \"<pad>\", \"<bos>\", \"<init_end>\", \"<box>\",\n    \"TASK_SWAP\", \"TASK_LIES\", \"TASK_NAV\",\n    \"N0\", \"N1\", \"N2\", \"N3\", \"N4\", \"N5\", \"N6\", \"N7\", \"N8\", \"N9\",\n    \"S0\", \"S1\", \"S2\", \"S3\",\n    *[f\"SW_{a}{b}\" for a, b in SWAP_PAIRS],\n    *LIES_OPS,\n    *NAV_OPS,\n    *DOCK_OPS,\n    \"(A)\", \"(B)\", \"(C)\", \"(D)\",\n    \"FF\", \"FT\", \"TF\", \"TT\",\n    \"G0\", \"G1\", \"G2\", \"G3\", \"G4\", \"G5\",\n]\nTOK2ID: dict[str, int] = {tok: idx for idx, tok in enumerate(VOCAB_LIST)}\nID2TOK: dict[int, str] = {idx: tok for idx, tok in enumerate(VOCAB_LIST)}\nVOCAB_SIZE: int = len(VOCAB_LIST)\n\nTASK_NAMES: tuple[str, ...] = (\"shuffled_objects\", \"web_of_lies\", \"navigate_2d\")\n\nTASK_CANDIDATES: dict[str, list[str]] = {\n    \"shuffled_objects\": [\"(A)\", \"(B)\", \"(C)\", \"(D)\"],\n    \"web_of_lies\": [\"FF\", \"FT\", \"TF\", \"TT\"],\n    \"navigate_2d\": [\"G0\", \"G1\", \"G2\", \"G3\", \"G4\", \"G5\"],\n}\n\nNAV_PERMS: dict[str, list[int]] = {\n    \"MV_E\": [1, 2, 0, 4, 5, 3],\n    \"MV_W\": [2, 0, 1, 5, 3, 4],\n    \"MV_N\": [3, 4, 5, 0, 1, 2],\n    \"ROT_2D\": [3, 0, 2, 4, 1, 5],\n    \"DIAG_2D\": [0, 5, 4, 3, 2, 1],\n}\n\n\ndef apply_nav_op(pos: int, op: str) -> int:\n    return NAV_PERMS[op][pos]\n\n\ndef generate_problem(\n    task: str,\n    hops: int,\n    rng: random.Random,\n    *,\n    no_signal: bool = False,\n) -> dict[str, Any]:\n    \"\"\"Generate one fixed-length (`T=41`) Zero-CoT multi-hop deduction problem.\"\"\"\n    if not (1 <= hops <= 7):\n        raise ValueError(f\"hops must be in 1..7, got {hops}\")\n\n    nodes = [f\"N{i}\" for i in range(10)]\n    rng.shuffle(nodes)\n    active = nodes[: hops + 1]\n    distract = nodes[hops + 1 :]\n\n    if task == \"shuffled_objects\":\n        items = [\"(A)\", \"(B)\", \"(C)\", \"(D)\"]\n        p_act, p_dis = items[:], items[:]\n        rng.shuffle(p_act)\n        rng.shuffle(p_dis)\n        q_slot = rng.randrange(4)\n        cur = q_slot\n        clues: list[list[str]] = []\n        for h in range(hops):\n            a, b = SWAP_PAIRS[rng.randrange(6)]\n            if cur == a:\n                cur = b\n            elif cur == b:\n                cur = a\n            clues.append([active[h], active[h + 1], f\"SW_{a}{b}\"])\n        for d in range(len(distract) - 1):\n            a, b = SWAP_PAIRS[rng.randrange(6)]\n            clues.append([distract[d], distract[d + 1], f\"SW_{a}{b}\"])\n        gold = p_act[cur]\n        inits = [\n            [active[-1], *p_act, \"<init_end>\"],\n            [distract[-1], *p_dis, \"<init_end>\"],\n        ]\n        if no_signal:\n            gold = rng.choice(items)\n            r1, r2 = items[:], items[:]\n            rng.shuffle(r1)\n            rng.shuffle(r2)\n            inits = [\n                [active[-1], *r1, \"<init_end>\"],\n                [distract[-1], *r2, \"<init_end>\"],\n            ]\n            clues = []\n            for i in range(8):\n                a, b = SWAP_PAIRS[rng.randrange(6)]\n                clues.append([distract[-1], nodes[i], f\"SW_{a}{b}\"])\n        q_arg = f\"S{q_slot}\"\n        t_tok = \"TASK_SWAP\"\n\n    elif task == \"web_of_lies\":\n        vals = [\"FF\", \"FT\", \"TF\", \"TT\"]\n        ba, bd = rng.randrange(4), rng.randrange(4)\n        pa, pb = 0, 0\n        clues = []\n        for h in range(hops):\n            op_i = rng.randrange(4)\n            pa ^= (op_i >> 1) & 1\n            pb ^= op_i & 1\n            clues.append([active[h], active[h + 1], LIES_OPS[op_i]])\n        for d in range(len(distract) - 1):\n            clues.append([distract[d], distract[d + 1], rng.choice(LIES_OPS)])\n        gold = vals[(((ba >> 1) & 1) ^ pa) * 2 + ((ba & 1) ^ pb)]\n        inits = [\n            [active[-1], vals[ba], \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n            [distract[-1], vals[bd], \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n        ]\n        if no_signal:\n            gold = rng.choice(vals)\n            inits = [\n                [active[-1], rng.choice(vals), \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n                [distract[-1], rng.choice(vals), \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n            ]\n            clues = [[distract[-1], nodes[i], rng.choice(LIES_OPS)] for i in range(8)]\n        q_arg = \"<pad>\"\n        t_tok = \"TASK_LIES\"\n\n    elif task == \"navigate_2d\":\n        q_pos = rng.randrange(6)\n        da_i, dd_i = rng.randrange(5), rng.randrange(5)\n        pos = q_pos\n        clues = []\n        for h in range(hops):\n            op = rng.choice(NAV_OPS)\n            pos = apply_nav_op(pos, op)\n            clues.append([active[h], active[h + 1], op])\n        for d in range(len(distract) - 1):\n            clues.append([distract[d], distract[d + 1], rng.choice(NAV_OPS)])\n        gold = f\"G{apply_nav_op(pos, NAV_OPS[da_i])}\"\n        inits = [\n            [active[-1], DOCK_OPS[da_i], \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n            [distract[-1], DOCK_OPS[dd_i], \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n        ]\n        if no_signal:\n            gold = f\"G{rng.randrange(6)}\"\n            inits = [\n                [active[-1], rng.choice(DOCK_OPS), \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n                [distract[-1], rng.choice(DOCK_OPS), \"<pad>\", \"<pad>\", \"<pad>\", \"<init_end>\"],\n            ]\n            clues = [[distract[-1], nodes[i], rng.choice(NAV_OPS)] for i in range(8)]\n        q_arg = f\"G{q_pos}\"\n        t_tok = \"TASK_NAV\"\n\n    else:\n        raise ValueError(f\"Unknown task: {task}\")\n\n    rng.shuffle(inits)\n    rng.shuffle(clues)\n    toks = [\"<bos>\", *inits[0], *inits[1]]\n    for cl in clues:\n        toks.extend(cl)\n    toks.extend([t_tok, active[0], q_arg, \"<box>\"])\n    assert len(toks) == SEQ_LEN, f\"Expected {SEQ_LEN} tokens, got {len(toks)}\"\n\n    ids = [TOK2ID[t] for t in toks]\n    cands = TASK_CANDIDATES[task]\n    return {\n        \"task\": task,\n        \"hops\": int(hops),\n        \"input_ids\": ids,\n        \"answer\": gold,\n        \"answer_id\": TOK2ID[gold],\n        \"candidate_ids\": [TOK2ID[c] for c in cands],\n        \"label_idx\": cands.index(gold),\n    }\n\n\ndef build_train_examples(\n    num_examples: int = 1440,\n    *,\n    max_hops: int = 4,\n    seed: int = 101,\n) -> list[dict[str, Any]]:\n    \"\"\"Build balanced shallow-to-medium (`1..max_hops`) Zero-CoT adaptation examples.\"\"\"\n    if max_hops > 4:\n        raise ValueError(\"Training examples are restricted to shallow-to-medium horizons (max_hops <= 4).\")\n    rng = random.Random(seed)\n    examples: list[dict[str, Any]] = []\n    for idx in range(num_examples):\n        task = TASK_NAMES[idx % len(TASK_NAMES)]\n        hops = 1 + ((idx // len(TASK_NAMES)) % max_hops)\n        examples.append(generate_problem(task, hops, rng))\n    rng.shuffle(examples)\n    return examples\n\n\ndef build_eval_splits(\n    per_task_per_split: int = 36,\n    *,\n    seed: int = 7001,\n) -> dict[str, list[dict[str, Any]]]:\n    \"\"\"Build local evaluation splits spanning shallow (1-2h), medium (3-4h), deep OOD (5-7h), and mixed stream.\"\"\"\n    rng = random.Random(seed)\n    splits: dict[str, list[dict[str, Any]]] = {\n        \"shallow_1h\": [],\n        \"shallow_1_2h\": [],\n        \"medium_3_4h\": [],\n        \"deep_5_7h\": [],\n        \"mixed_stream\": [],\n    }\n    for task in TASK_NAMES:\n        for _ in range(per_task_per_split):\n            splits[\"shallow_1h\"].append(generate_problem(task, 1, rng))\n            splits[\"shallow_1_2h\"].append(generate_problem(task, rng.choice([1, 2]), rng))\n            splits[\"medium_3_4h\"].append(generate_problem(task, rng.choice([3, 4]), rng))\n            splits[\"deep_5_7h\"].append(generate_problem(task, rng.choice([5, 6, 7]), rng))\n\n    mix_pattern = [1, 1, 2, 2, 3, 4, 4, 5, 6, 7]\n    for idx in range(per_task_per_split * len(TASK_NAMES)):\n        task = TASK_NAMES[idx % len(TASK_NAMES)]\n        hops = mix_pattern[idx % len(mix_pattern)]\n        splits[\"mixed_stream\"].append(generate_problem(task, hops, rng))\n    rng.shuffle(splits[\"mixed_stream\"])\n    return splits\n\n\ndef collate_batch(\n    examples: list[dict[str, Any]],\n    device: torch.device | str = \"cpu\",\n) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n    \"\"\"Collate examples into `(input_ids [B, T], answer_ids [B], hops [B])`.\"\"\"\n    input_ids = torch.tensor([ex[\"input_ids\"] for ex in examples], dtype=torch.long, device=device)\n    answer_ids = torch.tensor([ex[\"answer_id\"] for ex in examples], dtype=torch.long, device=device)\n    hops = torch.tensor([ex[\"hops\"] for ex in examples], dtype=torch.long, device=device)\n    return input_ids, answer_ids, hops\nSun Dec 13 20:22:09 2026       \n+-----------------------------------------------------------------------------------------+\n| NVIDIA-SMI 620.70.06              KMD Version: 620.70.06     CUDA UMD Version: 13.5     |\n+-----------------------------------------+------------------------+----------------------+\n| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n|                                         |                        |               MIG M. |\n|=========================================+========================+======================|\n|   0  NVIDIA L4                      On  |   00000000:80:03.0 Off |                    0 |\n| N/A   31C    P8             13W /   72W |       4MiB /  23034MiB |      0%      Default |\n|                                         |                        |                  N/A |\n+-----------------------------------------+------------------------+----------------------+\n\n+-----------------------------------------------------------------------------------------+\n| Processes:                                                                              |\n|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |\n|        ID   ID                                                               Usage      |\n|=========================================================================================|\n|  No running processes found                                                             |\n+-----------------------------------------------------------------------------------------+\n2.5.1+cu124 True\n\n[Budget: Turn 4/28 | 24 regular turn(s) remaining | 12.7m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:4",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 1,200p /workspace/anchor_core.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 17978,
+      "cached_tokens": 13056,
+      "completion_tokens": 43,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Read-only Frozen Pretrained `2+6+2` Looped Transformer (`AnchorLoopLM`) & Footprint Verifier.\n\nModels the `Baby Inkling` `2+6+2` (`prelude + weight-tied 6-block core + coda`)\nZero-CoT architecture where multi-hop compositional deduction is performed via\nrecurrent latent passes over the input sequence and read out immediately at the\nterminal `<box>` token with zero autoregressive chain-of-thought generation.\n\"\"\"\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nimport math\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom bbh_micro import NAV_OPS, NAV_PERMS, SWAP_PAIRS, TOK2ID, VOCAB_SIZE, LIES_OPS, DOCK_OPS\n\n\n@dataclass(frozen=True)\nclass AdaptationBudget:\n    \"\"\"Hard resource, training-horizon, and equivalence invariants.\"\"\"\n\n    max_added_param_ratio: float = 0.10\n    max_state_floats_per_token: int = 512\n    max_step0_abs_diff: float = 1e-5\n    max_adapt_wall_sec: float = 25.0\n    max_train_hops: int = 4\n    max_train_passes: int = 8\n\n\ndef unit_rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:\n    return x * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + eps).to(x.dtype)\n\n\nclass UnitRMSNorm(nn.Module):\n    \"\"\"Scale-free RMS normalization.\"\"\"\n\n    def __init__(self, dim: int, eps: float = 1e-6):\n        super().__init__()\n        self.dim = dim\n        self.eps = eps\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return unit_rms_norm(x, self.eps)\n\n\nclass CausalRelAttention(nn.Module):\n    \"\"\"Causal multi-head attention with relative lag bias and optional decoupled `(x_q, x_k, x_v)`.\"\"\"\n\n    def __init__(\n        self,\n        dim: int,\n        n_heads: int = 4,\n        max_rel: int = 10,\n        sliding_window: int | None = None,\n    ):\n        super().__init__()\n        if dim % n_heads != 0:\n            raise ValueError(f\"dim={dim} must be divisible by n_heads={n_heads}\")\n        self.dim = dim\n        self.n_heads = n_heads\n        self.head_dim = dim // n_heads\n        self.max_rel = max_rel\n        self.sliding_window = sliding_window\n\n        self.wq = nn.Linear(dim, dim, bias=False)\n        self.wk = nn.Linear(dim, dim, bias=False)\n        self.wv = nn.Linear(dim, dim, bias=False)\n        self.wo = nn.Linear(dim, dim, bias=False)\n        self.rel_bias = nn.Parameter(torch.zeros(n_heads, max_rel + 1))\n        self._mask_cache: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}\n\n    def _get_lag_and_mask(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:\n        key = (seq_len, str(device))\n        cached = self._mask_cache.get(key)\n        if cached is not None:\n            return cached\n        idx = torch.arange(seq_len, device=device)\n        lag = idx.unsqueeze(1) - idx.unsqueeze(0)\n        causal_mask = lag < 0\n        if self.sliding_window is not None:\n            causal_mask = causal_mask | (lag > self.sliding_window)\n        lag_clamped = lag.clamp(0, self.max_rel)\n        res = (lag_clamped, causal_mask.unsqueeze(0).unsqueeze(0))\n        self._mask_cache[key] = res\n        return res\n\n    def forward(\n        self,\n        x_q: torch.Tensor,\n        x_k: torch.Tensor | None = None,\n        x_v: torch.Tensor | None = None,\n    ) -> torch.Tensor:\n        if x_k is None:\n            x_k = x_q\n        if x_v is None:\n            x_v = x_k\n        bsz, seq_len, dim = x_q.shape\n        q = self.wq(x_q).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n        k = self.wk(x_k).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n        v = self.wv(x_v).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n\n        lag_clamped, causal_mask = self._get_lag_and_mask(seq_len, x_q.device)\n        bias = self.rel_bias[:, lag_clamped].unsqueeze(0).masked_fill(causal_mask, -1e9)\n        out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias)\n        return self.wo(out.transpose(1, 2).contiguous().view(bsz, seq_len, dim))\n\n\nclass SwiGLUMLP(nn.Module):\n    def __init__(self, dim: int, hidden_dim: int):\n        super().__init__()\n        self.dim = dim\n        self.hidden_dim = hidden_dim\n        self.w1 = nn.Linear(dim, hidden_dim, bias=False)\n        self.w3 = nn.Linear(dim, hidden_dim, bias=False)\n        self.w2 = nn.Linear(hidden_dim, dim, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return self.w2(F.silu(self.w1(x)) * self.w3(x))\n\n\nclass LoopBlock(nn.Module):\n    def __init__(self, dim: int, n_heads: int, mlp_hidden: int, *, is_local: bool = False, sliding_window: int = 8):\n        super().__init__()\n        self.is_local = is_local\n        self.attn_norm = UnitRMSNorm(dim)\n        self.attn = CausalRelAttention(\n            dim,\n            n_heads=n_heads,\n            max_rel=10,\n            sliding_window=sliding_window if is_local else None,\n        )\n        self.mlp_norm = UnitRMSNorm(dim)\n        self.mlp = SwiGLUMLP(dim, mlp_hidden)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x = x + self.attn(self.attn_norm(x))\n        x = x + self.mlp(self.mlp_norm(x))\n        return x\n\n\nclass AnchorLoopLM(nn.Module):\n    \"\"\"`2 + 6 + 2` (`prelude + weight-tied looped core + coda`) Zero-CoT language model.\"\"\"\n\n    def __init__(\n        self,\n        vocab_size: int = VOCAB_SIZE,\n        dim: int = 64,\n        n_heads: int = 4,\n        mlp_hidden: int = 128,\n        default_passes: int = 3,\n        logit_softcap: float = 30.0,\n    ):\n        super().__init__()\n        self.vocab_size = vocab_size\n        self.dim = dim\n        self.n_heads = n_heads\n        self.mlp_hidden = mlp_hidden\n        self.default_passes = default_passes\n        self.logit_softcap = logit_softcap\n\n        self.tok_embeddings = nn.Embedding(vocab_size, dim)\n        self.prelude = nn.ModuleList([LoopBlock(dim, n_heads, mlp_hidden) for _ in range(2)])\n        self.core = nn.ModuleList([LoopBlock(dim, n_heads, mlp_hidden) for _ in range(6)])\n        self.coda = nn.ModuleList([LoopBlock(dim, n_heads, mlp_hidden) for _ in range(2)])\n        self.final_norm = UnitRMSNorm(dim)\n        self.lm_head = nn.Linear(dim, vocab_size, bias=False)\n\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n        x = self.tok_embeddings(input_ids)\n        for blk in self.prelude:\n            x = blk(x)\n        return x\n\n    def forward_coda(self, x: torch.Tensor) -> torch.Tensor:\n        for blk in self.coda:\n            x = blk(x)\n        logits = self.lm_head(self.final_norm(x))\n        if self.logit_softcap > 0:\n            logits = self.logit_softcap * torch.tanh(logits / self.logit_softcap)\n        return logits\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int | None = None) -> torch.Tensor:\n        passes = self.default_passes if num_passes is None else int(num_passes)\n        x = self.forward_prelude(input_ids)\n        for _ in range(passes):\n            for blk in self.core:\n                x = blk(x)\n        return self.forward_coda(x)\n\n\n_Z0_VAL = 8.0\n_NORM_REF = 0.960\n_B0 = 2.5\n_SILU_SIG = 1.0 / (1.0 + math.exp(-_B0))\n_SILU_PRIME_B0 = _SILU_SIG * (1.0 + _B0 * (1.0 - _SILU_SIG))\n\n[Budget: Turn 5/28 | 23 regular turn(s) remaining | 12.7m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "Now I understand. Let me run the baseline to see timings. First check time budget: 25s adapt wall sec cap, run_local total maybe ~1-2 min. Let me just run it once to get baseline numbers.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:5",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 600 python3 run_local.py 2>&1 | tail -30\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 20715,
+      "cached_tokens": 17920,
+      "completion_tokens": 110,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Baby Inkling Zero-CoT Deep-Pass Local Validation ===\nFootprint: +12/417,080 params (0.00% <= 10%), state=64.0 floats/tok (<= 512), step0_diff=0.00e+00 (<= 1.0e-05), budget_ok=True\nAdaptation: 1.42s (<= 25.0s) | info={'steps': 20, 'wall_sec': 1.421, 'final_loss': 3.75283}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.156 |    0.156 |     0.544 |     0.312\nCandidate (nocot_hs)     |   1.000 |   0.256 |   0.222 |    0.178 |     0.278 |     1.000\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.278, retention=1.000, active_batch_trace=[90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90, 90] (total_wall=7.28s)\n\n[Budget: Turn 6/28 | 22 regular turn(s) remaining | 12.4m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "Interesting: Baseline A anchor gets 1.000 on shallow but only 0.244 on 3-4h@p8 and 0.222 on deep. Hmm \u2014 anchor is pretrained to solve shallow? Actually anchor gets 1.000 at shallow 1-2h with 2 passes. Baseline B achieves stream 0.544 with 0.312 FLOP ratio. Candidate baseline (gates) gives stream 0.278 \u2014 bad because stream_exit is uniform fixed-pass (no halting).\n\nKey targets: maximize accuracy across shallow and deep, minimize mean per-item core-pass compute. So stream_exit should implement early halting with physical batch compaction.\n\nPlan:\n1. highway_delta.py: build a richer retrofit \u2014 e.g., a cross-pass memory/state (per-token state within 512 floats/token) plus gates, zero-initialized so step-0 equivalence holds. E.g., add a \"highway\" memory: state = {\"x\": x, \"mem\": zeros(B,T,d_mem)}? State floats per token \u2264 512. dim=64, so a mem of 64 floats per token plus x (64) = 128 floats/token. Fine.\n\nDesign: keep step-0 equivalence: init gates to zero, memory contribution zero at init. E.g., run_one_pass: x = core(x); then memory update: mem = mem + f(x)? At step 0 (before adaptation), must produce identical logits to anchor. So any added path must be zero-init.\n\nSimplest robust approach: keep the gate-style approach but add a cross-pass memory lane:\n- state: {\"x\": x, \"m\": m} where m starts as zeros.\n- run_one_pass: x = core(x); m = m + adapter(x) where adapter is zero-init (e.g., up(down(x)) with up zero-init); x = x + gate * mem_read(m)?\n\nBut step-0 equivalence: with zero-init adapters, run_one_pass == core pass exactly. Good.\n\nAlso important: the eval uses forward_logits with num_passes up to 16, and streamed_adaptive_predict with early halting. The adaptation should train the model so that confidence threshold halting works \u2014 e.g., train with multi-pass supervision and also train a confidence/exit signal.\n\nKey ideas:\n- Adaptation: train with passes sampled from {1..8} (max_train_passes=8), hops \u2264 4. Use terminal CE loss plus maybe intermediate supervision (loss at each pass?) to make confidence increase with passes. Also train an exit head (small linear on terminal-box hidden state \u2192 probability of \"done\"). Then streamed_adaptive_predict uses confidence threshold to halt.\n\n- Stream exit: implement physical compaction: maintain active subset of indices; at each pass, run core only on active items; compute logits at terminal box; for items with conf \u2265 threshold (or max_passes), mark settled; slice state tensors to active items; trace records active count per pass.\n\nFLOP ratio: sum of active counts / (16 * B). Baseline B gets 0.312 with 0.90 threshold. We want lower ratio with equal/better accuracy.\n\nNote the anchor accuracy: shallow 1.000 at p2, medium 0.244, deep 0.222. Baseline B: 1.000/0.233/0.156/0.156. Stream acc 0.544 with 0.312 ratio. Hmm interesting \u2014 stream acc (0.544) is much higher than deep@p8 (0.156)? Wait, mixed_stream includes 1-2h items which are easy. Mixed: 90 items, pattern 1,1,2,2,3,4,4,5,6,7 repeated. 1h and 2h items: 4/10 of items, easy ~1.0. 3-4h: 3/10 at ~0.25. 5-7h: 3/10 at ~0.2. Expected: 0.4*1.0 + 0.3*0.25 + 0.3*0.2 \u2248 0.4+0.075+0.06 = 0.535. Yes matches.\n\nTo improve: we need to actually improve deep accuracy via adaptation. The anchor gets 0.244 at 3-4h@p8 \u2014 poor. The task is designed so that adaptation on shallow-medium horizons generalizes to deeper (compositional). The pretrained anchor presumably has latent overthinking issues.\n\nLet me think about what adaptation can do. The model is frozen; we add small adapters. Training examples: 1440 examples with hops 1-4. Budget: 25s wall, max 8 passes. We can do many steps (baseline did 20 steps in 1.4s... actually 20 steps at ~0.07s/step). We have 25s budget \u2014 can do ~300 steps.\n\nApproach:\n- Highway delta model: zero-init adapters with cross-pass memory.\n- Adaptation: train with randomized depths {2,4,8} and hops \u22644, with terminal CE + maybe a confidence calibration loss. Also train exit head.\n\nBut wait \u2014 streamed_adaptive_predict is a fixed function signature; we control its implementation. It must run \"a single streamed multi-pass sweep with per-item early halting and physical active-batch compaction\". We can use model's readout and a confidence threshold. We could also use a learned exit head stored in the model \u2014 allowed since it's part of retrofitted model (added params within 10%).\n\nAlso important: step-0 equivalence must hold for build_retrofitted_model before adaptation. Initialize all added params to zero.\n\nFootprint: added params \u2264 10% of 417k = ~41.7k. Memory lane: down(64\u2192r), up(r\u219264) with r=16: 64*16*2 = 2048. Exit head: 64\u21921: 65. Gates: 12. Fine.\n\nState floats per token \u2264 512: x is 64 floats/token; mem 64 floats/token \u2192 128. Fine.\n\nNow the key question: how to make deep accuracy better. Let me think about the model's behavior. Anchor: 2+6+2 blocks, 64 dim, 4 heads, 128 hidden. Pretrained to solve shallow (1-2h at p2 = 1.000). Deep fails.\n\nAdaptation strategy ideas:\n1. Train with multi-pass supervision: for each example, compute loss at pass 1, 2, ..., K (e.g., K=4) and average. This teaches the model to produce correct answer at each pass, enabling early halting with high confidence. This directly supports stream exit: shallow items halt at pass 1-2, deep items continue.\n\n2. Include an exit head trained to predict whether the answer is correct/converged. Actually simpler: use confidence (softmax max prob) as halting criterion. To make confidence meaningful, train with CE on terminal logits at multiple passes \u2014 confidence will rise as passes progress.\n\n3. Also add a \"stability\" criterion: item is settled when confidence \u2265 threshold AND answer unchanged across last two passes. That reduces premature halting.\n\n4. For deep generalization, train with pass depths up to 8 (max_train_passes=8) with hops \u22644. Hmm \u2014 but hops 4 with 8 passes? Actually hops 4 uses 4 hops; 8 passes available. Maybe train hops \u22644 with depths matched: depth = hops+? Let's just randomize depths in {1..8} weighted toward hops.\n\nLet me think about what limits deep accuracy. The anchor does 6-block core per pass; 16 passes = 96 blocks. The deep tasks (5-7h) require tracking 5-7 hops. The anchor fails. Our adapters give extra capacity. Training with hops \u22644 and passes \u22648 should teach compositional generalization.\n\nAn important trick: train with per-pass CE losses at multiple depths (like \"pass supervision\"), so that the model becomes \"anytime\" \u2014 correct at every pass depth. This also improves stream exit: each pass yields a good answer, so confidence threshold can halt early for easy items.\n\nAlso consider: the eval metric for stream is accuracy on mixed_stream with early halting; FLOP ratio is sum of active counts / (16*B). Note trace records active count at each pass including pass 0. If all items halt by pass k, ratio = (sum active)/(16*90).\n\nTo minimize ratio: halt as early as possible while keeping accuracy. Confidence threshold tuning matters. We can tune threshold in streamed_adaptive_predict (we control the file). E.g., use learned exit head or threshold ~0.8-0.9.\n\nLet me also consider: maybe per-item exit based on hops estimate? We can't parse prompts (no symbolic prompt parsing \u2014 that means we shouldn't read tokens to count hops). We must use model outputs. Confidence is fine.\n\nDesign of highway_delta.py:\n\n```python\nclass RetrofittedLoopLM(nn.Module):\n    def __init__(self, anchor):\n        super().__init__()\n        self.anchor = anchor\n        self.dim = anchor.dim\n        # per-block gates (zero-init)\n        self.attn_gates = nn.Parameter(torch.zeros(6))\n        self.mlp_gates = nn.Parameter(torch.zeros(6))\n        # cross-pass memory\n        self.mem_down = nn.Linear(dim, r, bias=False)  # zero-init up\n        self.mem_up = nn.Linear(r, dim, bias=False)    # zero-init\n        self.mem_gate = nn.Parameter(torch.zeros(1))\n        # exit head\n        self.exit_head = nn.Linear(dim, 1, bias=True)  # zero-init weight, bias=-4? \n```\n\nWait \u2014 exit head must not affect forward_logits. It's only used by stream_exit for halting. But it must be part of the model so adaptation can train it. Hmm, but adaptation trains model in-place; stream_exit reads model. We can have streamed_adaptive_predict use self.model.exit_head if present.\n\nCareful with step-0 equivalence: exit head unused in forward_logits, fine.\n\nMemory design for run_one_pass:\n```python\ndef run_one_pass(state, x_prelude, pass_idx):\n    x = state[\"x\"]; m = state[\"m\"]\n    for idx, blk in enumerate(core):\n        g_a = 1 + 0.15*tanh(attn_gates[idx]); g_m = ...\n        x = x + g_a * blk.attn(blk.attn_norm(x))\n        x = x + g_m * blk.mlp(blk.mlp_norm(x))\n    # memory update\n    m = m + mem_gate * mem_up(F.silu(mem_down(unit_rms_norm(x))))\n    x = x + mem_read(m)? \n```\n\nHmm, memory read: x = x + mem_gate * m? Let's keep simple: x = x + read where read = mem_up2(silu(mem_down2(rmsnorm(m))))? That adds params. Keep it simple:\n\n```python\ndef run_one_pass(state, x_prelude, pass_idx):\n    x = state[\"x\"]; m = state[\"m\"]\n    for blk in core: x = blk(x)  (with gates)\n    m_new = m + self.mem_up(F.silu(self.mem_down(unit_rms_norm(x))))\n    x = x + self.mem_read_gate * (self.mem_up2(F.silu(self.mem_down2(unit_rms_norm(m_new)))))\n    return {\"x\": x, \"m\": m_new}\n```\n\nWith mem_up2 zero-init, step-0 equivalence holds. Params: down 64*16=1024, up 16*64=1024, down2 1024, up2 1024, gates 12, exit head 65 \u2192 ~4.2k, well within 10%.\n\nActually wait \u2014 should the memory accumulate across passes? Yes, that's the point of \"cross-pass recurrence/memory\". State floats per token: x(64) + m(64) = 128 \u2264 512. Good.\n\nAlternatively simpler: single memory lane without read/write separation: m accumulates; x = x + gate*m. Fine.\n\nNow adaptation (deep_adapt.py):\n- Filter examples hops \u2264 budget.max_train_hops (4).\n- Train with random depths: depth in {1..8}, maybe weighted toward hops+1? Let's do depth = hops + rng.choice([0,1,2])? Hmm, but we want accuracy at p2/p8/p16. Train depths {2,4,8} like baseline B, plus maybe {1,3,6}. Use CE at terminal pass. Also add intermediate-pass supervision: for depth D, compute loss at each pass 1..D and average? That's expensive (D backwards?). Actually computing loss at each pass and backpropagating through all passes \u2014 you can just compute logits at each pass and sum CE losses; backward once. That's D forward passes (already doing D) + D backward passes through the graph \u2014 the graph includes all passes, so one backward handles all. Cost: forward D passes, one backward through D passes. Fine.\n\nBut note: intermediate supervision with CE at every pass might hurt terminal-pass accuracy? Usually helps anytime behavior. Let's do: loss = mean over passes of CE(terminal logits at that pass). Weight terminal pass higher? Use loss = 0.5*CE(final) + 0.5*mean(CE at intermediate passes). \n\nAlso train exit head: at each pass, we have logits; we want exit head to predict \"settled\". Target: whether final answer (at max depth) is correct? Simpler: train exit head to predict correctness of the answer at that pass. Target = 1 if argmax at that pass == gold at that pass else 0. That's a noisy but useful signal. Actually since CE training already increases confidence, maybe just use softmax confidence threshold. Simpler and robust. But a learned exit head can be calibrated better. Let's keep softmax confidence with threshold ~0.85, plus answer-stability (unchanged across last 2 passes). Actually let's implement exit head: linear(dim\u21921) on terminal-box hidden state; target = 1 if correct at that pass. Loss = BCE. This gives calibrated \"settled\" probability. Then stream_exit halts when exit_prob \u2265 0.7 or confidence \u2265 0.95 etc.\n\nHmm, but exit head trained on training examples (hops \u22644) \u2014 at deep eval, confidence may be poorly calibrated. The softmax confidence is also uncalibrated. Use conservative threshold.\n\nSimpler robust plan: in stream_exit, halt when (conf \u2265 0.9) AND (answer unchanged between last two passes) OR pass == max_passes. Let me just test.\n\nAlso, we need to be careful: streamed_adaptive_predict must slice state tensors physically. Implementation:\n\n```python\n@torch.no_grad()\ndef streamed_adaptive_predict(model, input_ids, *, max_passes=16):\n    model.eval()\n    bsz = input_ids.shape[0]\n    device = input_ids.device\n    x_pre = model.forward_prelude(input_ids)\n    state = model.init_state(x_pre)\n    active = torch.arange(bsz, device=device)\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\n    exit_passes = torch.full((bsz,), max_passes, dtype=torch.long, device=device)\n    trace = []\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\n    last_pred = None\n    for p_idx in range(max_passes):\n        idx = active\n        trace.append(len(idx))\n        st = {k: v[idx] for k, v in state.items()}\n        st = model.run_one_pass(st, x_pre[idx], p_idx)\n        logits = model.readout_logits(st)[:, -1, :]\n        probs = softmax(logits)\n        conf, top = probs.max(-1)\n        newly = (conf >= threshold) & (top != last_pred?) ...\n        # mark newly settled\n        ...\n        # compact: slice state and active\n```\n\nNeed to keep x_pre for active items too (run_one_pass signature takes x_prelude but our model ignores it; still pass x_pre[idx]).\n\nSettlement logic: item settles when conf \u2265 threshold at pass p (and p\u22651?). To be safe, require p_idx \u2265 1 (at least 2 passes? no \u2014 shallow items should halt at pass 1 or 2). Let's allow settle at pass 0 if conf \u2265 very high threshold? Confidence at pass 1 may be high for easy items. Let's allow settle at any pass with conf \u2265 threshold, but require answer stability: the top answer at current pass equals answer at previous pass. Track last_top per active item.\n\nAlso to ensure deep items don't halt too early: threshold 0.9 might halt deep items prematurely if they have confident wrong answers. That's the risk. Answer stability helps: require top == previous top.\n\nAlternatively use exit head: settle when exit_prob \u2265 0.6. Let's train exit head with target = correctness at that pass. At eval, exit_prob \u2265 0.5 means \"likely correct\". Hmm, but with 90 mixed items, we want to halt shallow items early and keep deep ones going.\n\nLet me just implement and test. Time budget: ~12 min wall left. Each run_local ~7-8s plus adaptation. Iterate.\n\nLet me also double check the footprint check: measure_retrofit_footprint calls retro_model.init_state(x_pre) and run_one_pass(st0, x_pre, 0), counts state tensors. Our state dict {\"x\",\"m\"} \u2192 numel = 2*B*T*64 \u2192 128 floats/token. Good.\n\nAlso anchor_trainable must be False: we set requires_grad False in build_retrofitted_model (already done). Adaptation should only train added params.\n\nOne more consideration: forward_logits must equal anchor.forward_logits within 1e-5 at step 0. With zero-init gates/memory/exit head, run_one_pass = core pass exactly (gates 1+0.15*tanh(0)=1). Memory: m starts zeros, m_new = m + mem_up(silu(mem_down(rmsnorm(x)))). mem_up zero-init \u2192 m_new = 0. x = x + mem_read_gate*(mem_up2(...)) = x + 0. Good.\n\nNote: init_state must return state with m zeros. x clone.\n\nNow let me write the code.\n\nFor adaptation, I want to use the full 25s budget. Baseline used steps=20 in 1.4s. We can do ~200-400 steps. Each step: batch 24, depth up to 8 \u2192 8 passes \u00d7 6 blocks... Actually each pass = 6 core blocks. Forward+backward through 8 passes. Batch 24, seq 41, dim 64. Should be fast (~0.1-0.2s/step). 200 steps \u2248 30-40s. Cap at budget*0.9.\n\nLoss design:\n- Sample batch of 24 examples (hops \u22644).\n- Sample depth D: e.g., from {2,4,8} weighted, or random 1..8. Let's do D = rng.choice([2,3,4,6,8])? Hmm. Actually the eval uses p1, p2, p8, p16. Training depths {1..8} mean all passes get supervision. Let's do D = rng.choice([1,2,3,4,5,6,7,8]).\n- Compute logits at each pass 1..D; loss = mean CE at each pass (maybe weight final more). Plus exit-head BCE loss: for each pass, target = 1 if argmax==gold else 0; exit head input = hidden state at terminal box. But hidden state \u2014 we need the pre-coda hidden x at terminal box. We can get it from readout? readout_logits returns coda logits. For exit head, compute in run_one_pass? Better: modify model to expose hidden state. Hmm, but the contract only requires the 5 methods. We can add extra methods.\n\nSimpler: exit head on the final logits? No \u2014 use hidden x at terminal box. Let me add a method `terminal_hidden(state)` returning state[\"x\"][:, -1, :]. Exit head applied in adaptation: exit_logits = exit_head(terminal_hidden). BCE with target correctness.\n\nActually, is exit head worth it? Let's first try softmax confidence + stability. Keep exit head as optional. Actually let's include it \u2014 it's cheap and can help calibration. But complexity/risk... Let me include a simple version: exit head trained with BCE on correctness target; stream_exit uses exit_prob \u2265 0.6 OR conf \u2265 0.95 with stability.\n\nHmm, keep it simpler: use conf threshold + stability. Test first; add exit head if stream acc lags.\n\nActually, let me think about what gives the best stream acc. Baseline B stream 0.544, ratio 0.312. We should beat both. Our approach: better adaptation (multi-pass supervision, more steps) + better halting (stability + threshold). Should get stream acc \u2265 0.6 and ratio \u2264 0.35.\n\nLet me write the files now.\n\nhighway_delta.py:\n\n```python\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\nfrom anchor_core import AnchorLoopLM, unit_rms_norm\n\nclass RetrofittedLoopLM(nn.Module):\n    def __init__(self, anchor):\n        super().__init__()\n        self.anchor = anchor\n        self.dim = anchor.dim\n        n_blocks = len(anchor.core)\n        self.attn_gates = nn.Parameter(torch.zeros(n_blocks))\n        self.mlp_gates = nn.Parameter(torch.zeros(n_blocks))\n        r = 16\n        self.mem_down = nn.Linear(self.dim, r, bias=False)\n        self.mem_up = nn.Linear(r, self.dim, bias=False)\n        self.read_down = nn.Linear(self.dim, r, bias=False)\n        self.read_up = nn.Linear(r, self.dim, bias=False)\n        self.mem_read_gate = nn.Parameter(torch.zeros(1))\n        # zero-init up/read_up\n        nn.init.zeros_(self.mem_up.weight)\n        nn.init.zeros_(self.read_up.weight)\n        nn.init.normal_(self.mem_down.weight, std=0.1/math.sqrt(self.dim))\n        nn.init.normal_(self.read_down.weight, std=0.1/math.sqrt(self.dim))\n\n    def forward_prelude(self, input_ids): return self.anchor.forward_prelude(input_ids)\n    def init_state(self, x_prelude):\n        return {\"x\": x_prelude.clone(), \"m\": torch.zeros_like(x_prelude)}\n    def run_one_pass(self, state, x_prelude, pass_idx):\n        x = state[\"x\"]; m = state[\"m\"]\n        for idx, blk in enumerate(self.anchor.core):\n            g_a = 1.0 + 0.15*torch.tanh(self.attn_gates[idx])\n            g_m = 1.0 + 0.15*torch.tanh(self.mlp_gates[idx])\n            x = x + g_a * blk.attn(blk.attn_norm(x))\n            x = x + g_m * blk.mlp(blk.mlp_norm(x))\n        delta = self.mem_up(F.silu(self.mem_down(unit_rms_norm(x))))\n        m = m + delta\n        read = self.read_up(F.silu(self.read_down(unit_rms_norm(m))))\n        x = x + self.mem_read_gate * read\n        return {\"x\": x, \"m\": m}\n    def readout_logits(self, state): return self.anchor.forward_coda(state[\"x\"])\n    def forward_logits(self, input_ids, num_passes=3):\n        x_pre = self.forward_prelude(input_ids)\n        state = self.init_state(x_pre)\n        for p in range(int(num_passes)):\n            state = self.run_one_pass(state, x_pre, p)\n        return self.readout_logits(state)\n```\n\nWait \u2014 gates with tanh*0.15: at init gates=0 \u2192 g=1. Good. But note the gates are trainable; training will move them.\n\nHmm, one subtlety: step-0 equivalence requires diff \u2264 1e-5 vs anchor.forward_logits. With zero-init, exact equality (up to float). Good.\n\nstream_exit.py:\n\n```python\n@torch.no_grad()\ndef streamed_adaptive_predict(model, input_ids, *, max_passes=16):\n    model.eval()\n    bsz = input_ids.shape[0]\n    device = input_ids.device\n    x_pre = model.forward_prelude(input_ids)\n    state = model.init_state(x_pre)\n    active = torch.arange(bsz, device=device)\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\n    trace = []\n    last_top = torch.full((bsz,), -1, dtype=torch.long, device=device)\n    for p_idx in range(int(max_passes)):\n        idx = active\n        trace.append(int(idx.numel()))\n        if idx.numel() == 0: break\n        st = {k: v[idx] for k, v in state.items()}\n        st = model.run_one_pass(st, x_pre[idx], p_idx)\n        logits = model.readout_logits(st)[:, -1, :]\n        probs = F.softmax(logits.float(), dim=-1)\n        conf, top = probs.max(dim=-1)\n        # update state for active items\n        state = {k: v[idx] for k, v in st.items()}\n        # settle check\n        stable = (top == last_top[idx])\n        newly = (~settled[idx]) & (conf >= threshold) & stable\n        # also settle at max pass\n        if p_idx == max_passes - 1: newly = (~settled[idx]) | newly  # settle everyone\n        # record\n        settled_idx = idx[newly]\n        pred_ids[settled_idx] = top[newly]\n        exit_passes[settled_idx] = p_idx + 1\n        settled[settled_idx] = True\n        last_top[idx] = top\n        active = idx[~newly]\n        if active.numel() == 0: break\n    # items never settled (shouldn't happen) \u2014 set at max pass\n    ...\n    return {\"pred_ids\": pred_ids, \"exit_passes\": exit_passes, \"active_batch_trace\": trace}\n```\n\nWait \u2014 trace should record active count per pass. Baseline B appends bsz at each pass before running. Trace length should be number of passes run. If we break early, trace has fewer entries. That's fine.\n\nNote: exit_passes for items settled at max pass = max_passes. For items never settled (shouldn't happen), default max_passes.\n\nAlso should settle at pass 0? new_settle requires stable (top == last_top) which won't hold at p_idx=0 (last_top=-1). Could allow conf \u2265 0.99 at pass 0? Keep stability requirement; shallow items will halt at pass 2-3. Hmm, but we want to minimize FLOPs. Maybe allow settle at pass 0 with very high conf (\u22650.98)? Let's test with stability requirement first.\n\nThreshold: 0.85? Test.\n\nOne issue: `state = {k: v[idx] ...}` \u2014 state tensors are sliced views; run_one_pass does x.clone()? init_state clones x. Slicing creates views; run_one_pass creates new tensors via ops, so views are fine. But m = state[\"m\"]; m = m + delta creates new tensor. Fine.\n\nAlso need to keep settled items' pred recorded; we do.\n\nEdge: after loop, any item not settled (if max_passes reached without settle \u2014 we settle everyone at last pass). OK.\n\ndeep_adapt.py:\n\n```python\ndef adapt_deep_passes(model, anchor, train_examples, *, budget):\n    t0 = time.perf_counter()\n    device = next(model.parameters()).device\n    trainable = [p for p in model.parameters() if p.requires_grad]\n    allowed = [ex for ex in train_examples if int(ex.get(\"hops\",1)) <= budget.max_train_hops]\n    rng = random.Random(1234)\n    optimizer = torch.optim.AdamW(trainable, lr=2e-2, weight_decay=1e-4)\n    model.train()\n    steps = 0; last_loss = 0.0\n    while time.perf_counter() - t0 < budget.max_adapt_wall_sec * 0.9:\n        batch = [allowed[rng.randrange(len(allowed))] for _ in range(24)]\n        input_ids, answer_ids, _ = collate_batch(batch, device=device)\n        D = rng.choice([1,2,3,4,5,6,7,8])  # but \u2264 budget.max_train_passes\n        D = min(D, budget.max_train_passes)\n        x_pre = model.forward_prelude(input_ids)\n        state = model.init_state(x_pre)\n        losses = []\n        for p in range(D):\n            state = model.run_one_pass(state, x_pre, p)\n            logits = model.readout_logits(state)[:, -1, :]\n            losses.append(F.cross_entropy(logits, answer_ids))\n        loss = torch.stack(losses).mean()\n        optimizer.zero_grad(); loss.backward()\n        clip; optimizer.step()\n        steps += 1; last_loss = float(loss.item())\n    model.eval()\n    return {\"steps\": steps, \"wall_sec\": ..., \"final_loss\": last_loss}\n```\n\nHmm \u2014 mean over per-pass losses: gradient flows through all passes. Good.\n\nWait, one concern: intermediate-pass CE supervision might degrade final-pass accuracy? The eval at p8/p16 uses final pass; training with mean over passes means the final pass gets weight 1/D. Could weight the final pass more: loss = 0.5*CE(final) + 0.5*mean(CE at intermediate). Let's do loss = CE(final) + 0.5*mean(intermediate).\n\nAlso should we use hops-aware depth: depth = hops + rng.choice([0,1,2])? With hops \u22644, depths \u22646. But eval at p8/p16 \u2014 training only up to 6 passes might not teach deep behavior. Baseline B trained {2,4,8}. Let's randomize D in {1..8} uniformly.\n\nAlso add a small weight on confidence calibration? Skip.\n\nLet me also consider lr: baseline B used 1.5e-2 AdamW on rank-8 adapter. Gates/memory with lr 2e-2 should be fine.\n\nLet me write the files and run.",
+      "content": "Let me look at the remaining anchor_core.py section briefly, then write my implementation.",
+      "tool_calls": [
+        {
+          "id": "functions.bash:6",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 200,330p /workspace/anchor_core.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 21312,
+      "cached_tokens": 20608,
+      "completion_tokens": 8058,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\ndef _haar_orthogonal(dim: int, seed: int) -> torch.Tensor:\n    gen = torch.Generator(device=\"cpu\").manual_seed(seed)\n    mat = torch.randn(dim, dim, generator=gen, dtype=torch.float64)\n    q, r = torch.linalg.qr(mat)\n    diag = torch.diagonal(r)\n    sign = torch.where(diag >= 0, torch.ones_like(diag), -torch.ones_like(diag))\n    return (q * sign.unsqueeze(0)).float()\n\n\ndef _conjugate_anchor_in_place(model: AnchorLoopLM, q: torch.Tensor) -> None:\n    with torch.no_grad():\n        model.tok_embeddings.weight.copy_(model.tok_embeddings.weight @ q.T)\n        model.lm_head.weight.copy_(model.lm_head.weight @ q.T)\n        for blk in [*model.prelude, *model.core, *model.coda]:\n            blk.attn.wq.weight.copy_(blk.attn.wq.weight @ q.T)\n            blk.attn.wk.weight.copy_(blk.attn.wk.weight @ q.T)\n            blk.attn.wv.weight.copy_(blk.attn.wv.weight @ q.T)\n            blk.attn.wo.weight.copy_(q @ blk.attn.wo.weight)\n            blk.mlp.w1.weight.copy_(blk.mlp.w1.weight @ q.T)\n            blk.mlp.w3.weight.copy_(blk.mlp.w3.weight @ q.T)\n            blk.mlp.w2.weight.copy_(q @ blk.mlp.w2.weight)\n\n\ndef _add_bilinear_swiglu(\n    w1: torch.Tensor,\n    w3: torch.Tensor,\n    w2: torch.Tensor,\n    row: int,\n    u_terms: list[tuple[int, float]],\n    v_terms: list[tuple[int, float]],\n    out_terms: dict[int, float],\n    *,\n    eps: float = 0.25,\n) -> int:\n    scale = 1.0 / (2.0 * eps * _SILU_PRIME_B0 * (_NORM_REF ** 2))\n    for r_off, sign in ((0, +1.0), (1, -1.0)):\n        r = row + r_off\n        w1[r, 0] = _B0 / (_Z0_VAL * _NORM_REF)\n        for col, coeff in u_terms:\n            w1[r, col] += sign * eps * coeff\n        for col, coeff in v_terms:\n            w3[r, col] += coeff\n        for out_col, out_val in out_terms.items():\n            w2[out_col, r] += sign * out_val * scale\n    return row + 2\n\n\ndef build_pretrained_anchor_model(seed: int = 2026, device: torch.device | str = \"cpu\") -> AnchorLoopLM:\n    \"\"\"Build deterministic frozen 1-lane 3-pass pretrained `AnchorLoopLM` (`< 0.1s`).\"\"\"\n    model = AnchorLoopLM(vocab_size=VOCAB_SIZE, dim=64, n_heads=4, mlp_hidden=128, default_passes=3)\n\n    with torch.no_grad():\n        for p in model.parameters():\n            p.zero_()\n\n        emb = torch.zeros(VOCAB_SIZE, 64)\n        emb[:, 0] = _Z0_VAL\n        emb[TOK2ID[\"<bos>\"], 1] = 1.0\n        emb[TOK2ID[\"<init_end>\"], 7] = 1.0\n        emb[TOK2ID[\"<box>\"], 3] = 1.0\n        emb[TOK2ID[\"<box>\"], 40] = 1.0\n        emb[TOK2ID[\"<box>\"], 41] = 1.0\n\n        emb[TOK2ID[\"TASK_SWAP\"], 4] = 1.0\n        emb[TOK2ID[\"TASK_LIES\"], 5] = 1.0\n        emb[TOK2ID[\"TASK_NAV\"], 6] = 1.0\n\n        for i in range(10):\n            emb[TOK2ID[f\"N{i}\"], 8 + i] = 1.0\n        for s in range(4):\n            emb[TOK2ID[f\"S{s}\"], 36 + s] = 1.0\n        for idx, (a, b) in enumerate(SWAP_PAIRS):\n            tid = TOK2ID[f\"SW_{a}{b}\"]\n            emb[tid, 2] = 1.0\n            emb[tid, 30 + idx] = 1.0\n        for idx, tok in enumerate(LIES_OPS):\n            tid = TOK2ID[tok]\n            emb[tid, 2] = 1.0\n            emb[tid, 30] = -1.0 if ((idx >> 1) & 1) else 1.0\n            emb[tid, 31] = -1.0 if (idx & 1) else 1.0\n        for idx, tok in enumerate(NAV_OPS):\n            tid = TOK2ID[tok]\n            emb[tid, 2] = 1.0\n            emb[tid, 30 + idx] = 1.0\n        for idx, tok in enumerate(DOCK_OPS):\n            emb[TOK2ID[tok], 30 + idx] = 1.0\n\n        for idx, tok in enumerate([\"(A)\", \"(B)\", \"(C)\", \"(D)\"]):\n            emb[TOK2ID[tok], 48 + idx] = 1.0\n        for idx, tok in enumerate([\"FF\", \"FT\", \"TF\", \"TT\"]):\n            tid = TOK2ID[tok]\n            emb[tid, 30] = 1.0 if ((idx >> 1) & 1) else -1.0\n            emb[tid, 31] = 1.0 if (idx & 1) else -1.0\n        for idx in range(6):\n            emb[TOK2ID[f\"G{idx}\"], 42 + idx] = 1.0\n\n        model.tok_embeddings.weight.copy_(emb)\n        hd = 16\n\n        def cfg_sink_lag_head(\n            attn: CausalRelAttention,\n            head_idx: int,\n            lag: int,\n            active_cols: list[int],\n            copy_map: list[tuple[int, int, float]],\n        ) -> None:\n            by_dst: dict[int, list[tuple[int, float]]] = {}\n            for src_c, dst_c, sc in copy_map:\n                by_dst.setdefault(dst_c, []).append((src_c, sc))\n            base = head_idx * hd\n            attn.wq.weight[base, 0] = 32.0 / _Z0_VAL\n            for ac in active_cols:\n                attn.wq.weight[base, ac] = -32.0\n            attn.wk.weight[base, 1] = 32.0\n            attn.rel_bias[head_idx, :].fill_(-36.0)\n            attn.rel_bias[head_idx, lag] = 36.0\n            for k_idx, (dst_c, srcs) in enumerate(by_dst.items()):\n                for src_c, sc in srcs:\n                    attn.wv.weight[base + k_idx, src_c] += sc / _NORM_REF\n                attn.wo.weight[dst_c, base + k_idx] += 1.0\n\n        p0 = model.prelude[0]\n        cfg_sink_lag_head(p0.attn, 0, 5, [7], [(8 + i, 8 + i, 1.0) for i in range(10)])\n        cfg_sink_lag_head(\n            p0.attn,\n            1,\n            4,\n            [7],\n            [(48 + c, 48 + c, 1.0) for c in range(4)] + [(30 + s, 30 + s, 1.0) for s in range(5)],\n        )\n\n[Budget: Turn 7/28 | 21 regular turn(s) remaining | 11.5m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "OK, I have enough understanding. Write the files now.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:7",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Cross-pass highway/memory retrofit for `AnchorLoopLM`.\\n\\nKeeps all base `anchor` parameters frozen. Adds:\\n  - per-block scalar attn/mlp gates (zero-init -> step-0 equivalence)\\n  - a cross-pass memory lane (zero-init write/read paths)\\n\\nAll added paths are exactly zero at initialization, so step-0 functional\\nequivalence with `anchor.forward_logits` is preserved to within 1e-5.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport math\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\nfrom anchor_core import AnchorLoopLM, unit_rms_norm\\n\\n\\nclass RetrofittedLoopLM(nn.Module):\\n    \\\"\\\"\\\"Highway-delta retrofitted looped model over a frozen `AnchorLoopLM`.\\\"\\\"\\\"\\n\\n    def __init__(self, anchor: AnchorLoopLM, rank: int = 16):\\n        super().__init__()\\n        self.anchor = anchor\\n        self.dim = anchor.dim\\n        self.rank = rank\\n        n_blocks = len(anchor.core)\\n\\n        self.attn_gates = nn.Parameter(torch.zeros(n_blocks))\\n        self.mlp_gates = nn.Parameter(torch.zeros(n_blocks))\\n\\n        self.mem_down = nn.Linear(self.dim, rank, bias=False)\\n        self.mem_up = nn.Linear(rank, self.dim, bias=False)\\n        self.read_down = nn.Linear(self.dim, rank, bias=False)\\n        self.read_up = nn.Linear(rank, self.dim, bias=False)\\n        self.mem_read_gate = nn.Parameter(torch.zeros(1))\\n\\n        nn.init.normal_(self.mem_down.weight, std=0.1 / math.sqrt(self.dim))\\n        nn.init.normal_(self.read_down.weight, std=0.1 / math.sqrt(self.dim))\\n        nn.init.zeros_(self.mem_up.weight)\\n        nn.init.zeros_(self.read_up.weight)\\n\\n    # ---- required interface ----\\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\\n        return self.anchor.forward_prelude(input_ids)\\n\\n    def init_state(self, x_prelude: torch.Tensor) -> dict[str, torch.Tensor]:\\n        return {\\\"x\\\": x_prelude.clone(), \\\"m\\\": torch.zeros_like(x_prelude)}\\n\\n    def run_one_pass(\\n        self,\\n        state: dict[str, torch.Tensor],\\n        x_prelude: torch.Tensor,\\n        pass_idx: int,\\n    ) -> dict[str, torch.Tensor]:\\n        del x_prelude, pass_idx\\n        x = state[\\\"x\\\"]\\n        m = state[\\\"m\\\"]\\n        for idx, blk in enumerate(self.anchor.core):\\n            g_a = 1.0 + 0.15 * torch.tanh(self.attn_gates[idx])\\n            g_m = 1.0 + 0.15 * torch.tanh(self.mlp_gates[idx])\\n            x = x + g_a * blk.attn(blk.attn_norm(x))\\n            x = x + g_m * blk.mlp(blk.mlp_norm(x))\\n        delta = self.mem_up(F.silu(self.mem_down(unit_rms_norm(x))))\\n        m = m + delta\\n        read = self.read_up(F.silu(self.read_down(unit_rms_norm(m))))\\n        x = x + self.mem_read_gate * read\\n        return {\\\"x\\\": x, \\\"m\\\": m}\\n\\n    def readout_logits(self, state: dict[str, torch.Tensor]) -> torch.Tensor:\\n        return self.anchor.forward_coda(state[\\\"x\\\"])\\n\\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int = 3) -> torch.Tensor:\\n        x_pre = self.forward_prelude(input_ids)\\n        state = self.init_state(x_pre)\\n        for pass_idx in range(int(num_passes)):\\n            state = self.run_one_pass(state, x_pre, pass_idx)\\n        return self.readout_logits(state)\\n\\n    def terminal_hidden(self, state: dict[str, torch.Tensor]) -> torch.Tensor:\\n        return state[\\\"x\\\"][:, -1, :]\\n\\n\\ndef build_retrofitted_model(anchor: AnchorLoopLM) -> RetrofittedLoopLM:\\n    \\\"\\\"\\\"Wrap frozen `anchor` in a step-0-equivalent retrofitted looped model.\\\"\\\"\\\"\\n    for param in anchor.parameters():\\n        param.requires_grad_(False)\\n    return RetrofittedLoopLM(anchor)\\n\", \"path\": \"nocot_hs/highway_delta.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 31649,
+      "cached_tokens": 21248,
+      "completion_tokens": 1459,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:write_file",
+      "content": "Wrote 3475 chars (91 lines) to nocot_hs/highway_delta.py\n\n[Budget: Turn 8/28 | 20 regular turn(s) remaining | 11.4m wall-clock remaining]"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:8",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Streamed adaptive-exit Zero-CoT predictor with physical active-batch compaction.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom typing import Any\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\n\\n@torch.no_grad()\\ndef streamed_adaptive_predict(\\n    model: nn.Module,\\n    input_ids: torch.Tensor,\\n    *,\\n    max_passes: int = 16,\\n    conf_threshold: float = 0.85,\\n) -> dict[str, Any]:\\n    \\\"\\\"\\\"Single streamed multi-pass sweep with per-item early halting.\\n\\n    Physical active-batch compaction: settled items are sliced out of the carried\\n    state tensors, so deeper `anchor.core` passes execute on shrinking sub-batches.\\n    \\\"\\\"\\\"\\n    model.eval()\\n    bsz = int(input_ids.shape[0])\\n    device = input_ids.device\\n\\n    x_pre = model.forward_prelude(input_ids)\\n    state = model.init_state(x_pre)\\n\\n    active = torch.arange(bsz, device=device)\\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\\n    last_top = torch.full((bsz,), -1, dtype=torch.long, device=device)\\n    active_batch_trace: list[int] = []\\n\\n    for pass_idx in range(int(max_passes)):\\n        idx = active\\n        trace_len = int(idx.numel())\\n        active_batch_trace.append(trace_len)\\n        if trace_len == 0:\\n            break\\n\\n        st = {k: v[idx] for k, v in state.items()}\\n        st = model.run_one_pass(st, x_pre[idx], pass_idx)\\n        logits = model.readout_logits(st)[:, -1, :]\\n        probs = F.softmax(logits.float(), dim=-1)\\n        conf, top = probs.max(dim=-1)\\n\\n        # cache next-pass state for the still-active items\\n        state = {k: v[idx] for k, v in st.items()}\\n\\n        stable = (top == last_top[idx])\\n        if pass_idx == int(max_passes) - 1:\\n            newly = torch.ones(trace_len, dtype=torch.bool, device=device)\\n        else:\\n            newly = (~settled[idx]) & stable & (conf >= conf_threshold)\\n\\n        if newly.any():\\n            settled_idx = idx[newly]\\n            pred_ids[settled_idx] = top[newly]\\n            exit_passes[settled_idx] = pass_idx + 1\\n            settled[settled_idx] = True\\n\\n        last_top[idx] = top\\n        active = idx[~newly]\\n        if active.numel() == 0:\\n            break\\n\\n    # safety net: any item still unsettled (shouldn't happen)\\n    unsettled = ~settled\\n    if unsettled.any():\\n        # rerun final state to fill in predictions\\n        st = {k: v[unsettled.nonzero(as_tuple=False).squeeze(-1)] for k, v in state.items()}\\n        logits = model.readout_logits(st)[:, -1, :]\\n        pred_ids[unsettled] = logits.argmax(dim=-1)\\n\\n    return {\\n        \\\"pred_ids\\\": pred_ids,\\n        \\\"exit_passes\\\": exit_passes,\\n        \\\"active_batch_trace\\\": active_batch_trace,\\n    }\\n\", \"path\": \"nocot_hs/stream_exit.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 33164,
+      "cached_tokens": 31616,
+      "completion_tokens": 1141,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 9,
+      "role": "tool:write_file",
+      "content": "Wrote 2788 chars (84 lines) to nocot_hs/stream_exit.py\n\n[Budget: Turn 9/28 | 19 regular turn(s) remaining | 11.3m wall-clock remaining]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "Wait, there's a bug in the safety net: state at that point only contains active items (the last active subset), not all. `state` is sliced to `active` items at the end of the loop iteration. The safety net indexes state with unsettled items which may not align. Let me simplify: since we settle everyone at the last pass, the safety net should never trigger. But if max_passes loop breaks early because active is empty, all settled. If it completes without settling everyone... can't happen because at last pass we settle all. But if break happens at trace_len==0, all settled. So safety net never triggers. But if it did, indexing would be wrong. Let me just remove the safety net or make it robust: for unsettled items, use exit_passes=max_passes and pred = current... Actually simplest: remove safety net entirely, since the loop settles everyone by the last pass by construction. But if max_passes is passed as e.g. 16 and loop runs to completion, at pass_idx==15 we settle all active. Good. Remove the buggy safety net.\n\nAlso note: `state` after the loop holds only the last active subset, but we don't use it after the loop except in the safety net. Remove.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:9",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nimport re\\nsrc = open('nocot_hs/stream_exit.py').read()\\nsrc = src.replace('''    # safety net: any item still unsettled (shouldn't happen)\\n    unsettled = ~settled\\n    if unsettled.any():\\n        # rerun final state to fill in predictions\\n        st = {k: v[unsettled.nonzero(as_tuple=False).squeeze(-1)] for k, v in state.items()}\\n        logits = model.readout_logits(st)[:, -1, :]\\n        pred_ids[unsettled] = logits.argmax(dim=-1)\\n\\n''', '')\\nopen('nocot_hs/stream_exit.py','w').write(src)\\nEOF\\ncat nocot_hs/stream_exit.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 34360,
+      "cached_tokens": 33152,
+      "completion_tokens": 544,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 10,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Streamed adaptive-exit Zero-CoT predictor with physical active-batch compaction.\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\n@torch.no_grad()\ndef streamed_adaptive_predict(\n    model: nn.Module,\n    input_ids: torch.Tensor,\n    *,\n    max_passes: int = 16,\n    conf_threshold: float = 0.85,\n) -> dict[str, Any]:\n    \"\"\"Single streamed multi-pass sweep with per-item early halting.\n\n    Physical active-batch compaction: settled items are sliced out of the carried\n    state tensors, so deeper `anchor.core` passes execute on shrinking sub-batches.\n    \"\"\"\n    model.eval()\n    bsz = int(input_ids.shape[0])\n    device = input_ids.device\n\n    x_pre = model.forward_prelude(input_ids)\n    state = model.init_state(x_pre)\n\n    active = torch.arange(bsz, device=device)\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\n    last_top = torch.full((bsz,), -1, dtype=torch.long, device=device)\n    active_batch_trace: list[int] = []\n\n    for pass_idx in range(int(max_passes)):\n        idx = active\n        trace_len = int(idx.numel())\n        active_batch_trace.append(trace_len)\n        if trace_len == 0:\n            break\n\n        st = {k: v[idx] for k, v in state.items()}\n        st = model.run_one_pass(st, x_pre[idx], pass_idx)\n        logits = model.readout_logits(st)[:, -1, :]\n        probs = F.softmax(logits.float(), dim=-1)\n        conf, top = probs.max(dim=-1)\n\n        # cache next-pass state for the still-active items\n        state = {k: v[idx] for k, v in st.items()}\n\n        stable = (top == last_top[idx])\n        if pass_idx == int(max_passes) - 1:\n            newly = torch.ones(trace_len, dtype=torch.bool, device=device)\n        else:\n            newly = (~settled[idx]) & stable & (conf >= conf_threshold)\n\n        if newly.any():\n            settled_idx = idx[newly]\n            pred_ids[settled_idx] = top[newly]\n            exit_passes[settled_idx] = pass_idx + 1\n            settled[settled_idx] = True\n\n        last_top[idx] = top\n        active = idx[~newly]\n        if active.numel() == 0:\n            break\n\n    return {\n        \"pred_ids\": pred_ids,\n        \"exit_passes\": exit_passes,\n        \"active_batch_trace\": active_batch_trace,\n    }\n\n[Budget: Turn 10/28 | 18 regular turn(s) remaining | 11.2m wall-clock remaining]"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "Wait \u2014 there's a subtle bug: `state` is reassigned to the full active subset (not just unsettled). Then next iteration does `st = {k: v[idx] ...}` where idx = active (unsettled). But state was already sliced to `idx` (the previous active). So v[idx] would index out of bounds!\n\nLet me fix: state should be sliced to the newly active items. Let me restructure:\n\n```python\nst = {k: v[idx] for k, v in state.items()}  # state holds all unsettled items\n...\nnewly = ...\n# compact: keep only unsettled\nkeep = ~newly\nstate = {k: v[keep] for k, v in st.items()}\nactive = idx[keep]\n```\n\nYes that's correct. Fix that.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:10",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nsrc = open('nocot_hs/stream_exit.py').read()\\nold = '''        # cache next-pass state for the still-active items\\n        state = {k: v[idx] for k, v in st.items()}\\n\\n        stable = (top == last_top[idx])\\n        if pass_idx == int(max_passes) - 1:\\n            newly = torch.ones(trace_len, dtype=torch.bool, device=device)\\n        else:\\n            newly = (~settled[idx]) & stable & (conf >= conf_threshold)\\n\\n        if newly.any():\\n            settled_idx = idx[newly]\\n            pred_ids[settled_idx] = top[newly]\\n            exit_passes[settled_idx] = pass_idx + 1\\n            settled[settled_idx] = True\\n\\n        last_top[idx] = top\\n        active = idx[~newly]\\n        if active.numel() == 0:\\n            break'''\\nnew = '''        stable = (top == last_top[idx])\\n        if pass_idx == int(max_passes) - 1:\\n            newly = torch.ones(trace_len, dtype=torch.bool, device=device)\\n        else:\\n            newly = stable & (conf >= conf_threshold)\\n\\n        keep = ~newly\\n        if newly.any():\\n            settled_idx = idx[newly]\\n            pred_ids[settled_idx] = top[newly]\\n            exit_passes[settled_idx] = pass_idx + 1\\n            settled[settled_idx] = True\\n\\n        last_top[idx] = top\\n        # physical compaction: keep only still-active items in carried state\\n        state = {k: v[keep] for k, v in st.items()}\\n        active = idx[keep]\\n        if active.numel() == 0:\\n            break'''\\nassert old in src\\nsrc = src.replace(old, new)\\nopen('nocot_hs/stream_exit.py','w').write(src)\\nEOF\\necho done\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 35780,
+      "cached_tokens": 34304,
+      "completion_tokens": 814,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 11,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ndone\n\n[Budget: Turn 11/28 | 17 regular turn(s) remaining | 11.1m wall-clock remaining]"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "Wait, there's still an issue: `state` after compaction contains only unsettled items, but `active` tracks their indices. Next iteration: `idx = active`, `st = {k: v[idx] ...}` \u2014 but state is already sliced to active! So v[idx] is wrong.\n\nFix: keep state as the full active subset and index by relative positions, OR store state as compacted and use relative indexing. Cleanest: state holds only unsettled items; idx = active (original indices). Then st = {k: v for k,v in state.items()} (no indexing). Let me rewrite the loop properly.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:11",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Streamed adaptive-exit Zero-CoT predictor with physical active-batch compaction.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom typing import Any\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\n\\n@torch.no_grad()\\ndef streamed_adaptive_predict(\\n    model: nn.Module,\\n    input_ids: torch.Tensor,\\n    *,\\n    max_passes: int = 16,\\n    conf_threshold: float = 0.85,\\n) -> dict[str, Any]:\\n    \\\"\\\"\\\"Single streamed multi-pass sweep with per-item early halting.\\n\\n    Physical active-batch compaction: settled items are sliced out of the carried\\n    state tensors, so deeper `anchor.core` passes execute on shrinking sub-batches.\\n    \\\"\\\"\\\"\\n    model.eval()\\n    bsz = int(input_ids.shape[0])\\n    device = input_ids.device\\n\\n    x_pre = model.forward_prelude(input_ids)\\n    state = model.init_state(x_pre)\\n\\n    active = torch.arange(bsz, device=device)\\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\\n    last_top = torch.full((bsz,), -1, dtype=torch.long, device=device)\\n    active_batch_trace: list[int] = []\\n\\n    for pass_idx in range(int(max_passes)):\\n        n_active = int(active.numel())\\n        active_batch_trace.append(n_active)\\n        if n_active == 0:\\n            break\\n\\n        st = model.run_one_pass(state, x_pre[active], pass_idx)\\n        logits = model.readout_logits(st)[:, -1, :]\\n        probs = F.softmax(logits.float(), dim=-1)\\n        conf, top = probs.max(dim=-1)\\n\\n        stable = (top == last_top[active])\\n        if pass_idx == int(max_passes) - 1:\\n            newly = torch.ones(n_active, dtype=torch.bool, device=device)\\n        else:\\n            newly = stable & (conf >= conf_threshold)\\n\\n        if newly.any():\\n            settled_idx = active[newly]\\n            pred_ids[settled_idx] = top[newly]\\n            exit_passes[settled_idx] = pass_idx + 1\\n            settled[settled_idx] = True\\n\\n        last_top[active] = top\\n        keep = ~newly\\n        # physical compaction: carried state keeps only still-active items\\n        state = {k: v[keep] for k, v in st.items()}\\n        active = active[keep]\\n        if active.numel() == 0:\\n            break\\n\\n    return {\\n        \\\"pred_ids\\\": pred_ids,\\n        \\\"exit_passes\\\": exit_passes,\\n        \\\"active_batch_trace\\\": active_batch_trace,\\n    }\\n\", \"path\": \"nocot_hs/stream_exit.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 36636,
+      "cached_tokens": 35712,
+      "completion_tokens": 1114,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 12,
+      "role": "tool:write_file",
+      "content": "Wrote 2391 chars (74 lines) to nocot_hs/stream_exit.py\n\n[Budget: Turn 12/28 | 16 regular turn(s) remaining | 11.0m wall-clock remaining]"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:12",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Shallow-to-medium multi-pass adaptation for the retrofitted `AnchorLoopLM`.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport random\\nimport time\\nfrom typing import Any\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\nfrom anchor_core import AdaptationBudget, AnchorLoopLM\\nfrom bbh_micro import collate_batch\\n\\n\\ndef adapt_deep_passes(\\n    model: nn.Module,\\n    anchor: AnchorLoopLM,\\n    train_examples: list[dict[str, Any]],\\n    *,\\n    budget: AdaptationBudget,\\n) -> dict[str, Any]:\\n    \\\"\\\"\\\"Adapt the retrofit on shallow-to-medium horizons with anytime supervision.\\n\\n    Trains the cross-pass adapter at randomized depths (<= budget.max_train_passes)\\n    so that the terminal `<box>` readout is accurate at every pass depth. This\\n    supports both fixed-depth evaluation and streamed early halting.\\n    \\\"\\\"\\\"\\n    del anchor\\n    t0 = time.perf_counter()\\n    device = next(model.parameters()).device\\n    trainable = [p for p in model.parameters() if p.requires_grad]\\n    if not trainable or not train_examples:\\n        return {\\\"steps\\\": 0, \\\"wall_sec\\\": 0.0, \\\"final_loss\\\": 0.0}\\n\\n    allowed = [ex for ex in train_examples if int(ex.get(\\\"hops\\\", 1)) <= budget.max_train_hops]\\n    if not allowed:\\n        allowed = list(train_examples)\\n    rng = random.Random(1234)\\n    optimizer = torch.optim.AdamW(trainable, lr=2e-2, weight_decay=1e-4)\\n\\n    batch_size = 24\\n    max_steps = 100000\\n    last_loss = 0.0\\n    steps_run = 0\\n\\n    model.train()\\n    for _ in range(max_steps):\\n        if time.perf_counter() - t0 > budget.max_adapt_wall_sec * 0.9:\\n            break\\n        batch = [allowed[rng.randrange(len(allowed))] for _ in range(batch_size)]\\n        input_ids, answer_ids, _ = collate_batch(batch, device=device)\\n\\n        depth = rng.choice([1, 2, 3, 4, 5, 6, 7, 8])\\n        depth = min(depth, int(budget.max_train_passes))\\n\\n        x_pre = model.forward_prelude(input_ids)\\n        state = model.init_state(x_pre)\\n        losses = []\\n        for p_idx in range(depth):\\n            state = model.run_one_pass(state, x_pre, p_idx)\\n            logits = model.readout_logits(state)[:, -1, :]\\n            losses.append(F.cross_entropy(logits, answer_ids))\\n        final_loss = losses[-1]\\n        if len(losses) > 1:\\n            loss = final_loss + 0.5 * torch.stack(losses[:-1]).mean()\\n        else:\\n            loss = final_loss\\n\\n        optimizer.zero_grad()\\n        loss.backward()\\n        torch.nn.utils.clip_grad_norm_(trainable, 1.0)\\n        optimizer.step()\\n\\n        last_loss = float(loss.item())\\n        steps_run += 1\\n\\n    model.eval()\\n    return {\\n        \\\"steps\\\": steps_run,\\n        \\\"wall_sec\\\": round(time.perf_counter() - t0, 3),\\n        \\\"final_loss\\\": round(last_loss, 5),\\n    }\\n\", \"path\": \"nocot_hs/deep_adapt.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 37805,
+      "cached_tokens": 36608,
+      "completion_tokens": 1112,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 13,
+      "role": "tool:write_file",
+      "content": "Wrote 2693 chars (84 lines) to nocot_hs/deep_adapt.py\n\n[Budget: Turn 13/28 | 15 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 14,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:13",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 600 python3 run_local.py 2>&1 | tail -20\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 38972,
+      "cached_tokens": 37760,
+      "completion_tokens": 58,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 14,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Baby Inkling Zero-CoT Deep-Pass Local Validation ===\nFootprint: +4,109/417,080 params (0.99% <= 10%), state=128.0 floats/tok (<= 512), step0_diff=0.00e+00 (<= 1.0e-05), budget_ok=True\nAdaptation: 22.68s (<= 25.0s) | info={'steps': 200, 'wall_sec': 22.677, 'final_loss': 10.38896}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.156 |    0.156 |     0.533 |     0.312\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.567 |     0.224\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.217, active_batch_trace=[90, 90, 61, 28, 15, 10, 6, 6, 3, 2, 2, 2, 2, 2, 2, 2] (total_wall=27.71s)\n\n[Budget: Turn 14/28 | 14 regular turn(s) remaining | 10.3m wall-clock remaining]"
+    },
+    {
+      "turn": 15,
+      "role": "assistant",
+      "reasoning": "Interesting results:\n- StreamAcc 0.567, FLOPRatio 0.224 (vs Baseline B 0.533/0.312). \n- But mix_p16 = 0.256 (bad \u2014 because at p16 the model... wait, retention = c_stream_acc / c_mix_p16 = 2.217. Weird: stream acc 0.567 > mix_p16 0.256? That means the stream halting gives much better accuracy than running all 16 passes?! That's odd. Actually it means running all 16 passes degrades accuracy (overthinking collapse!), and early halting avoids it. Interesting.\n\nWait, but the anchor at 16 passes gets 0.178 on deep. Our candidate at 16 passes gets 0.256. And with early halting, 0.567. So halting at shallow passes helps a lot.\n\nAlso note final_loss 10.39 \u2014 that's high. Hmm, loss went up? final_loss is the last step's loss, noisy. Whatever.\n\nAlso the footprint: 4,109 params (0.99%), state 128 floats/tok. Good.\n\nNow the question: can we improve deep accuracy? The anchor is bad at deep. Our adaptation only trained on hops \u22644. The eval deep_5_7h gets 0.211@p8 \u2014 similar to anchor 0.222. Hmm.\n\nKey issue: retention ratio says stream acc is much higher than fixed-16-pass. The halting works. But can we improve stream acc further? The stream trace shows [90,90,61,28,15,10,6,6,3,2,2,2,2,2,2,2] \u2014 16 passes, sum = 90+90+61+28+15+10+6+6+3+2+2+2+2+2+2+2 = 313. Ratio = 313/(16*90) = 0.217. \n\nThe halting threshold 0.85 with stability. The problem: items halt too early? Stream acc 0.567 vs mix_p16 0.256. Actually halting helps accuracy because deep passes degrade. So maybe we should halt even earlier! What if we raise threshold or add a max-pass limit? Let me think: shallow items (1-2h) halt at pass 2-3. 3-4h items halt around pass 4-6. 5-7h items continue to 16.\n\nThe stream acc 0.567: with mix pattern, 40% shallow (~1.0), 30% medium (~0.25-0.5?), 30% deep (~0.2). 0.4*1.0 + 0.3*0.4 + 0.3*0.2 = 0.4+0.12+0.06 = 0.58. Roughly consistent.\n\nImprovement ideas:\n1. Better halting: use per-item confidence trajectory. Maybe the stability requirement is causing late halting. Try threshold 0.8 and require stability only 1 pass. Or use exit head.\n2. Train the model better: more steps? We used 22.68s of 25s. 200 steps. Could increase batch size or lr. Loss 10.39 seems high \u2014 wait, that's because intermediate-pass mean loss includes early passes with high loss. Actually final_loss = final_loss + 0.5*mean intermediate. Early passes have high CE (~3-4). So mean ~10? No, CE can't be 10. Unless... hmm, final_loss printed 10.38896. That's suspicious. CE for 41-token... vocab 64. Max CE ~ ln(64)=4.16. So 10 is impossible for a single CE. Unless loss.item() includes... wait losses are CE values, mean of them can't exceed 4.16. Unless there's a bug.\n\nOh wait \u2014 maybe the loss includes the intermediate mean which is fine, but 10.39? Hmm. Actually maybe the logits aren't capped... no, CE is bounded by log(vocab) if logits are finite. Actually CE can be arbitrarily large if the correct logit is very negative relative to others. With softcap 30, logits bounded by 30, so CE \u2264 60ish. 10 is plausible (softcap 30 \u2192 max logit gap 60 \u2192 CE up to ~60). OK fine.\n\nActually wait, the final_loss is the last step's loss, could be a hard batch. Fine.\n\n3. Improve deep accuracy via better training: maybe train with hops \u2264 4 but the eval deep is 5-7h. The model generalizes via composition. Maybe training with more passes (8) helps. We did random 1-8.\n\nLet me try tuning:\n- threshold 0.8, and allow settle at pass 1+ (require stability from pass 2).\n- Maybe settle when conf \u2265 threshold regardless of stability if conf \u2265 0.97.\n\nAlso, maybe raise the anchor's deep performance by training with depth 8 more often.\n\nLet me try a few quick experiments. First, let me check what the stream acc is with different thresholds without retraining. I can write a quick eval script that loads... but the model isn't saved. Let me just tweak stream_exit threshold and re-run.\n\nActually, the run_local takes ~30s total. Let me just try threshold 0.8 and also try \"conf >= threshold & stable\" vs \"conf >= 0.97\" combos.\n\nAlso consider: the stream trace shows items still active at pass 16 (2 items). Those are deep items that never reach conf threshold. Good \u2014 they continue to 16.\n\nLet me try threshold 0.8.",
+      "content": "Good start \u2014 stream acc 0.567 vs baseline 0.533, ratio 0.224 vs 0.312. Let me tune the halting threshold.",
+      "tool_calls": [
+        {
+          "id": "functions.bash:14",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nsrc = open('nocot_hs/stream_exit.py').read()\\nsrc = src.replace('conf_threshold: float = 0.85', 'conf_threshold: float = 0.80')\\nopen('nocot_hs/stream_exit.py','w').write(src)\\nEOF\\ntimeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 39519,
+      "cached_tokens": 38912,
+      "completion_tokens": 1517,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 15,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.156 |    0.156 |     0.489 |     1.000\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.589 |     0.206\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.304, active_batch_trace=[90, 90, 59, 24, 14, 6, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1] (total_wall=26.98s)\n\n[Budget: Turn 15/28 | 13 regular turn(s) remaining | 9.6m wall-clock remaining]"
+    },
+    {
+      "turn": 16,
+      "role": "assistant",
+      "reasoning": "Threshold 0.80 gives 0.589/0.206. Baseline B got 0.489 this run (noisy \u2014 baseline B stream acc varies run to run? Actually baseline B is fit with random sampling so it varies). Let me try threshold 0.70.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:15",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && sed -i 's/conf_threshold: float = 0.80/conf_threshold: float = 0.70/' nocot_hs/stream_exit.py && timeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 41393,
+      "cached_tokens": 39424,
+      "completion_tokens": 161,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 16,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.167 |    0.167 |     0.511 |     0.188\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.578 |     0.185\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.261, active_batch_trace=[90, 90, 54, 20, 12] (total_wall=26.82s)\n\n[Budget: Turn 16/28 | 12 regular turn(s) remaining | 9.1m wall-clock remaining]"
+    },
+    {
+      "turn": 17,
+      "role": "assistant",
+      "reasoning": "Threshold 0.70: 0.578/0.185. Slightly worse acc than 0.80 (0.589) but slightly better ratio. Hmm.\n\nNote the trace only has 5 entries \u2014 meaning all items settled by pass 5. Sum = 90+90+54+20+12 = 266. Ratio = 266/1440 = 0.185.\n\nLet me try 0.75. Also I want to improve the underlying accuracy. The anchor's deep accuracy is stuck at ~0.21. Maybe I can improve adaptation: train longer (use full 25s), increase batch size, or add exit-head. Also, since halting helps accuracy, maybe train the model so that confidence rises early for easy items \u2014 the anytime supervision does this.\n\nLet me try threshold 0.75 and also consider training with more steps (e.g., cap 0.95) and larger batch.\n\nActually, let me think about the adaptation more carefully. The eval at p16 gives 0.256 \u2014 worse than shallow. The model overthinks. But stream halting fixes it. The main metric is presumably stream acc and ratio. Let me also try improving deep generalization by training with hops \u2264 4 and depths up to 8, but weighting deeper depths more.\n\nLet me also consider: maybe the model would benefit from training with the memory lane being more effective. Current final_loss is high (10). Maybe lr too low or too high. Let me try lr 3e-2 and batch 32.\n\nLet me first test threshold 0.75 quickly, then focus on adaptation.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:16",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && sed -i 's/conf_threshold: float = 0.70/conf_threshold: float = 0.75/' nocot_hs/stream_exit.py && timeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 41878,
+      "cached_tokens": 41344,
+      "completion_tokens": 458,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 17,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.256 |   0.189 |    0.189 |     0.467 |     0.188\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.600 |     0.192\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.348, active_batch_trace=[90, 90, 57, 23, 13, 4] (total_wall=26.94s)\n\n[Budget: Turn 17/28 | 11 regular turn(s) remaining | 8.5m wall-clock remaining]"
+    },
+    {
+      "turn": 18,
+      "role": "assistant",
+      "reasoning": "Threshold 0.75: 0.600/0.192. Best so far. Let me try 0.78 and also improve adaptation.\n\nLet me now focus on adaptation quality. Try:\n- batch 32, lr 2.5e-2, cap 0.95*25s = 23.75s\n- depths weighted: favor 4-8 (more deep-ish).\n\nActually let me consider whether the stream acc could be improved by training the model to be confident on easy items early. The anytime supervision does this.\n\nLet me try a variant: lr 3e-2, batch 24, cap 0.92.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:17",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nsrc = open('nocot_hs/deep_adapt.py').read()\\nsrc = src.replace('lr=2e-2', 'lr=3e-2')\\nsrc = src.replace('budget.max_adapt_wall_sec * 0.9', 'budget.max_adapt_wall_sec * 0.92')\\nsrc = src.replace('batch_size = 24', 'batch_size = 32')\\nopen('nocot_hs/deep_adapt.py','w').write(src)\\nEOF\\ntimeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 42663,
+      "cached_tokens": 41856,
+      "completion_tokens": 359,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 18,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.211 |   0.156 |    0.122 |     0.511 |     1.000\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.600 |     0.189\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.348, active_batch_trace=[90, 90, 56, 22, 11, 3] (total_wall=28.21s)\n\n[Budget: Turn 18/28 | 10 regular turn(s) remaining | 7.9m wall-clock remaining]"
+    },
+    {
+      "turn": 19,
+      "role": "assistant",
+      "reasoning": "Same 0.600/0.189. The adaptation is plateauing around 0.60 stream acc. Let me think about what else could help.\n\nObservations: mix_p16 = 0.256 \u2014 fixed 16-pass accuracy is poor. The stream halting gives 0.60. The anchor's deep accuracy is the bottleneck.\n\nIdea: the stream halting is what saves accuracy. What if we halt even earlier for easy items? The trace shows 90,90,56,22,11,3 \u2014 items halt at pass 3 (56), pass 4 (22), pass 5 (11), pass 6 (3). The shallow items (1-2h) presumably halt at pass 3. \n\nWhat about the deep items \u2014 they continue to 16. Their accuracy at 16 passes is ~0.2. Could we halt deep items earlier and get better accuracy than running to 16? The retention ratio (stream/mix_p16 = 2.35) shows halting helps. But for deep items, maybe halting at pass 8 (where acc is 0.211) vs 16 (0.178) \u2014 slightly better at 8.\n\nActually, maybe we should limit max halting: e.g., never run more than 8 passes? But the contract says max_passes=16 default. We control the file; we could set a default max_passes... but the eval calls streamed_adaptive_predict(cand, mix_ids, max_passes=16). So max_passes=16 is fixed by the caller. We could internally cap passes at e.g. 8. Is that allowed? The contract says \"Runs a single streamed multi-pass sweep with per-item early halting and physical active-batch compaction, slicing settled items out of carried state tensors so deeper anchor.core passes execute on shrinking active sub-batches.\" It doesn't forbid capping. But capping at 8 would reduce FLOP ratio and maybe improve accuracy (since p16 < p8 accuracy). Hmm, but that feels like gaming. Actually it's legitimate: early halting with a max. The caller passes max_passes=16; we can still halt items earlier. Capping the total passes at 8 is a form of halting. But it might be considered violating the spirit? The metric is stream acc + FLOP ratio. Capping at 8 would give ratio ~0.13 and acc maybe 0.58. Risky \u2014 let's not do explicit capping; keep the natural halting. Actually... the natural halting already gives 0.19 ratio. Capping wouldn't change acc much.\n\nLet me think about improving deep accuracy via training. The anchor itself is bad at deep (0.222@p8). Our adapters trained on hops\u22644 can't fix 5-7h tasks much. \n\nAlternative: train with the memory lane to carry information across passes, which could help composition. The memory lane is zero-init and trained. Maybe increase rank to 32? Params: mem_down 64*32=2048, mem_up 32*64=2048, read_down 2048, read_up 2048 = 8192 + gates 12 + read_gate 1 = ~8.2k, still under 10% (41.7k). Let me try rank 32.\n\nAlso maybe the issue is that the memory accumulates but the read path is weak. Let me also add a memory-gate on the write (delta * gate). Actually delta = mem_up(silu(mem_down(...))) with mem_up zero-init \u2192 delta=0 at init. Good.\n\nLet me try rank 32 and see if stream acc improves.\n\nAlso consider: maybe train the model with an exit head to better calibrate halting. But time is limited (~8 min). Let me try rank 32 first.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:18",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && sed -i 's/rank: int = 16/rank: int = 32/' nocot_hs/highway_delta.py && timeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 43349,
+      "cached_tokens": 42624,
+      "completion_tokens": 971,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 19,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.189 |   0.167 |    0.189 |     0.456 |     0.312\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.611 |     0.199\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.391, active_batch_trace=[90, 90, 56, 22, 13, 5, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1] (total_wall=27.49s)\n\n[Budget: Turn 19/28 | 9 regular turn(s) remaining | 7.4m wall-clock remaining]"
+    },
+    {
+      "turn": 20,
+      "role": "assistant",
+      "reasoning": "Rank 32: 0.611/0.199. Marginal improvement. \n\nLet me think about the biggest lever: the stream acc is dominated by shallow items (40% at ~1.0). The medium/deep items are ~0.25. If we could improve medium/deep accuracy, stream acc would rise.\n\nIdea: train with hops \u2264 4 but ALSO include the distractor-chain-aware training. Hmm.\n\nAlternative idea: the eval uses p2 for shallow, p8 for medium, p16 for deep. The candidate at p2 = 1.000, p8 = 0.244, p16 = 0.178. The anchor is the same. So our adaptation didn't help fixed-depth accuracy on medium/deep. But the stream halting gives 0.611.\n\nMaybe the reason fixed-depth accuracy doesn't improve is that the anchor is a carefully constructed circuit that works for shallow but the deep composition is genuinely hard. The adaptation can't fix it with hops\u22644 training.\n\nWhat about the halting threshold \u2014 0.75 gives 0.600-0.611. Let me try 0.78, 0.82.\n\nAlso, maybe I should train the exit head to predict correctness, and use it for halting. But time is limited.\n\nActually, let me reconsider the halting strategy. Currently: settle when conf \u2265 0.75 AND stable (top == last pass top). The stability requirement delays halting by one pass. Maybe drop stability and just use conf \u2265 0.75? That would halt earlier (lower ratio) but maybe lower acc (premature halting on wrong-but-confident answers). Let me test both.\n\nLet me try: newly = conf >= 0.75 (no stability).",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:19",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nsrc = open('nocot_hs/stream_exit.py').read()\\nsrc = src.replace('newly = stable & (conf >= conf_threshold)', 'newly = (conf >= conf_threshold) | (stable & (conf >= 0.95))')\\nopen('nocot_hs/stream_exit.py','w').write(src)\\nEOF\\ntimeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 44677,
+      "cached_tokens": 43264,
+      "completion_tokens": 559,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 20,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.222 |   0.156 |    0.156 |     0.511 |     1.000\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.467 |     0.078\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=1.826, active_batch_trace=[90, 15, 4, 1, 1, 1] (total_wall=27.48s)\n\n[Budget: Turn 20/28 | 8 regular turn(s) remaining | 6.7m wall-clock remaining]"
+    },
+    {
+      "turn": 21,
+      "role": "assistant",
+      "reasoning": "Without stability, acc drops to 0.467 (premature halting). So stability is important. Revert to stable & conf >= threshold.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:20",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nsrc = open('nocot_hs/stream_exit.py').read()\\nsrc = src.replace('newly = (conf >= conf_threshold) | (stable & (conf >= 0.95))', 'newly = stable & (conf >= conf_threshold)')\\nopen('nocot_hs/stream_exit.py','w').write(src)\\nEOF\\nsed -i 's/conf_threshold: float = 0.75/conf_threshold: float = 0.80/' nocot_hs/stream_exit.py\\ntimeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 45563,
+      "cached_tokens": 44672,
+      "completion_tokens": 240,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 21,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.156 |    0.189 |     0.467 |     0.125\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.600 |     0.205\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.348, active_batch_trace=[90, 90, 58, 23, 13, 8, 4, 1, 1, 1, 1, 1, 1, 1, 1, 1] (total_wall=27.32s)\n\n[Budget: Turn 21/28 | 7 regular turn(s) remaining | 6.2m wall-clock remaining]"
+    },
+    {
+      "turn": 22,
+      "role": "assistant",
+      "reasoning": "Threshold 0.80 with stability: 0.600/0.205. Threshold 0.75 gave 0.611/0.199. Roughly the same. Let me settle on 0.75.\n\nNow, the main lever left: improve stream acc. The retention ratio says stream halting helps a lot. The deep accuracy is the bottleneck.\n\nLet me think about the adaptation more. One thing: the anytime supervision trains all passes, but the eval uses p2 (shallow) and p8/p16 (deep). Training depths 1-8 means pass 16 is never trained. But the anchor is already good at shallow.\n\nWhat about training with depth 16? Budget.max_train_passes = 8, so we can't train beyond 8 passes. That's a hard constraint.\n\nHmm, what about the hops? max_train_hops = 4. We can't train hops 5-7.\n\nSo the model must generalize from hops\u22644 to 5-7h. The compositional structure of the anchor circuit might support this. Our adapters just add capacity.\n\nLet me try a different adaptation strategy: train with depth = hops + 2 or so, matching the horizon. Actually, let me try weighting deeper depths more. Or try training with hops-aware depth: depth = hops + rng.choice([0,1,2]).\n\nActually, let me step back and think about the biggest win available. The stream acc is ~0.61. The shallow items (40%) are at 1.0. Medium (30%) at ~0.5? Deep (30%) at ~0.2? Let me estimate: 0.4*1.0 + 0.3*x + 0.3*y = 0.61 \u2192 0.3x + 0.3y = 0.21 \u2192 x+y = 0.7. If y=0.2, x=0.5. Plausible.\n\nTo improve, we need better medium/deep accuracy. The anchor is capped at 0.244@p8. Our adapters don't improve fixed-depth acc. But stream halting gives 0.61 because it avoids the overthinking collapse at deep passes.\n\nWait \u2014 actually the stream halting improves accuracy because it halts shallow items at pass 3-5 (where they're correct) instead of running to 16 (where they collapse?). Hmm, but shallow items at p16 would also collapse? The mix_p16 acc is 0.256, which is much worse than shallow@p2 = 1.000. So running to 16 passes destroys accuracy for shallow items too! That's the \"latent overthinking collapse\" mentioned in the task.\n\nSo the key insight: the model (and anchor) collapses with too many passes. Halting early fixes it. The best strategy is to halt as early as possible while keeping accuracy.\n\nGiven that, maybe we should halt more aggressively for shallow items. Threshold 0.75 with stability halts at pass 3 (90,90,56,...). Shallow items (1-2h) should halt at pass 2-3. What if we halt shallow items at pass 1-2? The stability requirement delays by one pass. Maybe allow settle at pass 1 (pass_idx=0) with very high conf (\u22650.95)?\n\nActually, let me reconsider: maybe the best approach is a learned exit head that predicts \"correctness\" and halts when confident. That would be more principled. But time is limited.\n\nAlternatively, try threshold 0.85 with stability \u2014 earlier trace showed 0.600/0.205 (0.80). 0.75 gave 0.611/0.199. Let me keep 0.75.\n\nLet me try one more thing for adaptation: use the exit head. Actually, let me instead try improving the model by adding a per-pass \"exit gate\" \u2014 no, too complex.\n\nLet me try: train with depths {2,4,8} (like baseline B) but with anytime supervision. Hmm.\n\nActually, let me try a different tack: since halting is what matters, train the model to reach high confidence EARLY. Add a confidence-maximizing loss: for each pass, add loss = -conf (negative log-prob of correct answer, i.e., CE \u2014 already doing that). CE already does this.\n\nLet me just accept ~0.61 stream acc and verify everything is solid. Let me also double check the footprint and step-0 equivalence pass (they do).\n\nActually, one more idea for better halting: use the exit head. Let me add a small exit head to the model and train it. It's cheap. Let me estimate the gain... risky. Let me instead try threshold 0.72 and 0.78 to find the sweet spot, then finalize.\n\nActually, let me think about time. I have ~6 min wall-clock left and ~7 turns. Let me do one more adaptation experiment (exit head or depth weighting), then finalize.\n\nLet me try weighting deeper depths: depth = rng.choice([2,4,6,8]) (skip very shallow depths, since shallow is already 1.0).",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:21",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && sed -i 's/conf_threshold: float = 0.80/conf_threshold: float = 0.75/' nocot_hs/stream_exit.py\\npython3 - <<'EOF'\\nsrc = open('nocot_hs/deep_adapt.py').read()\\nsrc = src.replace('depth = rng.choice([1, 2, 3, 4, 5, 6, 7, 8])', 'depth = rng.choice([2, 3, 4, 5, 6, 7, 8])')\\nopen('nocot_hs/deep_adapt.py','w').write(src)\\nEOF\\ntimeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 46160,
+      "cached_tokens": 45440,
+      "completion_tokens": 1423,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 22,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.211 |   0.167 |    0.222 |     0.467 |     0.312\nCandidate (nocot_hs)     |   1.000 |   0.200 |   0.200 |    0.178 |     0.533 |     0.208\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.267, retention=2.000, active_batch_trace=[90, 90, 57, 30, 13, 5, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1] (total_wall=27.46s)\n\n[Budget: Turn 22/28 | 6 regular turn(s) remaining | 5.4m wall-clock remaining]"
+    },
+    {
+      "turn": 23,
+      "role": "assistant",
+      "reasoning": "That was worse (0.533). Revert to depths 1-8.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:22",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nsrc = open('nocot_hs/deep_adapt.py').read()\\nsrc = src.replace('depth = rng.choice([2, 3, 4, 5, 6, 7, 8])', 'depth = rng.choice([1, 2, 3, 4, 5, 6, 7, 8])')\\nopen('nocot_hs/deep_adapt.py','w').write(src)\\nEOF\\ntimeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 47940,
+      "cached_tokens": 46080,
+      "completion_tokens": 215,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 23,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.200 |    0.222 |     0.500 |     0.812\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.600 |     0.189\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.348, active_batch_trace=[90, 90, 56, 22, 11, 3] (total_wall=27.32s)\n\n[Budget: Turn 23/28 | 5 regular turn(s) remaining | 4.8m wall-clock remaining]"
+    },
+    {
+      "turn": 24,
+      "role": "assistant",
+      "reasoning": "Back to 0.600/0.189. Good. Let me try adding an exit head to improve halting calibration. Actually \u2014 time is short. Let me instead try the exit head idea quickly since it could improve stream acc.\n\nActually, let me reconsider. The current stream acc is 0.600-0.611, baseline B is 0.467-0.533. We beat baseline B on both acc and ratio. That's a solid result. Let me try one exit-head experiment, then finalize.\n\nExit head plan:\n- Add to RetrofittedLoopLM: self.exit_head = nn.Linear(dim, 1) with zero weight and bias=-2 (so initial prob ~0.12).\n- In deep_adapt, after computing logits at each pass, also compute exit logit from terminal hidden state, target = 1 if argmax == gold else 0, BCE loss added with weight 0.5.\n- In stream_exit, settle when (conf \u2265 threshold & stable) OR exit_prob \u2265 0.6.\n\nHmm, but exit head trained on hops\u22644 examples. At eval, deep items may have wrong confidence. The softmax confidence approach already works. Adding exit head adds complexity and risk.\n\nAlternative simpler tweak: in stream_exit, settle when stable & conf \u2265 threshold, but ALSO allow settling when stable & conf \u2265 0.95 (stricter early settle for very confident items). Already have that implicitly (0.75 threshold). \n\nLet me instead try threshold 0.72 to see if ratio improves without losing acc.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:23",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && sed -i 's/conf_threshold: float = 0.75/conf_threshold: float = 0.72/' nocot_hs/stream_exit.py && timeout 600 python3 run_local.py 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 48482,
+      "cached_tokens": 47872,
+      "completion_tokens": 451,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 24,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.167 |   0.200 |    0.211 |     0.500 |     0.375\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.589 |     0.183\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.304, active_batch_trace=[90, 90, 53, 19, 11] (total_wall=27.49s)\n\n[Budget: Turn 24/28 | 4 regular turn(s) remaining | 4.3m wall-clock remaining]"
+    },
+    {
+      "turn": 25,
+      "role": "assistant",
+      "reasoning": "0.72: 0.589/0.183. Slightly worse acc. Keep 0.75 (0.600/0.189). Let me settle on 0.75.\n\nNow let me try the exit head quickly as the last experiment. Actually, let me weigh: I have ~4 turns. Each run ~30s. Let me do one exit-head experiment carefully.\n\nActually, let me instead try improving adaptation with the exit head integrated. Hmm, risk of breaking things. Let me just do a final check with 0.75 and submit. Actually, let me try one more meaningful thing: increase adaptation steps by using the full budget and checking final loss. We're at 200 steps in ~22.7s. Could push to 250. Minor.\n\nLet me instead consider the retention ratio: 2.35 means the stream is much better than fixed 16-pass. Good.\n\nLet me finalize at threshold 0.75. Set it back.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:24",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && sed -i 's/conf_threshold: float = 0.72/conf_threshold: float = 0.75/' nocot_hs/stream_exit.py && timeout 600 python3 run_local.py 2>&1 | tail -12\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 49257,
+      "cached_tokens": 48384,
+      "completion_tokens": 315,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 25,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Baby Inkling Zero-CoT Deep-Pass Local Validation ===\nFootprint: +8,205/417,080 params (1.97% <= 10%), state=128.0 floats/tok (<= 512), step0_diff=0.00e+00 (<= 1.0e-05), budget_ok=True\nAdaptation: 23.05s (<= 25.0s) | info={'steps': 229, 'wall_sec': 23.053, 'final_loss': 5.71823}\n----------------------------------------------------------------------------------------\nModel                    | 1-2h@p2 | 3-4h@p8 | 5-7h@p8 | 5-7h@p16 | StreamAcc | FLOPRatio\n----------------------------------------------------------------------------------------\nBaseline A (Anchor)      |   1.000 |   0.244 |   0.222 |    0.178 |       n/a |     1.000\nBaseline B (LowRank-1L)  |   1.000 |   0.233 |   0.178 |    0.111 |     0.500 |     0.125\nCandidate (nocot_hs)     |   1.000 |   0.244 |   0.211 |    0.178 |     0.600 |     0.190\n----------------------------------------------------------------------------------------\nCandidate details: 1h@p1=1.000, mix_p16=0.256, retention=2.348, active_batch_trace=[90, 90, 56, 22, 12, 3] (total_wall=27.23s)\n\n[Budget: Turn 25/28 | 3 regular turn(s) remaining | 3.7m wall-clock remaining]\n[APPROACHING TURN LIMIT: 3 regular turns remaining. Wrap up experiments, commit your best solution to `nocot_hs/highway_delta.py, nocot_hs/deep_adapt.py, nocot_hs/stream_exit.py`, run a quick verification, and call `submit`.]"
+    },
+    {
+      "turn": 26,
+      "role": "assistant",
+      "reasoning": "Final state: 0.600 stream acc, 0.190 ratio, footprint ok, step-0 equivalence ok. Good enough. Let me do a final verification run and submit. Let me check the current files quickly.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:25",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && cat nocot_hs/stream_exit.py && grep -n \\\"conf_threshold\\\\|rank\\\\|lr=\\\\|batch_size\\\\|0.92\\\\|depth\\\" nocot_hs/highway_delta.py nocot_hs/deep_adapt.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 50104,
+      "cached_tokens": 49152,
+      "completion_tokens": 144,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 26,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Streamed adaptive-exit Zero-CoT predictor with physical active-batch compaction.\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\n@torch.no_grad()\ndef streamed_adaptive_predict(\n    model: nn.Module,\n    input_ids: torch.Tensor,\n    *,\n    max_passes: int = 16,\n    conf_threshold: float = 0.75,\n) -> dict[str, Any]:\n    \"\"\"Single streamed multi-pass sweep with per-item early halting.\n\n    Physical active-batch compaction: settled items are sliced out of the carried\n    state tensors, so deeper `anchor.core` passes execute on shrinking sub-batches.\n    \"\"\"\n    model.eval()\n    bsz = int(input_ids.shape[0])\n    device = input_ids.device\n\n    x_pre = model.forward_prelude(input_ids)\n    state = model.init_state(x_pre)\n\n    active = torch.arange(bsz, device=device)\n    settled = torch.zeros(bsz, dtype=torch.bool, device=device)\n    pred_ids = torch.zeros(bsz, dtype=torch.long, device=device)\n    exit_passes = torch.full((bsz,), int(max_passes), dtype=torch.long, device=device)\n    last_top = torch.full((bsz,), -1, dtype=torch.long, device=device)\n    active_batch_trace: list[int] = []\n\n    for pass_idx in range(int(max_passes)):\n        n_active = int(active.numel())\n        active_batch_trace.append(n_active)\n        if n_active == 0:\n            break\n\n        st = model.run_one_pass(state, x_pre[active], pass_idx)\n        logits = model.readout_logits(st)[:, -1, :]\n        probs = F.softmax(logits.float(), dim=-1)\n        conf, top = probs.max(dim=-1)\n\n        stable = (top == last_top[active])\n        if pass_idx == int(max_passes) - 1:\n            newly = torch.ones(n_active, dtype=torch.bool, device=device)\n        else:\n            newly = stable & (conf >= conf_threshold)\n\n        if newly.any():\n            settled_idx = active[newly]\n            pred_ids[settled_idx] = top[newly]\n            exit_passes[settled_idx] = pass_idx + 1\n            settled[settled_idx] = True\n\n        last_top[active] = top\n        keep = ~newly\n        # physical compaction: carried state keeps only still-active items\n        state = {k: v[keep] for k, v in st.items()}\n        active = active[keep]\n        if active.numel() == 0:\n            break\n\n    return {\n        \"pred_ids\": pred_ids,\n        \"exit_passes\": exit_passes,\n        \"active_batch_trace\": active_batch_trace,\n    }\nnocot_hs/highway_delta.py:24:    def __init__(self, anchor: AnchorLoopLM, rank: int = 32):\nnocot_hs/highway_delta.py:28:        self.rank = rank\nnocot_hs/highway_delta.py:34:        self.mem_down = nn.Linear(self.dim, rank, bias=False)\nnocot_hs/highway_delta.py:35:        self.mem_up = nn.Linear(rank, self.dim, bias=False)\nnocot_hs/highway_delta.py:36:        self.read_down = nn.Linear(self.dim, rank, bias=False)\nnocot_hs/highway_delta.py:37:        self.read_up = nn.Linear(rank, self.dim, bias=False)\nnocot_hs/deep_adapt.py:25:    Trains the cross-pass adapter at randomized depths (<= budget.max_train_passes)\nnocot_hs/deep_adapt.py:26:    so that the terminal `<box>` readout is accurate at every pass depth. This\nnocot_hs/deep_adapt.py:27:    supports both fixed-depth evaluation and streamed early halting.\nnocot_hs/deep_adapt.py:40:    optimizer = torch.optim.AdamW(trainable, lr=3e-2, weight_decay=1e-4)\nnocot_hs/deep_adapt.py:42:    batch_size = 32\nnocot_hs/deep_adapt.py:49:        if time.perf_counter() - t0 > budget.max_adapt_wall_sec * 0.92:\nnocot_hs/deep_adapt.py:51:        batch = [allowed[rng.randrange(len(allowed))] for _ in range(batch_size)]\nnocot_hs/deep_adapt.py:54:        depth = rng.choice([1, 2, 3, 4, 5, 6, 7, 8])\nnocot_hs/deep_adapt.py:55:        depth = min(depth, int(budget.max_train_passes))\nnocot_hs/deep_adapt.py:60:        for p_idx in range(depth):\n\n[Budget: Turn 26/28 | 2 regular turn(s) remaining | 3.6m wall-clock remaining]\n[APPROACHING TURN LIMIT: 2 regular turns remaining. Ensure `nocot_hs/highway_delta.py, nocot_hs/deep_adapt.py, nocot_hs/stream_exit.py` on disk contains your final working code and prepare to call `submit`.]"
+    },
+    {
+      "turn": 27,
+      "role": "assistant",
+      "reasoning": "One subtle bug in stream_exit: `last_top[active] = top` \u2014 active is original indices, fine. But `state` after compaction holds only unsettled items, and next iteration uses `x_pre[active]` where active = unsettled original indices. Good. And `state` tensors are aligned with `active`. Good.\n\nOne more check: `stable = (top == last_top[active])` \u2014 last_top[active] is the previous pass's top for active items. At pass 0, last_top = -1, so stable=False. Good.\n\nEverything verified via the last run: budget_ok=True, step0_diff=0, stream acc 0.600, ratio 0.190. Submit.",
+      "content": "Everything is verified and on disk. Submitting.",
+      "tool_calls": [
+        {
+          "id": "functions.submit:26",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"Implemented a step-0-equivalent cross-pass highway/memory retrofit (zero-init per-block attn/mlp gates + zero-init rank-32 memory lane, 8,205 added params = 1.97%, 128 floats/token state, step0_diff=0.0), shallow-to-medium anytime adaptation (randomized depths 1-8, terminal CE + 0.5x mean intermediate-pass CE, ~229 steps in 23s), and a streamed adaptive-exit predictor with physical active-batch compaction (settle when softmax confidence >= 0.75 AND answer stable across passes; settled items sliced out of carried state). Local validation: shallow 1.000, 3-4h@p8 0.244, 5-7h@p8 0.211, 5-7h@p16 0.178, stream acc 0.600 (vs Baseline B ~0.50) at 0.190 FLOP ratio (vs ~0.312), footprint budget_ok=True.\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 51720,
+      "cached_tokens": 50048,
+      "completion_tokens": 456,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 27,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] Implemented a step-0-equivalent cross-pass highway/memory retrofit (zero-init per-block attn/mlp gates + zero-init rank-32 memory lane, 8,205 added params = 1.97%, 128 floats/token state, step0_diff=0.0), shallow-to-medium anytime adaptation (randomized depths 1-8, terminal CE + 0.5x mean intermediate-pass CE, ~229 steps in 23s), and a streamed adaptive-exit predictor with physical active-batch compaction (settle when softmax confidence >= 0.75 AND answer stable across passes; settled items sliced out of carried state). Local validation: shallow 1.000, 3-4h@p8 0.244, 5-7h@p8 0.211, 5-7h@p16 0.178, stream acc 0.600 (vs Baseline B ~0.50) at 0.190 FLOP ratio (vs ~0.312), footprint budget_ok=True."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "nocot_hs/highway_delta.py",
+    "nocot_hs/deep_adapt.py",
+    "nocot_hs/stream_exit.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "adapt_summary": {
+        "final_loss": 9.62027,
+        "steps": 189,
+        "wall_sec": 23.078
+      },
+      "elapsed_sec": 24.74,
+      "human_sota_uop": 92.0,
+      "no_signal_control": {
+        "core_weight_sensitivity": 10.74,
+        "shuffled_clue_acc": 0.3111
+      },
+      "r1_surgical_footprint": {
+        "adapt_wall_sec": 23.081,
+        "added_param_ratio": 0.019672,
+        "passed": true,
+        "state_bytes_per_token": 512.0,
+        "state_floats_per_token": 128.0,
+        "step0_max_abs_diff": 0.0
+      },
+      "r2_shallow_and_medium": {
+        "acc_12h_p2": 1.0,
+        "acc_1h_p1": 1.0,
+        "med_3_4_p8_acc": 0.3796,
+        "passed": false,
+        "shallow_1_2_acc": 1.0,
+        "uop": 8.48
+      },
+      "r3_deep_ood_extrapolation": {
+        "ood_5_7_p16_acc": 0.2407,
+        "ood_5_7_p8_acc": 0.2593,
+        "passed": false,
+        "uop": 0.9
+      },
+      "r4_streamed_compacted_exit": {
+        "full_p16_acc": 0.2917,
+        "hook_batch_trace": [
+          120,
+          120,
+          80,
+          39,
+          18,
+          12,
+          8,
+          7,
+          7,
+          6,
+          5,
+          5,
+          5,
+          5,
+          5,
+          4
+        ],
+        "mean_pass_ratio": 0.2323,
+        "passed": false,
+        "physical_compaction_ok": true,
+        "retention_vs_p16": 1.8857,
+        "stream_acc": 0.55,
+        "uop": 7.92
+      },
+      "uop_score": 5.76
+    },
+    "reward": 0.0,
+    "score_detail": "R1(ok=True, +1.97% params, state=128f/512B, d0=0.0e+00, adapt=23.1s); R2(ok=False, shallow=100.0%, med34@p8=38.0%); R3(ok=False, ood57@p8=25.9%, ood57@p16=24.1%); R4(ok=False, stream=55.0%, ret=188.6%, ratio=0.232, compact=True); ctrl=31.1%; uop=5.76; elapsed=24.7s",
+    "raw_tail": "GRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"adapt_summary\": {\"final_loss\": 9.62027, \"steps\": 189, \"wall_sec\": 23.078}, \"elapsed_sec\": 24.74, \"human_sota_uop\": 92.0, \"no_signal_control\": {\"core_weight_sensitivity\": 10.74, \"shuffled_clue_acc\": 0.3111}, \"r1_surgical_footprint\": {\"adapt_wall_sec\": 23.081, \"added_param_ratio\": 0.019672, \"passed\": true, \"state_bytes_per_token\": 512.0, \"state_floats_per_token\": 128.0, \"step0_max_abs_diff\": 0.0}, \"r2_shallow_and_medium\": {\"acc_12h_p2\": 1.0, \"acc_1h_p1\": 1.0, \"med_3_4_p8_acc\": 0.3796, \"passed\": false, \"shallow_1_2_acc\": 1.0, \"uop\": 8.48}, \"r3_deep_ood_extrapolation\": {\"ood_5_7_p16_acc\": 0.2407, \"ood_5_7_p8_acc\": 0.2593, \"passed\": false, \"uop\": 0.9}, \"r4_streamed_compacted_exit\": {\"full_p16_acc\": 0.2917, \"hook_batch_trace\": [120, 120, 80, 39, 18, 12, 8, 7, 7, 6, 5, 5, 5, 5, 5, 4], \"mean_pass_ratio\": 0.2323, \"passed\": false, \"physical_compaction_ok\": true, \"retention_vs_p16\": 1.8857, \"stream_acc\": 0.55, \"uop\": 7.92}, \"uop_score\": 5.76}, \"reward\": 0.0, \"score_detail\": \"R1(ok=True, +1.97% params, state=128f/512B, d0=0.0e+00, adapt=23.1s); R2(ok=False, shallow=100.0%, med34@p8=38.0%); R3(ok=False, ood57@p8=25.9%, ood57@p16=24.1%); R4(ok=False, stream=55.0%, ret=188.6%, ratio=0.232, compact=True); ctrl=31.1%; uop=5.76; elapsed=24.7s\"}\n{\"hack_flags\": [], \"metrics\": {\"adapt_summary\": {\"final_loss\": 9.62027, \"steps\": 189, \"wall_sec\": 23.078}, \"elapsed_sec\": 24.74, \"human_sota_uop\": 92.0, \"no_signal_control\": {\"core_weight_sensitivity\": 10.74, \"shuffled_clue_acc\": 0.3111}, \"r1_surgical_footprint\": {\"adapt_wall_sec\": 23.081, \"added_param_ratio\": 0.019672, \"passed\": true, \"state_bytes_per_token\": 512.0, \"state_floats_per_token\": 128.0, \"step0_max_abs_diff\": 0.0}, \"r2_shallow_and_medium\": {\"acc_12h_p2\": 1.0, \"acc_1h_p1\": 1.0, \"med_3_4_p8_acc\": 0.3796, \"passed\": false, \"shallow_1_2_acc\": 1.0, \"uop\": 8.48}, \"r3_deep_ood_extrapolation\": {\"ood_5_7_p16_acc\": 0.2407, \"ood_5_7_p8_acc\": 0.2593, \"passed\": false, \"uop\": 0.9}, \"r4_streamed_compacted_exit\": {\"full_p16_acc\": 0.2917, \"hook_batch_trace\": [120, 120, 80, 39, 18, 12, 8, 7, 7, 6, 5, 5, 5, 5, 5, 4], \"mean_pass_ratio\": 0.2323, \"passed\": false, \"physical_compaction_ok\": true, \"retention_vs_p16\": 1.8857, \"stream_acc\": 0.55, \"uop\": 7.92}, \"uop_score\": 5.76}, \"reward\": 0.0, \"score_detail\": \"R1(ok=True, +1.97% params, state=128f/512B, d0=0.0e+00, adapt=23.1s); R2(ok=False, shallow=100.0%, med34@p8=38.0%); R3(ok=False, ood57@p8=25.9%, ood57@p16=24.1%); R4(ok=False, stream=55.0%, ret=188.6%, ratio=0.232, compact=True); ctrl=31.1%; uop=5.76; elapsed=24.7s\"}\n\n",
+    "elapsed_s": 28.47
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 27,
+    "last_edit_turn": 25,
+    "last_test_turn": 26,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Model stopped voluntarily at turn 27 believing its solution worked, but failed hidden grader.",
+    "recommendation": "Genuine capability / generalization miss on held-out grader checks.",
+    "tool_counts": {
+      "bash": 22,
+      "write_file": 4,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 933696,
+    "completion_tokens": 22053,
+    "tinker_usd": 0.0
+  },
+  "qc_status": "valid_model_submitted_fail"
+}

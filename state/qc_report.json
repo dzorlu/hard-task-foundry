@@ -1,9 +1,10 @@
 {
-  "active_suite_count": 28,
+  "active_suite_count": 29,
   "archived_seed_count": 8,
   "active_tasks": [
     "acl-samedomain-forgetting-v1",
     "autorl-counterfactual-sup-v0",
+    "baby-inkling-nocot-deep-hs-v0",
     "baby-inkling-surgery-distill-v0",
     "cl-hybrid-poison-gate-v0",
     "cl-online-feedback-plasticity-v0",
@@ -42,13 +43,14 @@
     "inkling-hs-surgery-miles-v0": "baby-inkling-surgery-distill-v0"
   },
   "prompt_linter_issues": {},
-  "valid_active_trajectories": 43,
+  "valid_active_trajectories": 46,
   "newly_quarantined_count": 0,
   "total_quarantined_on_disk": 90,
   "quarantine_reasons": {},
   "valid_runs_per_active_task": {
     "acl-samedomain-forgetting-v1": 2,
     "autorl-counterfactual-sup-v0": 3,
+    "baby-inkling-nocot-deep-hs-v0": 3,
     "baby-inkling-surgery-distill-v0": 3,
     "cl-hybrid-poison-gate-v0": 3,
     "cl-online-feedback-plasticity-v0": 3,
