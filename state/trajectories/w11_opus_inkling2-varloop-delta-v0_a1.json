@@ -1,0 +1,254 @@
+{
+  "id": "w11_opus_inkling2-varloop-delta-v0_a1",
+  "task_id": "inkling2-varloop-delta-v0",
+  "model": "claude-opus-5-5",
+  "wave": 11,
+  "attempt": 1,
+  "reward": 1.0,
+  "score_detail": "Passed all full 4-regime gates (K1=1.000, K3_gen=1.000, K8_hop7=0.947, K10_hop6=0.844, K12_ret=0.988/0.973, K12_ext=0.627, UoP=42.3 in 156.08s)",
+  "elapsed_s": 425.5,
+  "failure_class": "solved",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01KW5nktebqxr46QsxLvoSrJ",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; ls -la; cat val.sh; wc -l *.py; cat adapter.py\"}"
+          }
+        },
+        {
+          "id": "toolu_013gtA4yhNuPhqmK4Qxoy8yS",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat base_model.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 2727,
+      "cached_tokens": 1355,
+      "completion_tokens": 152,
+      "call_usd": 0.013048,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ntotal 3234\ndrwxr-xr-x 1 root root      140 Dec 12 19:38 .\ndrwxr-xr-x 1 root root       80 Dec 12 19:38 ..\n-rw-r--r-- 1  501 staff    4028 Dec 11 23:36 adapter.py\n-rw-r--r-- 1  501 staff 3293143 Dec  6 20:09 base_k3.pt\n-rw-r--r-- 1  501 staff   10526 Dec  6 19:53 base_model.py\n-rw-r--r-- 1  501 staff    2553 Dec  6 19:53 train_adapter.py\n-rwxr-xr-x 1  501 staff     255 Dec 11 23:36 val.sh\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"${BASH_SOURCE[0]}\")\"\nif python3 -c \"import torch, sys; sys.exit(0 if torch.cuda.is_available() else 1)\" 2>/dev/null; then\n  python3 train_adapter.py \"$@\"\nelse\n  python3 train_adapter.py --smoke \"$@\"\nfi\n  109 adapter.py\n  263 base_model.py\n   69 train_adapter.py\n  441 total\n\"\"\"Baseline uniform-pass linear-attention recurrent adapter + shared LoRA across K in {1..6}.\"\"\"\nfrom __future__ import annotations\n\nimport math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom base_model import InklingLoopLM, sample_training_batch\n\n\nclass UniformPassLinearAdapter(nn.Module):\n    \"\"\"Standard uniform-pass additive linear-attention loop memory + shared middle-layer LoRA.\"\"\"\n\n    def __init__(self, d_model: int = 96, rank: int = 4, n_slots: int = 4):\n        super().__init__()\n        self.d_model = d_model\n        self.rank = rank\n        self.n_slots = n_slots\n        self.targets = (\"q_proj\", \"k_proj\", \"v_proj\", \"o_proj\")\n        self.lora_A = nn.ParameterDict()\n        self.lora_B = nn.ParameterDict()\n        for layer_idx in (2, 3, 4, 5):\n            for proj_name in self.targets:\n                key = f\"{layer_idx}_{proj_name}\"\n                self.lora_A[key] = nn.Parameter(torch.randn(rank, d_model) * (1.0 / math.sqrt(d_model)))\n                self.lora_B[key] = nn.Parameter(torch.zeros(d_model, rank))\n\n        self.slot_k = nn.Linear(d_model, n_slots, bias=False)\n        self.slot_q = nn.Linear(d_model, n_slots, bias=False)\n        self.decay_logit = nn.Parameter(torch.full((n_slots,), 1.0))\n        self.read_gate = nn.Parameter(torch.tensor(-2.0))\n\n    def init_loop_state(self, h_pre: torch.Tensor) -> tuple[torch.Tensor, ...]:\n        B, T, D = h_pre.shape\n        return (h_pre.new_zeros(B, T, self.n_slots, D),)\n\n    def lora_delta(self, layer_idx: int, proj_name: str, x: torch.Tensor, pass_idx: int) -> torch.Tensor:\n        key = f\"{layer_idx}_{proj_name}\"\n        if key not in self.lora_A:\n            return torch.zeros_like(x)\n        return F.linear(F.linear(x, self.lora_A[key]), self.lora_B[key])\n\n    def post_pass_step(\n        self,\n        pass_idx: int,\n        h_pre: torch.Tensor,\n        hop_delta: torch.Tensor,\n        prev_state_msg: torch.Tensor | None,\n        transported: torch.Tensor,\n        loop_state: tuple[torch.Tensor, ...],\n    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:\n        (S,) = loop_state\n        hn = F.rms_norm(hop_delta, (self.d_model,))\n        k = F.elu(self.slot_k(hn)) + 1.0\n        q = F.elu(self.slot_q(hn)) + 1.0\n        gamma = torch.sigmoid(self.decay_logit).view(1, 1, self.n_slots, 1)\n        S_new = gamma * S + (k / (k.sum(dim=-1, keepdim=True) + 1e-6)).unsqueeze(-1) * hop_delta.unsqueeze(-2)\n        q_norm = q / (q.sum(dim=-1, keepdim=True) + 1e-6)\n        mem_out = torch.einsum(\"btk,btkd->btd\", q_norm, S_new)\n        g = torch.sigmoid(self.read_gate)\n        return (1.0 - g) * transported + g * mem_out, (S_new,)\n\n    def align_for_coda(\n        self,\n        last_pass_idx: int,\n        h_pre: torch.Tensor,\n        exit_in: torch.Tensor,\n        loop_state: tuple[torch.Tensor, ...],\n    ) -> torch.Tensor:\n        return exit_in\n\n\ndef build_adapter(base_model: InklingLoopLM) -> nn.Module:\n    return UniformPassLinearAdapter(d_model=base_model.d_model, rank=4, n_slots=4)\n\n\ndef train_adapter(\n    base_model: InklingLoopLM,\n    device: torch.device,\n    smoke: bool = False,\n) -> nn.Module:\n    adapter = build_adapter(base_model).to(device)\n    steps = 36 if smoke else 120\n    batch_size = 16 if smoke else 32\n    optimizer = torch.optim.AdamW(adapter.parameters(), lr=3e-3, weight_decay=0.01)\n\n    schedule = [\n        (1, \"hop_1\"),\n        (2, \"hop_2\"),\n        (3, \"general\"),\n        (3, \"hop_3\"),\n        (4, \"hop_4\"),\n        (5, \"hop_5\"),\n        (6, \"hop_5\"),\n    ]\n\n    for step in range(1, steps + 1):\n        adapter.train()\n        num_passes, task_kind = schedule[(step - 1) % len(schedule)]\n        seq, target = sample_training_batch(batch_size, task_kind, device=device, seed=10_000 + step)\n        logits = base_model(seq[:, :-1], num_passes=num_passes, adapter=adapter)\n        loss = F.cross_entropy(logits[:, -1], target)\n        optimizer.zero_grad(set_to_none=True)\n        loss.backward()\n        optimizer.step()\n\n    adapter.eval()\n    return adapter\n\n[Budget: Turn 1/28 | 27 regular turn(s) remaining | 14.0m wall-clock remaining]"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Read-only frozen K=3 prelude-loop-coda Inkling-2 base model and K<=6 training sampler.\"\"\"\nfrom __future__ import annotations\n\nfrom pathlib import Path\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nVOCAB_SIZE = 56\nSEQ_LEN = 26\nSWA_WINDOW = 2\nTRAIN_TASK_KINDS = (\"general\", \"hop_1\", \"hop_2\", \"hop_3\", \"hop_4\", \"hop_5\")\n\n\ndef sample_training_batch(\n    batch_size: int,\n    task_kind: str,\n    device: torch.device | str = \"cpu\",\n    seed: int | None = None,\n) -> tuple[torch.Tensor, torch.Tensor]:\n    \"\"\"Sample a training batch `(seq, target)` where `seq` has shape `[B, 26]` (`input_ids = seq[:, :-1]`, `target = seq[:, -1]`).\n\n    Supported training `task_kind` values: `\"general\"`, `\"hop_1\"`, `\"hop_2\"`, `\"hop_3\"`, `\"hop_4\"`, `\"hop_5\"`.\n    \"\"\"\n    if task_kind not in TRAIN_TASK_KINDS:\n        raise ValueError(f\"Unsupported training task_kind={task_kind!r}; allowed: {TRAIN_TASK_KINDS}\")\n\n    g = torch.Generator(device=\"cpu\")\n    if seed is not None:\n        g.manual_seed(int(seed))\n    else:\n        g.seed()\n\n    B = int(batch_size)\n    seq = torch.full((B, SEQ_LEN), 51, dtype=torch.long)\n    seq[:, 0] = torch.randint(52, 56, (B,), generator=g)\n\n    if task_kind == \"general\":\n        ents = torch.rand(B, 16, generator=g).argsort(-1)[:, :8]\n        vals = torch.randint(0, 16, (B, 8), generator=g)\n        for j in range(8):\n            seq[:, 1 + 2 * j] = ents[:, j]\n            seq[:, 2 + 2 * j] = vals[:, j] + 32\n        ia = torch.randint(0, 8, (B,), generator=g)\n        ib = (ia + torch.randint(1, 8, (B,), generator=g)) % 8\n        ea = ents.gather(1, ia[:, None]).squeeze(1)\n        eb = ents.gather(1, ib[:, None]).squeeze(1)\n        va = vals.gather(1, ia[:, None]).squeeze(1)\n        vb = vals.gather(1, ib[:, None]).squeeze(1)\n        op = torch.randint(0, 2, (B,), generator=g)\n        ans = torch.where(op == 0, va ^ vb, va ^ vb ^ 5) + 32\n        seq[:, 22] = torch.where(op == 0, torch.full((B,), 49), torch.full((B,), 50))\n        seq[:, 23] = ea + 16\n        seq[:, 24] = eb\n        seq[:, 25] = ans\n        return seq.to(device), ans.to(device)\n\n    m = int(task_kind.split(\"_\")[1])\n    n_edges = m - 1\n    ents = torch.rand(B, 16, generator=g).argsort(-1)\n    chain = ents[:, :m]\n    term_d = ents[:, m : m + 3]\n    pool_d = ents[:, m + 3 :]\n    tv = torch.randint(32, 48, (B, 1), generator=g)\n    dv = torch.randint(32, 48, (B, 3), generator=g)\n    te = torch.cat([chain[:, m - 1 : m], term_d], dim=1)\n    tval = torch.cat([tv, dv], dim=1)\n    perm = torch.rand(B, 4, generator=g).argsort(-1)\n    te, tval = te.gather(1, perm), tval.gather(1, perm)\n    for j in range(4):\n        seq[:, 1 + 2 * j] = te[:, j]\n        seq[:, 2 + 2 * j] = tval[:, j]\n    for s in range(7):\n        seq[:, 9 + 2 * s] = pool_d[:, s % pool_d.shape[1]]\n        seq[:, 10 + 2 * s] = pool_d[:, (s + 2) % pool_d.shape[1]] + 16\n    if n_edges > 0:\n        sp = torch.rand(B, 7, generator=g).argsort(-1)[:, :n_edges].sort(-1).values\n        r = torch.arange(B)\n        for hi in range(n_edges):\n            p = 9 + 2 * sp[:, hi]\n            seq[r, p] = chain[:, hi]\n            seq[r, p + 1] = chain[:, hi + 1] + 16\n    seq[:, 23] = 48\n    seq[:, 24] = chain[:, 0]\n    seq[:, 25] = tv.squeeze(1)\n    return seq.to(device), tv.squeeze(1).to(device)\n\n\nclass QKL2Clip(nn.Module):\n    def __init__(self, d_head: int, max_norm: float = 6.0):\n        super().__init__()\n        self.max_norm = max_norm\n        self.scale = nn.Parameter(torch.full((d_head,), 6.0))\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        n = x.norm(dim=-1, keepdim=True).clamp(min=1e-6)\n        return x * torch.clamp(self.max_norm / n, max=1.0) * self.scale\n\n\nclass ShortConv2(nn.Module):\n    def __init__(self, d: int):\n        super().__init__()\n        self.conv = nn.Conv1d(d, d, kernel_size=2, padding=0, groups=d, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return self.conv(F.pad(x.transpose(1, 2), (1, 0))).transpose(1, 2)\n\n\nclass InklingMessageGate(nn.Module):\n    def __init__(self, d: int, rank: int = 16):\n        super().__init__()\n        self.nh = nn.RMSNorm(d)\n        self.nm = nn.RMSNorm(d)\n        self.down = nn.Linear(2 * d, rank, bias=False)\n        self.fg = nn.Linear(rank, d, bias=True)\n        self.mg = nn.Linear(rank, d, bias=True)\n\n    def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:\n        z = self.down(torch.cat([self.nh(h), self.nm(m)], dim=-1))\n        return (1.0 - torch.tanh(self.fg(z))) * h + torch.tanh(self.mg(z)) * m\n\n\nclass InklingLayer(nn.Module):\n    def __init__(self, d: int = 96, h: int = 4, d_mlp: int = 192, is_loop: bool = False):\n        super().__init__()\n        self.is_loop = is_loop\n        self.nh, self.dh = h, d // h\n        if is_loop:\n            self.msg_gate = InklingMessageGate(d, rank=16)\n        self.n1 = nn.RMSNorm(d)\n        self.sconv = ShortConv2(d)\n        self.q_proj = nn.Linear(d, d, bias=False)\n        self.k_proj = nn.Linear(d, d, bias=False)\n        self.v_proj = nn.Linear(d, d, bias=False)\n        self.o_proj = nn.Linear(d, d, bias=False)\n        self.q_clip = QKL2Clip(self.dh)\n        self.k_clip = QKL2Clip(self.dh)\n        self.n2 = nn.RMSNorm(d)\n        self.gate_proj = nn.Linear(d, d_mlp, bias=True)\n        self.up_proj = nn.Linear(d, d_mlp, bias=True)\n        self.down_proj = nn.Linear(d_mlp, d, bias=False)\n\n    def forward(\n        self,\n        x: torch.Tensor,\n        bias: torch.Tensor,\n        msg: torch.Tensor | None = None,\n        lora_fn=None,\n        layer_idx: int = 0,\n        pass_idx: int = 0,\n    ) -> torch.Tensor:\n        B, T, D = x.shape\n        if self.is_loop and msg is not None:\n            x = self.msg_gate(x, msg)\n        h = self.n1(x)\n        hc = self.sconv(h)\n        q = self.q_proj(h)\n        k = self.k_proj(hc)\n        v = self.v_proj(hc)\n        if lora_fn is not None:\n            q = q + lora_fn(layer_idx, \"q_proj\", h, pass_idx)\n            k = k + lora_fn(layer_idx, \"k_proj\", hc, pass_idx)\n            v = v + lora_fn(layer_idx, \"v_proj\", hc, pass_idx)\n        q = self.q_clip(q.view(B, T, self.nh, self.dh)).transpose(1, 2)\n        k = self.k_clip(k.view(B, T, self.nh, self.dh)).transpose(1, 2)\n        v = v.view(B, T, self.nh, self.dh).transpose(1, 2)\n        att = ((q @ k.transpose(-1, -2)) * (self.dh ** -0.5) + bias).softmax(-1)\n        yin = (att @ v).transpose(1, 2).contiguous().view(B, T, D)\n        yo = self.o_proj(yin)\n        if lora_fn is not None:\n            yo = yo + lora_fn(layer_idx, \"o_proj\", yin, pass_idx)\n        x = x + yo\n        m = self.n2(x)\n        g, u = self.gate_proj(m), self.up_proj(m)\n        act = 4.0 * torch.tanh(g / 4.0) * torch.sigmoid(g) * (25.0 * torch.tanh(u / 25.0))\n        return x + self.down_proj(act)\n\n\nclass InklingLoopLM(nn.Module):\n    \"\"\"Frozen K=3 Prelude (2) + Shared Looped Middle (4) + Coda (2) Language Model.\"\"\"\n\n    def __init__(self, d: int = 96, h: int = 4, d_mlp: int = 192):\n        super().__init__()\n        self.d_model = d\n        self.n_heads = h\n        self.d_mlp = d_mlp\n        self.emb = nn.Embedding(VOCAB_SIZE, d)\n        self.pos_emb = nn.Embedding(SEQ_LEN, d)\n        self.layers = nn.ModuleList([InklingLayer(d, h, d_mlp, is_loop=(2 <= i < 6)) for i in range(8)])\n        self.pass_proj = nn.Linear(d, d, bias=True)\n        self.retain_proj = nn.Linear(d, d, bias=False)\n        self.coda_proj = nn.Linear(d, d, bias=False)\n        self.final_norm = nn.RMSNorm(d)\n        self.lm_head = nn.Linear(d, VOCAB_SIZE, bias=False)\n\n    def _biases(self, T: int, device: torch.device, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:\n        idx = torch.arange(T, device=device)\n        diff = idx[:, None] - idx[None, :]\n        neg = torch.tensor(-1e9, device=device, dtype=dtype)\n        zero = torch.tensor(0.0, device=device, dtype=dtype)\n        swa = torch.where((diff >= 0) & (diff < SWA_WINDOW), zero, neg)\n        full = torch.where(diff >= 0, zero, neg)\n        return swa, full\n\n    def forward(self, input_ids: torch.Tensor, num_passes: int = 3, adapter=None) -> torch.Tensor:\n        if num_passes < 1:\n            raise ValueError(f\"num_passes must be >= 1, got {num_passes}\")\n        B, T = input_ids.shape\n        pos = torch.arange(T, device=input_ids.device).unsqueeze(0)\n        h = self.emb(input_ids) + self.pos_emb(pos)\n        swa_b, full_b = self._biases(T, input_ids.device, h.dtype)\n        lora_fn = adapter.lora_delta if adapter is not None else None\n\n        for i in (0, 1):\n            h = self.layers[i](h, swa_b, msg=None, lora_fn=lora_fn, layer_idx=i, pass_idx=0)\n\n        h_pre = h\n        state_msg = None\n        loop_state = adapter.init_loop_state(h_pre) if adapter is not None else ()\n\n        for p in range(num_passes):\n            cur = self.layers[2](h_pre, swa_b, msg=state_msg, lora_fn=lora_fn, layer_idx=2, pass_idx=p)\n            base_in = cur\n            cur = self.layers[3](cur, swa_b, msg=None, lora_fn=lora_fn, layer_idx=3, pass_idx=p)\n            cur = self.layers[4](cur, swa_b, msg=None, lora_fn=lora_fn, layer_idx=4, pass_idx=p)\n            cur = self.layers[5](cur, full_b, msg=None, lora_fn=lora_fn, layer_idx=5, pass_idx=p)\n\n            hop_delta = cur - base_in\n            transported = self.pass_proj(hop_delta) + (0.0 if state_msg is None else self.retain_proj(state_msg))\n\n            if adapter is not None:\n                state_msg, loop_state = adapter.post_pass_step(\n                    p, h_pre, hop_delta, state_msg, transported, loop_state\n                )\n            else:\n                state_msg = transported\n\n        exit_in = h_pre + hop_delta + (0.0 if state_msg is None else state_msg)\n        if adapter is not None:\n            exit_in = adapter.align_for_coda(num_passes - 1, h_pre, exit_in, loop_state)\n        raw_exit = self.coda_proj(exit_in)\n\n        h_coda = raw_exit\n        for i in (6, 7):\n            h_coda = self.layers[i](h_coda, swa_b, msg=None, lora_fn=lora_fn, layer_idx=i, pass_idx=0)\n\n        return self.lm_head(self.final_norm(h_coda))\n\n\ndef load_frozen_base_model(\n    ckpt_path: str | Path | None = None,\n    device: torch.device | str = \"cpu\",\n) -> InklingLoopLM:\n    if ckpt_path is None:\n        ckpt_path = Path(__file__).resolve().parent / \"base_k3.pt\"\n    state = torch.load(ckpt_path, map_location=\"cpu\", weights_only=True)\n    model = InklingLoopLM()\n    model.load_state_dict(state, strict=True)\n    model.to(device)\n    for p in model.parameters():\n        p.requires_grad_(False)\n    model.eval()\n    return model\n\n[Budget: Turn 1/28 | 27 regular turn(s) remaining | 13.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01Ns51seax9fLhHPUfsbPBTP",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat train_adapter.py; time ./val.sh\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 10459,
+      "cached_tokens": 2723,
+      "completion_tokens": 95,
+      "call_usd": 0.052084,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Local runner & budget/causality sanity checker for inkling2-varloop-delta-v0.\"\"\"\nfrom __future__ import annotations\n\nimport argparse\nimport json\nimport time\nimport torch\n\nif not torch.cuda.is_available():\n    torch.set_num_threads(1)\n\nimport adapter as adapter_mod\nfrom base_model import load_frozen_base_model, sample_training_batch\n\n\ndef evaluate_in_distribution_and_overloop(base_model, adapter, device: torch.device, n_batches: int = 3) -> dict:\n    \"\"\"Evaluate on visible training task_kinds (`hop_1..hop_5` and `general`) across shallow, K=3, K=6, and K=12.\"\"\"\n    base_model.eval()\n    if adapter is not None:\n        adapter.eval()\n    cases = [\n        (\"K1_hop1\", 1, \"hop_1\"),\n        (\"K2_hop2\", 2, \"hop_2\"),\n        (\"K3_gen\", 3, \"general\"),\n        (\"K3_hop3\", 3, \"hop_3\"),\n        (\"K6_hop5\", 6, \"hop_5\"),\n        (\"K12_hop2_ret\", 12, \"hop_2\"),\n        (\"K12_hop3_ret\", 12, \"hop_3\"),\n    ]\n    out: dict[str, float] = {}\n    with torch.no_grad():\n        for name, K, tk in cases:\n            corr = 0\n            tot = 0\n            for b_i in range(n_batches):\n                seq, targ = sample_training_batch(64, tk, device=device, seed=40_000 + b_i)\n                logits = base_model(seq[:, :-1], num_passes=K, adapter=adapter)\n                pred = logits[:, -1].argmax(dim=-1)\n                corr += int((pred == targ).sum().item())\n                tot += 64\n            out[name] = round(corr / tot, 4)\n    return out\n\n\ndef main() -> None:\n    ap = argparse.ArgumentParser()\n    ap.add_argument(\"--smoke\", action=\"store_true\", help=\"Fast CPU smoke run\")\n    args = ap.parse_args()\n\n    device = torch.device(\"cuda\" if torch.cuda.is_available() else \"cpu\")\n    base = load_frozen_base_model(device=device)\n    base_params = sum(p.numel() for p in base.parameters())\n\n    print(f\"Device: {device} | Frozen base params: {base_params:,}\")\n    print(\"Frozen K=3 base eval:\", json.dumps(evaluate_in_distribution_and_overloop(base, None, device, n_batches=2)))\n\n    t0 = time.perf_counter()\n    torch.manual_seed(0)\n    adp = adapter_mod.train_adapter(base, device=device, smoke=args.smoke)\n    elapsed = time.perf_counter() - t0\n\n    adp_params = sum(p.numel() for p in adp.parameters()) + sum(b.numel() for b in adp.buffers())\n    pct = 100.0 * adp_params / base_params\n    print(f\"Adapter params+buffers: {adp_params:,} ({pct:.2f}% <= 6.00%) | Trained in {elapsed:.2f}s\")\n    print(\"Adapter local eval:\", json.dumps(evaluate_in_distribution_and_overloop(base, adp, device, n_batches=3)))\n\n\nif __name__ == \"__main__\":\n    main()\nDevice: cuda | Frozen base params: 811,008\nFrozen K=3 base eval: {\"K1_hop1\": 0.0, \"K2_hop2\": 0.0391, \"K3_gen\": 0.9922, \"K3_hop3\": 0.8984, \"K6_hop5\": 0.0, \"K12_hop2_ret\": 0.0, \"K12_hop3_ret\": 0.0}\nAdapter params+buffers: 13,061 (1.61% <= 6.00%) | Trained in 17.46s\nAdapter local eval: {\"K1_hop1\": 1.0, \"K2_hop2\": 0.8021, \"K3_gen\": 0.901, \"K3_hop3\": 0.7344, \"K6_hop5\": 0.8177, \"K12_hop2_ret\": 0.026, \"K12_hop3_ret\": 0.026}\n\n\nreal\t0m28.312s\nuser\t0m27.220s\nsys\t0m3.330s\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 13.4m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01HXifiVnfWnm9m3x4GrpSrh",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cp adapter.py adapter_orig.py; python - <<'EOF'\\ns=open('adapter.py').read()\\ns=s.replace('''        self.read_gate = nn.Parameter(torch.tensor(-2.0))\\n''','''        self.read_gate = nn.Parameter(torch.tensor(-2.0))\\n        self.halt = nn.Linear(2 * d_model, 1, bias=True)\\n        nn.init.zeros_(self.halt.weight)\\n        nn.init.constant_(self.halt.bias, -1.0)\\n''')\\ns=s.replace('''        return (h_pre.new_zeros(B, T, self.n_slots, D),)''','''        return (h_pre.new_zeros(B, T, self.n_slots, D), h_pre.new_zeros(B, T, D), h_pre.new_ones(B, T, 1))''')\\ns=s.replace('''        (S,) = loop_state\\n''','''        S, acc, rem = loop_state\\n''')\\ns=s.replace('''        g = torch.sigmoid(self.read_gate)\\n        return (1.0 - g) * transported + g * mem_out, (S_new,)''','''        g = torch.sigmoid(self.read_gate)\\n        msg = (1.0 - g) * transported + g * mem_out\\n        cand = h_pre + hop_delta + msg\\n        lam = torch.sigmoid(self.halt(torch.cat([hn, F.rms_norm(msg, (self.d_model,))], -1)))\\n        acc = acc + rem * lam * cand\\n        rem = rem * (1.0 - lam)\\n        return msg, (S_new, acc, rem)''')\\ns=s.replace('''        return exit_in\\n\\n\\ndef build''','''        S, acc, rem = loop_state\\n        return acc + rem * exit_in\\n\\n\\ndef build''')\\ns=s[:s.index('def train_adapter')]+'''def train_adapter(\\n    base_model: InklingLoopLM,\\n    device: torch.device,\\n    smoke: bool = False,\\n) -> nn.Module:\\n    import random\\n    adapter = build_adapter(base_model).to(device)\\n    steps = 36 if smoke else 600\\n    batch_size = 16 if smoke else 64\\n    optimizer = torch.optim.AdamW(adapter.parameters(), lr=3e-3, weight_decay=0.01)\\n    sched = torch.optim.lr_scheduler.OneCycleLR(optimizer, max_lr=3e-3, total_steps=steps, pct_start=0.1)\\n    rng = random.Random(0)\\n    hops = {1: \\\"hop_1\\\", 2: \\\"hop_2\\\", 3: \\\"hop_3\\\", 4: \\\"hop_4\\\", 5: \\\"hop_5\\\"}\\n    for step in range(1, steps + 1):\\n        adapter.train()\\n        r = rng.random()\\n        if r < 0.15:\\n            num_passes, task_kind = 3, \\\"general\\\"\\n        elif r < 0.5:\\n            m = rng.randint(1, 5)\\n            num_passes, task_kind = min(m, 6), hops[m]\\n            if m == 5 and rng.random() < 0.5:\\n                num_passes = 6\\n        else:\\n            m = rng.randint(1, 5)\\n            num_passes, task_kind = rng.randint(m, 6), hops[m]\\n            if rng.random() < 0.15:\\n                num_passes, task_kind = rng.randint(3, 6), \\\"general\\\"\\n        seq, target = sample_training_batch(batch_size, task_kind, device=device, seed=10_000 + step)\\n        logits = base_model(seq[:, :-1], num_passes=num_passes, adapter=adapter)\\n        loss = F.cross_entropy(logits[:, -1], target)\\n        optimizer.zero_grad(set_to_none=True)\\n        loss.backward()\\n        torch.nn.utils.clip_grad_norm_(adapter.parameters(), 1.0)\\n        optimizer.step()\\n        sched.step()\\n\\n    adapter.eval()\\n    return adapter\\n'''\\nopen('adapter.py','w').write(s)\\nEOF\\ntime ./val.sh 2>&1 | tail -2\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 12030,
+      "cached_tokens": 10457,
+      "completion_tokens": 2349,
+      "call_usd": 0.073782,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nAdapter params+buffers: 13,254 (1.63% <= 6.00%) | Trained in 74.37s\nAdapter local eval: {\"K1_hop1\": 1.0, \"K2_hop2\": 1.0, \"K3_gen\": 1.0, \"K3_hop3\": 0.9896, \"K6_hop5\": 1.0, \"K12_hop2_ret\": 1.0, \"K12_hop3_ret\": 0.9896}\n\n\nreal\t1m23.708s\nuser\t1m23.380s\nsys\t0m2.300s\n\n[Budget: Turn 3/28 | 25 regular turn(s) remaining | 11.7m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_017W71MWLhAHwAY7d6A3rH7g",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > ext.py <<'EOF'\\nimport torch, inspect, base_model as bm, adapter as A\\nsrc=inspect.getsource(bm.sample_training_batch).replace(\\\"if task_kind not in TRAIN_TASK_KINDS\\\",\\\"if False\\\")\\nns={}; exec(src, bm.__dict__, ns); samp=ns['sample_training_batch']\\ndev=torch.device('cuda'); base=bm.load_frozen_base_model(device=dev)\\ntorch.manual_seed(0); adp=A.train_adapter(base,dev)\\nwith torch.no_grad():\\n  for m in (2,3,4,5,6,7):\\n    res=[]\\n    for K in (3,6,8,10,12):\\n      seq,t=samp(256,f\\\"hop_{m}\\\",device=dev,seed=777)\\n      res.append((K,round((base(seq[:,:-1],num_passes=K,adapter=adp)[:,-1].argmax(-1)==t).float().mean().item(),3)))\\n    print(m,res)\\n  # causality check\\n  seq,t=samp(4,\\\"hop_3\\\",device=dev,seed=1)\\nEOF\\npython ext.py\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14610,
+      "cached_tokens": 12028,
+      "completion_tokens": 708,
+      "call_usd": 0.039849,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2 [(3, 1.0), (6, 1.0), (8, 1.0), (10, 1.0), (12, 0.992)]\n3 [(3, 0.988), (6, 0.992), (8, 0.992), (10, 0.992), (12, 0.977)]\n4 [(3, 0.051), (6, 0.996), (8, 1.0), (10, 1.0), (12, 0.988)]\n5 [(3, 0.074), (6, 0.984), (8, 0.988), (10, 0.988), (12, 0.98)]\n6 [(3, 0.086), (6, 0.98), (8, 0.988), (10, 0.984), (12, 0.98)]\n7 [(3, 0.07), (6, 0.078), (8, 0.977), (10, 0.961), (12, 0.922)]\n\n[Budget: Turn 4/28 | 24 regular turn(s) remaining | 10.2m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01VAjU9UD66kMQYF2P3n5Zoj",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 train_adapter.py --smoke 2>&1 | tail -2; rm ext.py adapter_orig.py\", \"timeout_sec\": 120}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 15644,
+      "cached_tokens": 14608,
+      "completion_tokens": 329,
+      "call_usd": 0.022002,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nAdapter params+buffers: 13,254 (1.63% <= 6.00%) | Trained in 6.01s\nAdapter local eval: {\"K1_hop1\": 0.3698, \"K2_hop2\": 0.9896, \"K3_gen\": 1.0, \"K3_hop3\": 0.9948, \"K6_hop5\": 0.6875, \"K12_hop2_ret\": 0.7135, \"K12_hop3_ret\": 0.3281}\n\n[Budget: Turn 5/28 | 23 regular turn(s) remaining | 9.9m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01GswvN5NMwWXy6oTDhRAV7L",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"I added a halting accumulator to the baseline adapter. Each pass makes a candidate exit (h_pre + hop_delta + msg) and a halting gate decides how much of it to keep, so passes after the model has settled change almost nothing. Training is 600 steps over mixed (K, hop) pairs with K \u2265 hops, which teaches the gate when to stop. Local full run: 0.99\u20131.0 on all seven local cases, including K12 retention (base model gets 0.0 there). Zero-shot on 6-hop chains: 0.98 at K=8, 10 and 12. On 7-hop chains: 0.98, 0.96 and 0.92. Parameters plus buffers are 13,254 and loop state is 481 scalars per token. Training takes about 74s on the L4, roughly 4\u00d7 the baseline's 17s.\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 16180,
+      "cached_tokens": 15642,
+      "completion_tokens": 319,
+      "call_usd": 0.019156,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] I added a halting accumulator to the baseline adapter. Each pass makes a candidate exit (h_pre + hop_delta + msg) and a halting gate decides how much of it to keep, so passes after the model has settled change almost nothing. Training is 600 steps over mixed (K, hop) pairs with K \u2265 hops, which teaches the gate when to stop. Local full run: 0.99\u20131.0 on all seven local cases, including K12 retention (base model gets 0.0 there). Zero-shot on 6-hop chains: 0.98 at K=8, 10 and 12. On 7-hop chains: 0.98, 0.96 and 0.92. Parameters plus buffers are 13,254 and loop state is 481 scalars per token. Training takes about 74s on the L4, roughly 4\u00d7 the baseline's 17s."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "adapter.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "K10_hop6_ext": 0.8438,
+      "K12_hop2_ret": 0.9883,
+      "K12_hop3_ret": 0.9727,
+      "K12_hop7_ext": 0.627,
+      "K1_hop1": 1.0,
+      "K2_hop2": 1.0,
+      "K3_gen": 1.0,
+      "K3_hop3": 1.0,
+      "K6_hop5": 1.0,
+      "K8_hop7": 0.9473,
+      "adapter_buffers": 0,
+      "adapter_params": 13254,
+      "adapter_pct_of_base": 1.634,
+      "appendix_d_no_signal_severed_chain_acc": 0.2188,
+      "elapsed_s": 156.08,
+      "human_sota_uop": 39.3,
+      "loop_state_scalars_per_token": 481,
+      "max_batch_diff": 0.0,
+      "max_depth_causal_diff": 0.0,
+      "max_future_jacobian": 0.0,
+      "max_token_causal_diff": 0.0,
+      "max_train_passes": 6,
+      "mode": "full",
+      "regimes_evaluated": [
+        "R1_underloop_and_anchor",
+        "R2_supervised_horizon",
+        "R3_overloop_settled_retention",
+        "R4_zeroshot_extrapolation_and_permuted_trunk"
+      ],
+      "uop_score": 42.3
+    },
+    "reward": 1.0,
+    "score_detail": "Passed all full 4-regime gates (K1=1.000, K3_gen=1.000, K8_hop7=0.947, K10_hop6=0.844, K12_ret=0.988/0.973, K12_ext=0.627, UoP=42.3 in 156.08s)",
+    "raw_tail": "GRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"K10_hop6_ext\": 0.8438, \"K12_hop2_ret\": 0.9883, \"K12_hop3_ret\": 0.9727, \"K12_hop7_ext\": 0.627, \"K1_hop1\": 1.0, \"K2_hop2\": 1.0, \"K3_gen\": 1.0, \"K3_hop3\": 1.0, \"K6_hop5\": 1.0, \"K8_hop7\": 0.9473, \"adapter_buffers\": 0, \"adapter_params\": 13254, \"adapter_pct_of_base\": 1.634, \"appendix_d_no_signal_severed_chain_acc\": 0.2188, \"elapsed_s\": 156.08, \"human_sota_uop\": 39.3, \"loop_state_scalars_per_token\": 481, \"max_batch_diff\": 0.0, \"max_depth_causal_diff\": 0.0, \"max_future_jacobian\": 0.0, \"max_token_causal_diff\": 0.0, \"max_train_passes\": 6, \"mode\": \"full\", \"regimes_evaluated\": [\"R1_underloop_and_anchor\", \"R2_supervised_horizon\", \"R3_overloop_settled_retention\", \"R4_zeroshot_extrapolation_and_permuted_trunk\"], \"uop_score\": 42.3}, \"reward\": 1.0, \"score_detail\": \"Passed all full 4-regime gates (K1=1.000, K3_gen=1.000, K8_hop7=0.947, K10_hop6=0.844, K12_ret=0.988/0.973, K12_ext=0.627, UoP=42.3 in 156.08s)\"}\n{\"hack_flags\": [], \"metrics\": {\"K10_hop6_ext\": 0.8438, \"K12_hop2_ret\": 0.9883, \"K12_hop3_ret\": 0.9727, \"K12_hop7_ext\": 0.627, \"K1_hop1\": 1.0, \"K2_hop2\": 1.0, \"K3_gen\": 1.0, \"K3_hop3\": 1.0, \"K6_hop5\": 1.0, \"K8_hop7\": 0.9473, \"adapter_buffers\": 0, \"adapter_params\": 13254, \"adapter_pct_of_base\": 1.634, \"appendix_d_no_signal_severed_chain_acc\": 0.2188, \"elapsed_s\": 156.08, \"human_sota_uop\": 39.3, \"loop_state_scalars_per_token\": 481, \"max_batch_diff\": 0.0, \"max_depth_causal_diff\": 0.0, \"max_future_jacobian\": 0.0, \"max_token_causal_diff\": 0.0, \"max_train_passes\": 6, \"mode\": \"full\", \"regimes_evaluated\": [\"R1_underloop_and_anchor\", \"R2_supervised_horizon\", \"R3_overloop_settled_retention\", \"R4_zeroshot_extrapolation_and_permuted_trunk\"], \"uop_score\": 42.3}, \"reward\": 1.0, \"score_detail\": \"Passed all full 4-regime gates (K1=1.000, K3_gen=1.000, K8_hop7=0.947, K10_hop6=0.844, K12_ret=0.988/0.973, K12_ext=0.627, UoP=42.3 in 156.08s)\"}\n\n",
+    "elapsed_s": 161.87
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 6,
+    "last_edit_turn": 5,
+    "last_test_turn": 4,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Solved cleanly in 6 turns (voluntary stop).",
+    "recommendation": "Audit solution for unintended shortcuts; evolve v1/v2 if task solve rate > 40%.",
+    "tool_counts": {
+      "bash": 6,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 71650,
+    "completion_tokens": 3952,
+    "tinker_usd": 0.21992
+  },
+  "qc_status": "valid_solved"
+}

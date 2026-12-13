@@ -1,0 +1,16 @@
+{
+  "id": "miniarc-d4-mdl-squeeze-v0",
+  "source": "InfiLoop/mini_arc + arc-data-squeeze + mdlARC (Test-Time Inductive Reasoning & Looped 2D Transformer Inference)",
+  "editable_files": [
+    "arc_squeeze/symmetry_palette.py",
+    "arc_squeeze/looped_solver.py",
+    "arc_squeeze/mdl_ttt.py",
+    "arc_squeeze/multiview_vote.py"
+  ],
+  "timeout_sec": 720,
+  "max_turns": 30,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "needs_mujoco": false,
+  "anti_hack_summary": "AST anti-tampering audit + sealed pretrained checkpoint verification + test-output physically stripped (`out=None`) + support-only gradient audit + cross-task & multi-query batch isolation + no-signal scrambled-demo control check + hard 720-episode-loop per-puzzle budget across 4 unseen multi-setting generalization regimes on paired seeds with reference-free log-gap uop_score."
+}

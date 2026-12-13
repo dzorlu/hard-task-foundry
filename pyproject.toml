@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hard-task-foundry"
+version = "0.2.0"
+description = "Autonomous multi-loop agent benchmark foundry with CLI, Stdio MCP server, and native Antigravity (agy) & Claude Code plugins."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+htf = "foundry_cli.cli:main"
+hard-task-foundry = "foundry_cli.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["foundry_cli*"]

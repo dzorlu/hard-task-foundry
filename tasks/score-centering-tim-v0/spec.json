@@ -1,0 +1,8 @@
+{
+  "id": "score-centering-tim-v0",
+  "source": "Score Centering (arXiv:2609.20807: Score Centering Stabilizes Off-Policy RL)",
+  "editable_files": ["score_centering.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

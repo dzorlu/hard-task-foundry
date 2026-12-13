@@ -1,0 +1,8 @@
+{
+  "id": "looped-halting-pareto-v0",
+  "source": "InfiLoop (looped)",
+  "editable_files": ["infer.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

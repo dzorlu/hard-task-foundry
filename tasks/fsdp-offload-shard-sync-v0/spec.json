@@ -1,0 +1,8 @@
+{
+  "id": "fsdp-offload-shard-sync-v0",
+  "source": "Miles + SGLang (Inkling-2 colocated FSDP/EP RL)",
+  "editable_files": ["colocated_sync.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

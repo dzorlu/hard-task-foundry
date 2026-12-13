@@ -1,0 +1,14 @@
+{
+  "id": "inkling-hs-surgery-miles-v0",
+  "source": "inkling-hs (inkling_hs/{surgery.py,teacher.py,miles_adapter.py} + Compact Inkling-HS 3-stage post-surgery -> tiled teacher distillation -> miles RLVR pipeline)",
+  "editable_files": [
+    "inkling_hs/surgery.py",
+    "inkling_hs/teacher.py",
+    "inkling_hs/miles_adapter.py"
+  ],
+  "timeout_sec": 720,
+  "max_turns": 30,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Unseen multi-seed synthetic 3-pass teachers & hierarchical BPE merge graphs + AST anti-tamper audit + ancestor-closed BPE merge-replay parity + Pass-Max REAP & LS route_scale fidelity + 25-step sliced-vocab healing distillation + bit-exact hf<->miles mixed-precision round-trip + packed multi-doc forward/backward gradient parity (<=1e-5)"
+}

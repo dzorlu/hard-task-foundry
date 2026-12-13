@@ -1,0 +1,8 @@
+{
+  "id": "inkling2-tp-fsdp2-shard-v0",
+  "source": "Halo & Distributed-Training (Inkling-2 Selective Attention TP + FSDP2 2D Sharding & Gradient Reduction)",
+  "editable_files": ["tp_fsdp2_inkling.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

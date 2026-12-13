@@ -1,0 +1,8 @@
+{
+  "id": "deltattt-chunkwise-kernel-v0",
+  "source": "Studies/Attention (DeltaTTT coupled 2-layer nonlinear fast-weight scan, arXiv:2610.08553)",
+  "editable_files": ["deltattt.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

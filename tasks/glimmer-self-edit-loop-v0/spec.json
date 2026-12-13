@@ -1,0 +1,10 @@
+{
+  "id": "glimmer-self-edit-loop-v0",
+  "source": "glimmer-self-edit",
+  "editable_files": ["self_edit_loop.py"],
+  "timeout_sec": 600,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": false,
+  "anti_hack_summary": "AST anti-tampering audit + closure-isolated GlimmerTargetAPI + hidden test suites across 3 coupled stages: (1) budgeted paired candidate search with correlated question clusters, Winner's-Curse decoys, and premature-closing traps; (2) minimal prefix-extending multi-turn causal sequence packing across repaired/cut-off/restarted turns; (3) multi-group off-policy RL training evaluated with strict un-repaired tool parsing on unseen seeds."
+}

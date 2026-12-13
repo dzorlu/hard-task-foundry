@@ -1,0 +1,22 @@
+version = "1.0"
+
+[metadata]
+id = "inkling2-packed-ops-v0"
+track = "kernels-and-3d-mesh"
+difficulty = "hard"
+editable_files = ["inkling2_ops.py"]
+
+[verifier]
+timeout_sec = 900.0
+
+[agent]
+timeout_sec = 1800.0
+
+[environment]
+build_timeout_sec = 900.0
+cpus = 4
+memory_mb = 24576
+storage_mb = 20480
+gpus = 1
+gpu_types = ["L4", "A10G", "A100", "H100"]
+allow_internet = false

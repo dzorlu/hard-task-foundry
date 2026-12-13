@@ -1,0 +1,46 @@
+# Secrets & API key files (NEVER commit provider tokens!)
+*.key
+*.pem
+.env
+.env.*
+claude.txt
+anthropic.txt
+openai.txt
+gemini.txt
+openrouter.txt
+tinker.txt
+tinker_proxy_url.txt
+*token*.txt
+*secret*.txt
+*api_key*
+
+# Machine-local installed CLI/MCP configs (generated via `./htf install`)
+.agents/
+.claude/
+.mcp.json
+
+# Runtime daemon logs, personal billing history, local chat backlog, & binary caches
+state/logs/
+state/*.log
+state/daemon.json
+state/dashboard.json
+state/billing_snapshots.jsonl
+state/candidate_backlog.json
+state/claude_spend.json
+state/tinker_spend.json
+state/foundry_config.json
+state/quarantined_trajectories/
+state/cache/
+state/*.tmp
+
+# Python / OS artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+.DS_Store

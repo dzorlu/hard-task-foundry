@@ -1,0 +1,9 @@
+{
+  "id": "compressed-pbvf-v0",
+  "source": "schmidhuber-probes",
+  "editable_files": ["optimizer.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": true
+}

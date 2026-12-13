@@ -1,0 +1,12 @@
+{
+  "id": "inkling2-cp-tp-fsdp2-v1",
+  "source": "Halo & Distributed-Training (3D FSDP2 x CP x TP + Sequence-Parallel + Packed cu_seqlens Inkling-2 Layer Trainer)",
+  "editable_files": [
+    "cp_tp_fsdp2_inkling.py"
+  ],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Disjoint per-rank storage + <=(1/world_size)*1.08 param byte cap + [B_dp, T/(cp*tp), D] SP activation shape check + cross-CP cu_seqlens ShortConv halo fwd/bwd + packed GQA/relpos/sink/QKL2Clip + 3D FSDP2xCPxTP 5-step AdamW parity <=1e-5 + cross-3D-mesh resharding"
+}

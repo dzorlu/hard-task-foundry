@@ -1,0 +1,8 @@
+{
+  "id": "inkling2-packed-ops-v0",
+  "source": "Halo & SGLang (Inkling-2 packed training kernels: DynamicShortConv, QKL2Clip, SoftcappedSwiGLU)",
+  "editable_files": ["inkling2_ops.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

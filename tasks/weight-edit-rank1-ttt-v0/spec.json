@@ -1,0 +1,10 @@
+{
+  "id": "weight-edit-rank1-ttt-v0",
+  "source": "weight-edit-rl",
+  "editable_files": ["editor.py"],
+  "timeout_sec": 600,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": false,
+  "anti_hack_summary": "Closure-isolated TargetSandbox (zero model ref, AST ban on filesystem/reflection/autograd, <=10 forward calls); 3 hidden targets with secret Haar O(D) residual rotations, MLP unit permutations/sign flips, and distinct 3-layer subsets; distributed 30-clone units + balanced syntactic pairs defeat column ablation, unconditional Arditi, and unwhitened mean-diff."
+}

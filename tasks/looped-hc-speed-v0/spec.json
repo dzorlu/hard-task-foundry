@@ -1,0 +1,8 @@
+{
+  "id": "looped-hc-speed-v0",
+  "source": "InfiLoop (looped)",
+  "editable_files": ["model.py"],
+  "timeout_sec": 1080,
+  "max_turns": 25,
+  "gpu": "L4"
+}

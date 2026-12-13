@@ -1,0 +1,12 @@
+{
+  "id": "srwm-cuda-grad-v0",
+  "source": "acl-mechanism (Self-Referential Weight Matrix stateful CUDA backward & multi-episode autograd)",
+  "editable_files": [
+    "third_party/self_ref_v0/self_ref_v0.cu",
+    "srwm_layer.py"
+  ],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_nvcc": true
+}

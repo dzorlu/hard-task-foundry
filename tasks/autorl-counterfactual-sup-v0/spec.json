@@ -1,0 +1,8 @@
+{
+  "id": "autorl-counterfactual-sup-v0",
+  "source": "AutoResearch-RL (Counterfactual Lookback supervision, reward-hacking repair, & online curriculum curation)",
+  "editable_files": ["supervisor.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

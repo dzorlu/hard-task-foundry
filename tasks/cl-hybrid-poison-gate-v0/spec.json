@@ -1,0 +1,9 @@
+{
+  "id": "cl-hybrid-poison-gate-v0",
+  "source": "cl-hillclimb-harbor",
+  "editable_files": ["learner.py"],
+  "timeout_sec": 600,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": false
+}

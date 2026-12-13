@@ -1,0 +1,9 @@
+{
+  "id": "acl-zero-forgetting-v0",
+  "source": "acl-mechanism",
+  "editable_files": ["srwm_model.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": false
+}

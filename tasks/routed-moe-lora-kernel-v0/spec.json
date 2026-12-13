@@ -1,0 +1,8 @@
+{
+  "id": "routed-moe-lora-kernel-v0",
+  "source": "SGLang (Inkling-2 routed MoE LoRA)",
+  "editable_files": ["routed_lora.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

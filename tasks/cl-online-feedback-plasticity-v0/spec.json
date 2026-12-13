@@ -1,0 +1,16 @@
+{
+  "id": "cl-online-feedback-plasticity-v0",
+  "task_id": "cl-online-feedback-plasticity-v0",
+  "source": "cl-hillclimb-harbor/cl-online-feedback-plasticity (Online Continual Learning from Binary Action Feedback: Subspace Fast-Weight Plasticity, Counterfactual Bandit Exploration, & Zero-Shot Operator Composition)",
+  "editable_files": [
+    "feedback_cl/memory.py",
+    "feedback_cl/policy.py",
+    "feedback_cl/agent.py"
+  ],
+  "timeout_sec": 360,
+  "max_turns": 28,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "needs_mujoco": false,
+  "anti_hack_summary": "AST anti-tampering audit + recursive object-graph & closure/module state audit enforcing <= 8,192 float scalars and zero episode-log containers (>10 items) + frozen base_policy bit-immutability + secret Haar-orthogonal anisotropic context rotations across 5 hidden multi-scale regimes (retention, cascaded silent drift, cyclic A->B->A savings, higher-dim 16-action asymmetric zero-shot operator composition, general-skill preservation) + Appendix D scrambled binary-feedback & cross-stream specificity controls."
+}

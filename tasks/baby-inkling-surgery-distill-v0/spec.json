@@ -1,0 +1,14 @@
+{
+  "id": "baby-inkling-surgery-distill-v0",
+  "source": "inkling-hs/modal_baby_inkling.py + inkling_hs/ (Baby Inkling end-to-end looped MoE surgical compression, lossless BPE vocabulary reduction, and healing distillation)",
+  "editable_files": [
+    "baby_surgery/compress.py",
+    "baby_surgery/distill.py",
+    "baby_surgery/student_io.py"
+  ],
+  "timeout_sec": 720,
+  "max_turns": 30,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Secret Haar-rotated & layer/expert-permuted 12-layer 3-pass MoE teacher poisoned/deleted before clean-room reload + strict parameter/active-param/disk-byte caps + Kraft-valid causal BPE round-trip NLL audit + counterfactual prompt checks across 4 unmemorizable procedural benchmarks (Arithmetic, ZebraLogic CSP, 2.5x Long-Context RULER, Code/Prose BPB)"
+}

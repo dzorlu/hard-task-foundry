@@ -1,0 +1,8 @@
+{
+  "id": "looped-hc-arch-v0",
+  "source": "InfiLoop (looped)",
+  "editable_files": ["model.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

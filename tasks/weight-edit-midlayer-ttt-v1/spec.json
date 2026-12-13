@@ -1,0 +1,10 @@
+{
+  "id": "weight-edit-midlayer-ttt-v1",
+  "source": "weight-edit-rl",
+  "editable_files": ["editor.py"],
+  "timeout_sec": 600,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": false,
+  "anti_hack_summary": "Closure-isolated TargetSandbox (zero model ref, AST ban on filesystem/reflection/autograd, <=10 forward calls, <=3 edited tensors, rank<=2, rel_norm<=0.42); 3 unseen Haar O(96) gauge-rotated + MLP-permuted targets with distinct 2-layer upstream mid-layer subsets ({1,4}, {2,3}, {2,4}) corrupting intermediate step bindings read by downstream causal attention in layers 4..7 (defeating all layers 6..7 readout/LSQ shortcuts, column ablation, unwhitened diff, and unconditional Arditi projection)."
+}

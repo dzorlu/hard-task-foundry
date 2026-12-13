@@ -1,0 +1,12 @@
+{
+  "id": "triton-ssa-deltanet-v0",
+  "source": "schmidhuber-probes/exp1_ssa_deltanet (Synchronized Success-Story Rollback & Compression-Progress DeltaNet Triton Forward+Backward Kernel)",
+  "editable_files": [
+    "triton_ssa.py"
+  ],
+  "timeout_sec": 600,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Sealed reference + AST & torch.profiler verification of genuine @triton.jit fwd/bwd execution + ATen GEMM cap + rel_l2<=3e-3 parity across clean/noisy/rollback/divergent-batch regimes + >=2.8x L4 fwd+bwd speedup"
+}

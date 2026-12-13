@@ -1,0 +1,14 @@
+{
+  "id": "inkling-hs-settled-cache-v0",
+  "source": "inkling-hs (Compact Inkling-HS: 4-lane HC + Gated-Delta S + 1x Settled-KV/SConv Replay & SWA Ring-Buffer Multi-Turn Cache)",
+  "editable_files": [
+    "inkling_hs/layers.py",
+    "inkling_hs/hs_core.py",
+    "inkling_hs/model.py"
+  ],
+  "timeout_sec": 720,
+  "max_turns": 30,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "AST & runtime anti-hack guards + recursive cache tensor-allocation hooks + 4 hidden multi-scale evaluation regimes (SWA ring wrap extrapolation, variable-depth K_1!=K_2 halting, Online-LSE exact backward gradient parity, permuted multi-hop elastic K=1..6 training) + Log-Gap UoP scoring"
+}

@@ -1,0 +1,15 @@
+{
+  "id": "mdlarc-hs-mtp-cache-v0",
+  "source": "mdlARC (Hybrid-Stream HC4 + 8-Slot Gated-Delta Looped 3D-RoPE Transformer: Fused Chunked MTP Cross-Entropy & Settled-Cache Speculative Verification)",
+  "editable_files": [
+    "mdlarc_hs/highway.py",
+    "mdlarc_hs/mtp_head.py",
+    "mdlarc_hs/spec_decode.py",
+    "mdlarc_hs/trainer.py"
+  ],
+  "timeout_sec": 780,
+  "max_turns": 30,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "AST & runtime anti-hack guards + 0.0 future-token & cross-episode cu_seqlens leakage + saved_tensors_hooks autograd memory cap + 4 hidden scaling regimes (pretrained step-0 retrofit & 2-step full-param grad parity, V=2048/4096 multi-horizon MTP memory & throughput, K'=2x/4x zero-shot depth unroll, settled-cache multi-token speculative rollback exact greedy parity & verify-pass reduction) + UoP scoring"
+}

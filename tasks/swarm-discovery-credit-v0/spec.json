@@ -1,0 +1,15 @@
+{
+  "id": "swarm-discovery-credit-v0",
+  "task_id": "swarm-discovery-credit-v0",
+  "source": "swarm-discovery-rl (Multi-Agent Swarm Discovery Mailbox, Entropic/Behavioral-Repulsion Credit Assignment, & Off-Policy IcePop Score-Centered Policy Optimization)",
+  "editable_files": [
+    "swarm_rl/mailbox.py",
+    "swarm_rl/credit.py",
+    "swarm_rl/trainer.py"
+  ],
+  "timeout_sec": 420,
+  "max_turns": 28,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Pristine discovery_env injection + static AST & private-attribute audit + authenticated message registry blocking forged hints + lr=0 optimizer provenance check + weight-dependence verification + Appendix D scrambled-verifier no-signal control across 4 hidden regimes (invariant audit, N=4 unseen multi-modal OOD seeds, N=6 free-rider spammer & heavy off-policy lag extrapolation, and scrambled-reward control)"
+}

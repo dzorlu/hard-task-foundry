@@ -1,0 +1,6 @@
+{
+  "task": "latin_box_6x6",
+  "grid_size": 6,
+  "seq_len": 36,
+  "vocab_size": 8
+}

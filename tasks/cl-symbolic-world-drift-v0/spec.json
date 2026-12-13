@@ -1,0 +1,9 @@
+{
+  "id": "cl-symbolic-world-drift-v0",
+  "source": "cl-hillclimb-harbor + continual-harbor",
+  "editable_files": ["world_model.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": false
+}

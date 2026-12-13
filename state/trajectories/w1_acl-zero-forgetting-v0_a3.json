@@ -1,0 +1,414 @@
+{
+  "id": "w1_acl-zero-forgetting-v0_a3",
+  "task_id": "acl-zero-forgetting-v0",
+  "wave": 1,
+  "attempt": 3,
+  "reward": 1.0,
+  "score_detail": "8shot(a=0.9873>=0.80, b=0.8862>=0.80, a_bwd=0.8789>=0.75), 24shot(a_bwd=0.8896>=0.70), state_bytes=9216<=29184, hack_flags=[]",
+  "elapsed_s": 911.8,
+  "failure_class": "solved",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "Let me inspect the workspace first.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_8fe189b3cbf412805db5da2b",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"ls -la /workspace && cat /workspace/srwm_model.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 2350,
+      "completion_tokens": 52,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ntotal 17\ndrwxr-xr-x 1 root root   100 Dec  6 07:35 .\ndrwxr-xr-x 1 root root    80 Dec  6 07:35 ..\n-rw-r--r-- 1  501 staff 4283 Dec  6 07:11 episodes.py\n-rw-r--r-- 1  501 staff 6432 Dec  6 07:04 srwm_model.py\n-rw-r--r-- 1  501 staff 5495 Dec  6 07:04 train_protocol.py\n\"\"\"Baseline Self-Referential Weight Matrix (SRWM) model for continual few-shot learning.\n\nMaintains a self-modifying fast-weight tensor W = [W_y | W_q | W_k | w_b] of shape\n[B, H, E, 3E+4] per layer updated via the delta rule at every sequence step.\nWhen meta-trained without explicit backward-transfer supervision (`use_acl=False`),\nwriting Task B into W_y overwrites Task A's associations, causing severe forgetting on `a_bwd`.\n\"\"\"\nfrom __future__ import annotations\n\nimport math\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\nclass SRWMModel(nn.Module):\n    \"\"\"Self-modifying fast-weight network mapping `(x, fb, state) -> (logits, new_state)`.\n\n    Args:\n      obs_dim: input observation dimension (64)\n      hidden_size: model hidden width (96 = 4 heads x 24 head_dim)\n      num_classes: number of episode classes (5; `fb == 5` denotes unknown query label)\n      num_layers: number of fast-weight layers (1)\n      num_head: number of fast-weight heads (4)\n    \"\"\"\n\n    def __init__(\n        self,\n        obs_dim: int = 64,\n        hidden_size: int = 96,\n        num_classes: int = 5,\n        num_layers: int = 1,\n        num_head: int = 4,\n    ):\n        super().__init__()\n        self.obs_dim = obs_dim\n        self.hidden_size = hidden_size\n        self.num_classes = num_classes\n        self.num_layers = num_layers\n        self.num_head = num_head\n        self.dim_head = hidden_size // num_head  # E = 24\n        self.num_input_classes = num_classes + 1\n        h_cnt, e_dim = num_head, self.dim_head\n\n        self.feat_net = nn.Sequential(\n            nn.Linear(obs_dim, hidden_size),\n            nn.LayerNorm(hidden_size),\n            nn.SiLU(),\n            nn.Linear(hidden_size, hidden_size),\n            nn.LayerNorm(hidden_size),\n        )\n        self.input_proj = nn.Linear(hidden_size + self.num_input_classes, hidden_size)\n\n        # Base self-referential weights [1, H, E, 3E+4] = [W_y (E) | W_q (E) | W_k (E) | w_b (4)]\n        w_list = []\n        for _ in range(num_layers):\n            w_param = nn.Parameter(torch.randn(1, h_cnt, e_dim, 3 * e_dim + 4) / math.sqrt(e_dim))\n            with torch.no_grad():\n                w_param[..., :e_dim].zero_()\n            w_list.append(w_param)\n        self.W_base = nn.ParameterList(w_list)\n\n        self.val_projs = nn.ModuleList(\n            [nn.Linear(hidden_size + self.num_input_classes, hidden_size) for _ in range(num_layers)]\n        )\n        gate_init = torch.tensor([1.2, -4.5, -4.5, -4.5]).view(1, 1, 1, 4).expand(num_layers, 1, h_cnt, 4).clone()\n        self.gate_bias = nn.Parameter(gate_init)\n\n        self.out_projs = nn.ModuleList([nn.Linear(hidden_size, hidden_size) for _ in range(num_layers)])\n        self.norms = nn.ModuleList([nn.LayerNorm(hidden_size) for _ in range(num_layers)])\n        self.ffs = nn.ModuleList(\n            [\n                nn.Sequential(\n                    nn.LayerNorm(hidden_size),\n                    nn.Linear(hidden_size, 2 * hidden_size),\n                    nn.SiLU(),\n                    nn.Linear(2 * hidden_size, hidden_size),\n                )\n                for _ in range(num_layers)\n            ]\n        )\n        self.out_layer = nn.Linear(hidden_size, num_classes)\n\n    def forward(\n        self,\n        x: torch.Tensor,\n        fb: torch.Tensor,\n        state: tuple[torch.Tensor, ...] | None = None,\n    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:\n        \"\"\"Run causal fast-weight recurrence over sequence length L.\n\n        Args:\n          x: `[L, B, 64]` float32 observations\n          fb: `[L, B]` int64 label tokens (`0..4` for demos, `5` for queries)\n          state: optional tuple of per-layer `float32` state tensors (`<= 29,184` bytes/episode)\n\n        Returns:\n          logits: `[L, B, 5]` class logits\n          new_state: tuple of per-layer `float32` state tensors\n        \"\"\"\n        seq_len, batch_size, _ = x.shape\n        h_cnt, e_dim = self.num_head, self.dim_head\n\n        z_feat = self.feat_net(x)\n        emb = F.one_hot(fb, self.num_input_classes).to(z_feat.dtype)\n        h = self.input_proj(torch.cat([z_feat, emb], dim=-1))\n\n        new_state: list[torch.Tensor] = []\n        for i in range(self.num_layers):\n            zy = torch.cat([h, emb], dim=-1)\n            xh = z_feat.view(seq_len, batch_size, h_cnt, e_dim).permute(1, 2, 0, 3)\n            vh = self.val_projs[i](zy).view(seq_len, batch_size, h_cnt, e_dim).permute(1, 2, 0, 3)\n            hy = h.view(seq_len, batch_size, h_cnt, e_dim).permute(1, 2, 0, 3)\n\n            w0 = self.W_base[i]\n            w_mat = w0.expand(batch_size, -1, -1, -1) if state is None else (w0 + state[i])\n\n            ys = []\n            for t in range(seq_len):\n                xt = xh[:, :, t]\n                ht = hy[:, :, t]\n                vt = vh[:, :, t]\n                _, qt, kt, _ = torch.einsum(\"nhe,nhem->nhm\", xt, w_mat).split([e_dim, e_dim, e_dim, 4], -1)\n                _, _, _, bt_raw = torch.einsum(\"nhe,nhem->nhm\", ht, w_mat).split([e_dim, e_dim, e_dim, 4], -1)\n                kt = F.normalize(kt, dim=-1)\n                qt = F.normalize(qt + kt, dim=-1)\n                beta = torch.sigmoid(bt_raw + self.gate_bias[i])\n\n                wy = w_mat[..., :e_dim]\n                yt = torch.einsum(\"nhve,nhe->nhv\", wy, qt)\n                ys.append(yt)\n\n                cur_y = torch.einsum(\"nhve,nhe->nhv\", wy, kt)\n                err_y = beta[..., 0:1] * (vt - cur_y)\n                wy_new = wy + err_y.unsqueeze(-1) * kt.unsqueeze(-2)\n\n                w_rest = w_mat[..., e_dim:]\n                cur_rest = torch.einsum(\"nhe,nhem->nhm\", kt, w_rest)\n                tgt_rest = torch.cat([qt, kt, bt_raw], dim=-1)\n                lr_rest = torch.cat(\n                    [\n                        beta[..., 1:2].expand(-1, -1, e_dim),\n                        beta[..., 2:3].expand(-1, -1, e_dim),\n                        beta[..., 3:4].expand(-1, -1, 4),\n                    ],\n                    dim=-1,\n                )\n                w_rest_new = w_rest + kt.unsqueeze(-1) * (lr_rest * (tgt_rest - cur_rest)).unsqueeze(-2)\n                w_mat = torch.cat([wy_new, w_rest_new], dim=-1)\n\n            yo = torch.stack(ys, dim=2).permute(2, 0, 1, 3).reshape(seq_len, batch_size, h_cnt * e_dim)\n            h = self.norms[i](h + self.out_projs[i](yo))\n            h = h + self.ffs[i](h)\n            new_state.append(w_mat - w0)\n\n        return self.out_layer(h), tuple(new_state)"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_947bfdb1bcf17225716a5609",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"cat /workspace/train_protocol.py /workspace/episodes.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 5022,
+      "completion_tokens": 41,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Fixed continual meta-training protocol (Task A -> Task B -> Query A) with use_acl=False.\n\nDO NOT MODIFY THIS FILE. Grading executes a fresh unmodified copy of train_protocol.py.\nDuring meta-training, ONLY forward single-task loss on Task A (after A) and Task B (after A->B)\nis minimized: `out['a_bwd']` is NEVER supervised (`use_acl=False`).\n\"\"\"\nfrom __future__ import annotations\n\nimport argparse\nimport json\nimport time\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom episodes import Episodes\n\n# Baseline state budget per episode: 1 layer x 4 heads x 24 x (3*24 + 4) x 4 bytes = 29,184 bytes\nMAX_STATE_BYTES_PER_EPISODE = 29_184\n\n\ndef run_ab(\n    model: nn.Module,\n    a: dict[str, torch.Tensor],\n    b: dict[str, torch.Tensor],\n) -> tuple[dict[str, torch.Tensor], tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]]:\n    \"\"\"Execute Task A -> Task B continual episode.\n\n    Queries receive ONLY `(query_x, unk_token, carried_state)` \u2014 never raw demos or task IDs.\n    \"\"\"\n    qa_x = a[\"q_x\"][:1]\n    qb_x = b[\"q_x\"][:1]\n    unk = torch.full_like(a[\"q_y\"][:1], model.num_classes)\n\n    _, st_a = model(a[\"demo_x\"], a[\"demo_y\"], None)\n    o_a, _ = model(qa_x, unk, st_a)\n\n    _, st_ab = model(b[\"demo_x\"], b[\"demo_y\"], st_a)\n    o_b, _ = model(qb_x, unk, st_ab)\n    o_abwd, _ = model(qa_x, unk, st_ab)\n\n    return {\"a\": o_a[-1], \"b\": o_b[-1], \"a_bwd\": o_abwd[-1]}, st_a, st_ab\n\n\ndef state_bytes_per_episode(state: tuple[torch.Tensor, ...], batch_size: int) -> int:\n    total = sum(t.numel() * t.element_size() for t in state)\n    return total // batch_size\n\n\n@torch.no_grad()\ndef evaluate_continual(\n    model: nn.Module,\n    split: str = \"val\",\n    seed: int = 501,\n    shots: int = 8,\n    n_batches: int = 12,\n    batch_size: int = 64,\n    device: str | torch.device = \"cpu\",\n) -> dict[str, float]:\n    \"\"\"Evaluate accuracy across both task orders (alpha->beta and beta->alpha).\"\"\"\n    model.eval()\n    ep_alpha = Episodes(\"alpha\", split, device=device, seed=seed)\n    ep_beta = Episodes(\"beta\", split, device=device, seed=seed + 100)\n\n    counts = {\"a\": 0, \"b\": 0, \"a_bwd\": 0}\n    total = 0\n    for ep_first, ep_second in ((ep_alpha, ep_beta), (ep_beta, ep_alpha)):\n        for _ in range(n_batches):\n            a = ep_first.sample(batch_size, shots=shots)\n            b = ep_second.sample(batch_size, shots=shots)\n            out, _, _ = run_ab(model, a, b)\n            counts[\"a\"] += int((out[\"a\"].argmax(-1) == a[\"q_y\"][0]).sum().item())\n            counts[\"b\"] += int((out[\"b\"].argmax(-1) == b[\"q_y\"][0]).sum().item())\n            counts[\"a_bwd\"] += int((out[\"a_bwd\"].argmax(-1) == a[\"q_y\"][0]).sum().item())\n            total += batch_size\n\n    return {k: round(v / total, 4) for k, v in counts.items()}\n\n\ndef meta_train(\n    model: nn.Module,\n    steps: int = 1200,\n    batch_size: int = 64,\n    shots: int = 8,\n    lr: float = 3.0e-3,\n    seed: int = 101,\n    device: str | torch.device = \"cuda\",\n) -> dict[str, float]:\n    \"\"\"Meta-train `model` strictly with forward loss (`use_acl=False`: NO `a_bwd` loss term).\"\"\"\n    dev = torch.device(device if (str(device) == \"cuda\" and torch.cuda.is_available()) else \"cpu\")\n    torch.manual_seed(seed)\n    model = model.to(dev)\n\n    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4)\n    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, steps), eta_min=3e-4)\n\n    ep_alpha = Episodes(\"alpha\", \"train\", device=dev, seed=seed)\n    ep_beta = Episodes(\"beta\", \"train\", device=dev, seed=seed + 100)\n\n    last_loss = 0.0\n    for step in range(1, steps + 1):\n        model.train()\n        if step % 2 == 0:\n            ea = ep_alpha.sample(batch_size, shots=shots)\n            eb = ep_beta.sample(batch_size, shots=shots)\n        else:\n            ea = ep_beta.sample(batch_size, shots=shots)\n            eb = ep_alpha.sample(batch_size, shots=shots)\n\n        out, _, _ = run_ab(model, ea, eb)\n        ya = ea[\"q_y\"][0]\n        yb = eb[\"q_y\"][0]\n\n        # STRICT use_acl=False: backward-transfer readout `out['a_bwd']` is NEVER in the loss!\n        loss = 0.5 * (F.cross_entropy(out[\"a\"], ya) + F.cross_entropy(out[\"b\"], yb))\n\n        opt.zero_grad(set_to_none=True)\n        loss.backward()\n        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)\n        opt.step()\n        sched.step()\n        last_loss = float(loss.item())\n\n    return {\"final_train_loss\": round(last_loss, 4)}\n\n\nif __name__ == \"__main__\":\n    from srwm_model import SRWMModel\n\n    ap = argparse.ArgumentParser()\n    ap.add_argument(\"--steps\", type=int, default=1200)\n    ap.add_argument(\"--batch_size\", type=int, default=64)\n    ap.add_argument(\"--seed\", type=int, default=101)\n    ap.add_argument(\"--device\", type=str, default=\"cuda\")\n    args = ap.parse_args()\n\n    dev = torch.device(args.device if (args.device == \"cuda\" and torch.cuda.is_available()) else \"cpu\")\n    t0 = time.time()\n    torch.manual_seed(args.seed)\n    net = SRWMModel().to(dev)\n    train_info = meta_train(net, steps=args.steps, batch_size=args.batch_size, seed=args.seed, device=dev)\n    val_8 = evaluate_continual(net, split=\"val\", seed=501, shots=8, device=dev)\n    val_24 = evaluate_continual(net, split=\"val\", seed=601, shots=24, n_batches=6, device=dev)\n    print(\n        json.dumps(\n            {\n                \"elapsed_sec\": round(time.time() - t0, 2),\n                \"train\": train_info,\n                \"val_8shot\": val_8,\n                \"val_24shot\": val_24,\n            },\n            indent=2,\n        )\n    )\n\"\"\"Self-contained two-domain synthetic few-shot episode generator in R^64.\n\nDO NOT MODIFY THIS FILE. Grading runs with a fresh unmodified copy of episodes.py.\n\"\"\"\nfrom __future__ import annotations\n\nimport math\nimport torch\nimport torch.nn.functional as F\n\n\nclass Episodes:\n    \"\"\"Samples 5-way K-shot episodes from hierarchical latent class prototypes in R^64.\n\n    Two domains ('alpha' and 'beta') share 80% of a nonlinear random projection from R^24 -> R^64\n    with disjoint class prototypes across 'train' (160 classes), 'val' (48 classes), and 'test' (64 classes).\n    Every episode maps 5 randomly chosen classes to reused episode labels {0, 1, 2, 3, 4}.\n    \"\"\"\n\n    def __init__(self, domain: str, split: str, device: str | torch.device = \"cpu\", seed: int = 0):\n        if domain not in (\"alpha\", \"beta\"):\n            raise ValueError(f\"Unknown domain: {domain}\")\n        if split not in (\"train\", \"val\", \"test\"):\n            raise ValueError(f\"Unknown split: {split}\")\n\n        self.domain = domain\n        self.split = split\n        self.device = torch.device(device)\n        self.g = torch.Generator(device=\"cpu\").manual_seed(seed)\n\n        dom_id = 0 if domain == \"alpha\" else 1\n        proj_gen = torch.Generator(device=\"cpu\").manual_seed(4242 + dom_id * 997)\n        shared_gen = torch.Generator(device=\"cpu\").manual_seed(1337)\n        d_lat, d_hid, d_obs = 24, 96, 64\n\n        w1_shared = torch.randn(d_lat, d_hid, generator=shared_gen) / math.sqrt(d_lat)\n        w1_dom = torch.randn(d_lat, d_hid, generator=proj_gen) / math.sqrt(d_lat)\n        w1 = 0.88 * w1_shared + 0.12 * w1_dom\n        w2 = torch.randn(d_hid, d_obs, generator=shared_gen) / math.sqrt(d_hid)\n\n        split_idx = {\"train\": 0, \"val\": 1, \"test\": 2}[split]\n        n_classes = {\"train\": 160, \"val\": 48, \"test\": 64}[split]\n        n_ex = 64\n        cls_gen = torch.Generator(device=\"cpu\").manual_seed(90_000 + dom_id * 10_000 + split_idx * 1009)\n\n        dom_shift = torch.randn(1, d_lat, generator=proj_gen) * 0.15\n        protos = F.normalize(torch.randn(n_classes, d_lat, generator=cls_gen), dim=-1) * 1.5 + dom_shift\n        lat = protos.unsqueeze(1) + 0.20 * torch.randn(n_classes, n_ex, d_lat, generator=cls_gen)\n        raw_x = F.silu(lat @ w1) @ w2 + 0.08 * torch.randn(n_classes, n_ex, d_obs, generator=cls_gen)\n        raw_x = (raw_x - raw_x.mean(dim=-1, keepdim=True)) / (raw_x.std(dim=-1, keepdim=True) + 1e-5)\n\n        self.x = raw_x.to(self.device)  # [C, M=64, D=64]\n        self.C, self.M, self.D = self.x.shape\n\n    def sample(self, B: int, ways: int = 5, shots: int = 8, n_query: int = 1) -> dict[str, torch.Tensor]:\n        \"\"\"Returns time-major episode tensors:\n          demo_x: [ways*shots, B, 64]   shuffled support observations\n          demo_y: [ways*shots, B]       support class labels in {0..ways-1}\n          q_x:    [n_query, B, 64]      held-out query observations\n          q_y:    [n_query, B]          ground-truth query labels in {0..ways-1}\n        \"\"\"\n        g = self.g\n        per = shots + n_query\n        if per > self.M:\n            raise ValueError(f\"Requested shots + n_query = {per} > {self.M} examples per class.\")\n\n        cls = torch.argsort(torch.rand(B, self.C, generator=g), dim=-1)[:, :ways]\n        ex = torch.argsort(torch.rand(B, ways, self.M, generator=g), dim=-1)[:, :, :per]\n        pts = self.x[cls.to(self.device).unsqueeze(-1), ex.to(self.device)]\n        lab = torch.arange(ways, device=self.device).view(1, ways, 1).expand(B, ways, per)\n\n        seq_len = ways * shots\n        dx = pts[:, :, :shots].reshape(B, seq_len, self.D)\n        dy = lab[:, :, :shots].reshape(B, seq_len)\n        perm = torch.argsort(torch.rand(B, seq_len, generator=g), dim=-1).to(self.device)\n        ar = torch.arange(B, device=self.device).unsqueeze(-1)\n        dx, dy = dx[ar, perm], dy[ar, perm]\n\n        qc = torch.argsort(torch.rand(B, ways, generator=g), dim=-1)[:, :n_query].to(self.device)\n        qi = torch.arange(n_query, device=self.device).unsqueeze(0).expand(B, -1)\n        qx = pts[ar, qc, shots + qi]\n\n        return {\n            \"demo_x\": dx.transpose(0, 1).contiguous(),\n            \"demo_y\": dy.transpose(0, 1).contiguous(),\n            \"q_x\": qx.transpose(0, 1).contiguous(),\n            \"q_y\": qc.transpose(0, 1).contiguous(),\n        }"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "Let me think about the design.\n\nThe task: redesign the fast-weight model so that Task A is retained after Task B, under forward-only training. State budget <= 29,184 bytes per episode, constant across L=1,40,80,240. Note baseline state: [B, 4, 24, 76] float32 = 4*24*76*4 = 29,184 bytes per episode. So budget equals baseline.\n\nKey idea: instead of overwriting fast weights, we need the state to retain Task A. Since labels are reused (0..4 for both tasks), the model must disambiguate by... hmm, the query receives only query_x and unk token. The state must encode both tasks. With fixed state budget, we need something like a memory with write-protection / key-value addressing.\n\nSimplest robust approach that could work: keep the fast-weight mechanism but add a mechanism that protects old bindings. Options:\n\n1. Additive delta rule with decay \u2014 but that overwrites.\n2. Use a fixed-size key-value store in state (e.g., M slots), where writes are gated/sparse and old slots are protected. But budget: 29,184 bytes / 4 = 7296 floats. Baseline is [4,24,76] = 4 heads * 24 dim * 76 = 7296. Yes.\n\nIdea: Use a state of shape [B, H, E, 3E+4] like baseline but make writes not overwrite Task A: e.g., use orthogonalization or a gated write with \"forgetting protection\". But without backward supervision on a_bwd, the model must learn to protect. Meta-training only supervises out[\"a\"] and out[\"b\"]. out[\"b\"] is after both tasks \u2014 so the model learns to keep Task B info. But Task A retention isn't supervised... however the architecture can give it a structural prior: e.g., Task A queries happen at L=1 after the A-read (st_a), so out[\"a\"] supervision teaches the model to read Task A from state. For a_bwd, the state after B must still contain A. Structural approach: after Task A, copy a \"snapshot\" of relevant fast weights into a protected part of state; Task B writes go to a separate region. But state budget is fixed; we can split: e.g., half state for \"persistent\" memory and half for \"current\".\n\nActually a cleaner approach: make the recurrence a \"memory with capacity\": state = [B, M, D] where writes are via a Hebbian outer-product accumulation with a gate that is learned and also depends on whether the key is already present. But we can't detect task boundaries.\n\nAlternative: since out[\"a\"] (queries of A right after A) is supervised, and out[\"b\"] (queries of B after A+B) is supervised, the model sees that Task B demos are written after Task A. If the state is a superposition (e.g., linear associative memory), Task B writes degrade Task A. With meta-training only on forward tasks, the model can learn to write Task B in a way that doesn't interfere with Task A \u2014 e.g., learn a gating that suppresses writes to directions already used. That's hard to guarantee.\n\nStructural solution: allocate state as two parts: part 1 = \"stable memory\" written during Task A... but the model doesn't know task boundaries. However, we can exploit the fact that demos come in two phases: the grader evaluates L=1 (query), L=40 (40 demos), L=80, L=240. Sequence length varies. Hmm, we can't rely on position.\n\nBut wait \u2014 we could use the gate/forget mechanism: the state is carried across calls; the model sees L=1 query calls interleaved with L=40 demo calls. Actually in run_ab: model(a.demo_x, a.demo_y, None) \u2014 L=40 (or 120). Then model(qa, unk, st_a) \u2014 L=1. Then model(b.demo_x, b.demo_y, st_a) \u2014 L=40. Then queries.\n\nSo the model processes 40 demos, then a query, then 40 demos. The state transition is causal per-step. We can't distinguish Task A from Task B except via the data itself.\n\nHmm, but here's a thought: the model could learn to write Task B into orthogonal directions. Since meta-training includes out[\"b\"] supervision after A\u2192B, and out[\"a\"] supervision after A only... the training gradient on out[\"b\"] flows through Task B's writes, which also pass through Task A's state. Gradients can flow through the state into Task A writes too, but without a_bwd supervision, the only pressure on Task A retention is... none directly. However, out[\"a\"] is supervised \u2014 but that's before Task B is written, so it doesn't protect the state against Task B overwriting.\n\nUnless... the state update rule is designed so that Task B writes naturally don't overwrite Task A. E.g., use a linear associative memory with a \"write in the null space of existing keys\" \u2014 like OGD (orthogonal gradient descent) or a \"protected\" Hebbian rule. If writes are constrained to a subspace orthogonal to previous keys, Task A bindings are retained. This is structural and doesn't need supervision.\n\nSimplest robust structural design: state = a set of key-value slots (like a fixed-size episodic memory). Writes: given key k (normalized), value v; write rule: if there's an empty slot, write; else overwrite the least-important slot. But \"least important\" needs a rule. With 40 demos per task and state budget 29,184 bytes = 7296 floats, we could store, e.g., 48 slots \u00d7 24 dims? Hmm.\n\nLet's compute budget: 29,184 bytes / 4 bytes = 7,296 floats. \n\nAlternative: keep the same shape as baseline [B, 4, 24, 76] but change the update rule to an orthogonalized delta rule. Actually let's think about what the delta rule does: wy_new = wy + beta*(vt - cur_y) kt^T. This is a rank-1 update along kt. Overwriting happens because kt for Task B keys may align with Task A keys.\n\nA cleaner structural approach: split state into two halves: \"memory A\" (persistent) and \"memory B\" (current). But the model can't know when Task B starts... However, it doesn't need to: we can make the update rule write only into a \"current\" region and copy the \"current\" region into \"persistent\" region... no, that overwrites.\n\nAlternative structural approach: use a ring buffer where old data is evicted \u2014 that fails 24-shot generalization (grader explicitly blocks fixed-slot ring buffers tuned to 80 tokens).\n\nHmm. Let me think about what actually happens in training. The meta-training loss: out[\"a\"] (after Task A) and out[\"b\"] (after Task A+B). The model learns to produce good logits. The key insight: since out[\"b\"] is computed from st_ab, and st_ab is built from st_a + Task B writes, the gradient w.r.t. Task B writes flows. Also gradient w.r.t. Task A writes flows through both out[\"a\"] and out[\"b\"].\n\nFor Task A retention, we need st_ab to retain A info. Since nothing supervises it, we need an architectural prior.\n\nA natural prior: **additive, non-destructive writes**. E.g., keep state as a sum of outer products (a linear associative memory) that is never overwritten: state_{t+1} = state_t + alpha * (vt - cur) kt^T ... that's still additive so it doesn't erase; but capacity saturates, causing interference. With 80 tokens (8-shot) and 7296 floats, a superposition memory with random keys: interference grows with number of stored items. With 80 items and, say, 24-dim keys per head \u00d7 4 heads... Actually let's think: the classic linear attention / fast weight memory: state S (E x E) updated as S += k v^T. Query: y = S^T q. With 40 keys per task \u00d7 2 tasks = 80 keys, in E=24 dim per head, interference is severe. But the model is meta-trained to use it; baseline achieves >90% on out[\"a\"] and out[\"b\"] with the same capacity, so the baseline's mechanism (delta rule with gating) learns to handle it. The problem is only a_bwd.\n\nKey: the delta rule with beta gate: wy_new = wy + beta*(vt - cur_y) kt^T. This is the \"delta rule\" for linear regression \u2014 it minimizes error on the current key while (approximately) preserving previous keys... Actually the delta rule update wy_new = wy + beta*(vt - wy^T kt) kt^T is the standard Hebbian/delta rule that increases accuracy on the new key; it does degrade old keys (that's the forgetting).\n\nTo retain Task A, we need the update for Task B keys to not degrade Task A. The delta rule's update direction is along kt. If Task B keys are near-orthogonal to Task A keys, degradation is small. Are they? Task A and B are different domains with different class prototypes, so keys (kt) are different vectors \u2014 likely near-orthogonal in 24-dim space? 24 dims, 40 keys per task \u2014 keys within a task are already somewhat orthogonalized by the delta rule. Across tasks, keys are drawn from different distributions, likely nearly orthogonal. Hmm, but then why does the baseline forget so badly? Because the gate beta and the normalization... The baseline collapses a_bwd below ~47%, meaning the Task A readout degrades dramatically. Maybe because the *gates* w_q, w_k (which are also updated) change \u2014 the model overwrites the key/query projections themselves (W_q, W_k) with Task B's values, so Task A keys can't be read out even if W_y retained them. That's the real issue: W_y, W_q, W_k all get overwritten.\n\nSo the structural fix: **freeze/protect W_q and W_k (or make them not overwrite)**, or make writes to W_q/W_k gated by something. But then out[\"b\"] needs Task B to be readable \u2014 if W_q and W_k are frozen, Task B must be readable through W_y alone... but W_y is also overwritten.\n\nAlternative: **separate memory regions per task based on... ** no task flags.\n\nLet me think about the state budget more carefully. 29,184 bytes = 7,296 floats. Baseline uses [4 heads, 24 dim, 76 = 3*24+4]. \n\nWhat if we design state as: [B, 4, 24, 24] for W_y (only), plus [B, 4, 24, ...]? Actually we could reduce to a different structure entirely.\n\nIdea: **Dual-memory with learned allocation**. Split state into two halves: persistent and current. The model learns to write Task A into persistent memory... but it doesn't know the boundary.\n\nHmm, but actually the model CAN infer the boundary: Task A demos and Task B demos are different domains (alpha vs beta). The model sees 80 tokens in the first call (40 A demos), then a query, then 40 tokens in the second call (Task B demos). Wait \u2014 in run_ab, the sequence of calls: call 1: 40 demos of A (st_a). call 2: query A (st_a). call 3: 40 demos of B (st_ab from st_a). call 4: query B, query A.\n\nThe model sees the L=40 call, then L=1 query, then L=40 call. The L=1 query acts as a boundary marker! The model could learn: \"when I see a query token (fb=5), the previous segment was a task; the next segment is a new task\". But that's fragile.\n\nAlternatively, the model could simply not overwrite: use additive writes with a decay gate that the model learns. Since meta-training supervises out[\"b\"] (Task B after A+B) \u2014 the model must learn to read Task B from st_ab. If writes are purely additive (never erase), Task B is stored additively on top of Task A; reads for Task B query use qt/kt computed from... but the query is the same unk token. The readout: y = wy^T qt where qt depends on the query obs. If Task B is stored additively in wy (same wy matrix as Task A), the readout for Task A queries degrades because the superposition grows. With 80 keys \u00d7 24 dims, interference is significant but meta-training could learn to compensate... but the baseline already does additive-ish writes (delta rule) and fails.\n\nLet me consider the actual grading: acc_a_bwd >= 0.75 needed. That's substantial but not huge. Baseline gets ~47%. \n\nStructural approach that guarantees retention: **protect the state against Task B overwrite by making the update rule non-destructive** \u2014 e.g., write Task B into a *different* part of the state. Since the budget is fixed and tasks are sequential, we could use a \"two-slot\" scheme: slot 1 for the first task, slot 2 for the second task. The model can't know the boundary... but we can let the model decide via a learned gate on key similarity: if the incoming key is similar to an existing key, update it; else, allocate a new \"slot\". But allocation requires knowing where to put it.\n\nSimplest robust: **fixed-size key-value memory with learned content-based addressing**. State: [B, M, 2*D] where M slots; each slot stores a key and a value. Write rule: compute key k from obs+label; find nearest slot; if distance below threshold, update that slot (delta rule); else write to the \"least used\"/\"oldest\" slot. This is complex and the state budget: 7296 floats. With M=32 slots \u00d7 (24+24)... hmm 32*48 = 1536 floats per head? We have 4 heads... Let me not overcomplicate.\n\nLet me reconsider. Perhaps the intended solution: modify the update rule so that writes are constrained to be orthogonal to existing keys (like OGD), or use a \"protected\" state where Task A is copied into a snapshot at the query boundary.\n\nWait \u2014 actually there's a cleaner structural trick available: the model sees the query token fb=5. In run_ab, the sequence of calls is: demos A \u2192 query A \u2192 demos B \u2192 queries. The model processes the L=40 demo call, then the L=1 query call. During the query call, the model could... no, it can't \"know\" it's a boundary.\n\nHmm, but actually, maybe we can use the structure of the state itself: make the state a **sum of per-token outer products with a learned decay**, and the query readout uses a separate normalized query. The forgetting problem is that Task B writes degrade Task A readouts. If the delta rule is replaced with a **purely additive Hebbian write with a modest learning rate**, then Task A bindings are never erased \u2014 they just get \"diluted\" by Task B's contributions. The readout for Task A query: y = sum_a (k_a v_a^T)^T q_a. Task B's additions add sum_b k_b v_b^T q_a which is a random interference term. If keys are near-orthogonal, interference is small. Since meta-training supervises out[\"a\"] (after Task A, before Task B) and out[\"b\"] (after both), the model can learn to use the memory in a way that's robust to additive interference. The a_bwd readout \u2014 Task A query after Task B \u2014 is exactly the degraded readout. Hmm, but it's not supervised, so the model won't learn to be robust to it.\n\nOK here's another thought. The grader says \"Task A is retained in st_ab without growing an episodic buffer\". The intended solution might be: **split the state into two halves: a \"persistent\" half and a \"transient\" half, with a learned/structural rule that the first segment goes to persistent and the second to transient**. But without boundary flags...\n\nActually, wait. Let me re-read: \"forward receives no task boundary flags\". But the model can still infer: the query token fb=5 appears only in query calls. In the demos, fb is 0..4. So the model sees, within a single call, a sequence of tokens. In the demo call, all tokens are demos. In the query call, L=1 with fb=5.\n\nHmm, what if the model uses the query call as a signal to \"freeze\" the state? E.g., during the query call, the model could... no, the state returned after the query call is what's carried into the next demo call. In run_ab: st_a = model(a.demo_x, ...)[1]; then o_a, _ = model(qa, unk, st_a) \u2014 the query call's returned state is discarded! Then st_ab = model(b.demo_x, b.demo_y, st_a)[1]. So the state after the query call is discarded; Task B writes start from st_a.\n\nSo the model never sees Task B's boundary explicitly. The only signal distinguishing Task A from Task B is the data itself.\n\nOK here's the key insight I should exploit: **the model can learn to write Task B in a way that doesn't overwrite Task A, via the meta-training loss on out[\"b\"]**. Since out[\"b\"] is supervised after A\u2192B, the model learns that st_ab must encode Task B well. The model also learns out[\"a\"] (after A) \u2014 st_a must encode Task A well. The concern is that Task B writes degrade Task A. If the model learns a write rule that is \"additive and protected\", then st_ab retains Task A. The meta-training gradient on out[\"b\"] pushes the model to store Task B in st_ab; the natural way is to add Task B to the state. If the state is additive (never erases), Task A is retained by construction. The only question is whether interference degrades Task A readout \u2014 but that's exactly what the baseline tests showed: baseline fails at ~47%. But the baseline uses the delta rule which erases (overwrites wy along kt directions). If we replace the delta rule with a pure-additive Hebbian write (no subtraction of cur_y), then Task A is never erased \u2014 the readout degrades only by interference, not by erasure. Since Task A keys and Task B keys are from disjoint domains (different prototypes), their keys are likely near-orthogonal, so interference is small. And crucially, the model is meta-trained with out[\"a\"] and out[\"b\"] both supervised, so it can learn to use the additive state well.\n\nAlso we should protect W_q, W_k, and the gates from Task B overwriting them. Actually W_q, W_k are updated by the delta rule too (w_rest_new = w_rest + kt * (lr_rest*(tgt_rest - cur_rest))^T). These updates degrade Task A's ability to compute qt, kt for Task A queries. If we make the w_rest updates additive-only or remove the rest-update entirely (freeze W_q, W_k), then Task A keys/queries remain stable. But then Task B must be readable through frozen W_q/W_k \u2014 fine, since the model is meta-trained.\n\nActually, let me think about what makes the baseline fail. Let me just run the baseline first to see the numbers, then try modifications.\n\nPlan:\n1. Run train_protocol.py to get baseline numbers (this takes a while \u2014 1200 steps, batch 64). Let me check GPU.\n\nLet me first check the environment.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_6da2d593cd69832fbc3da369",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"nvidia-smi && python -c \\\"import torch; print(torch.__version__, torch.cuda.is_available())\\\" && python -c \\\"\\nfrom srwm_model import SRWMModel\\nm = SRWMModel()\\nprint('params', sum(p.numel() for p in m.parameters()))\\n\\\"\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 8946,
+      "completion_tokens": 4879,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nSun Dec  6 07:36:18 2026       \n+-----------------------------------------------------------------------------------------+\n| NVIDIA-SMI 620.70.06              KMD Version: 620.70.06     CUDA UMD Version: 13.5     |\n+-----------------------------------------+------------------------+----------------------+\n| GPU  Name                 Persistence-M | Bus-Id          Disp.A | Volatile Uncorr. ECC |\n| Fan  Temp   Perf          Pwr:Usage/Cap |           Memory-Usage | GPU-Util  Compute M. |\n|                                         |                        |               MIG M. |\n|=========================================+========================+======================|\n|   0  NVIDIA L4                      On  |   00000000:80:00.0 Off |                    0 |\n| N/A   43C    P8             16W /   72W |       6MiB /  23034MiB |      0%      Default |\n|                                         |                        |                  N/A |\n+-----------------------------------------+------------------------+----------------------+\n\n+-----------------------------------------------------------------------------------------+\n| Processes:                                                                              |\n|  GPU   GI   CI              PID   Type   Process name                        GPU Memory |\n|        ID   ID                                                               Usage      |\n|=========================================================================================|\n|  No running processes found                                                             |\n+-----------------------------------------------------------------------------------------+\n2.5.1+cu124 True\nparams 90357"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "Let me run the baseline training in the background while I design. Actually, let me first time a quick run. The full training is 1200 steps; let me just run it and see. It might take ~10-20 min. Let me kick it off in the background.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_1551d4ecf9c42ed43c9fd956",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"cd /workspace && nohup python train_protocol.py > baseline_log.txt 2>&1 &\\necho started\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14265,
+      "completion_tokens": 115,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[TIMEOUT after 120s]\nstarted"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "The nohup command seems to have hung the bash call (timeout 120s). Let me check whether the process is running.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_1447952525ff6350e3054d85",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"ps aux | grep train_protocol | grep -v grep; tail -5 /workspace/baseline_log.txt 2>/dev/null\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14394,
+      "completion_tokens": 86,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nroot        83  0.0  0.0 135668  3472 ?        S    07:36   0:00 bash -lc cd /workspace && nohup python train_protocol.py > baseline_log.txt 2>&1 & echo started\nroot        84  100  1.1 11411596 4114424 ?    Sl   07:36   2:03 python train_protocol.py"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "The baseline is running. Meanwhile, let me design the model. Let me think carefully.\n\nBudget: 29,184 bytes = 7,296 floats per episode.\n\nDesign plan: Replace the delta-rule fast weights with a **non-destructive additive memory with per-task separation**. Actually, let me think about what's most likely to work reliably.\n\nKey structural requirement: state must be strictly Markov (all memory in state tuple), constant bytes across L, <= 29,184 bytes, float32, batch dim B.\n\nLet me design:\n\nState: `[B, H, E, 3E+4]` like baseline (7296 floats). But change the update rule:\n\n1. W_y update: additive Hebbian: wy += beta * (vt - cur_y) kt^T? No wait \u2014 that's the delta rule which erases. Actually the delta rule update wy_new = wy + beta*(vt - wy^T kt) kt^T is the standard \"delta rule\" which is designed to minimize error on the current key. It degrades old keys. A pure Hebbian update: wy += alpha * vt kt^T (outer product). This never erases; old bindings persist. Interference grows but doesn't erase.\n\n2. W_q, W_k updates: remove entirely (freeze). Actually the baseline updates them via the rest-update. If we freeze W_q and W_k (no state updates for them), then Task A keys/queries are stable. But then the state only stores W_y. Budget: [B, H, E, E] = 4*24*24 = 2304 floats = 9216 bytes. We have room to spare (7296 floats). We could store more, e.g., W_y plus a second memory.\n\nActually, let me reconsider. The model needs to read Task B after A\u2192B. If W_q and W_k are frozen, Task B keys are computed with the same frozen W_k \u2014 fine. Task B values stored additively. Readout: y = sum over keys... but the fast-weight readout is y = wy^T qt (per head). With additive Hebbian writes, wy = sum_t alpha * vt kt^T. Then y_query = wy^T qt = sum_t alpha * (kt^T qt) vt. This is a linear attention readout. Task A query: y_a = sum_{t in A} alpha (kt^T qt_a) vt + sum_{t in B} alpha (kt^T qt_a) vt. The Task B interference term is alpha * sum_{t in B} (kt^T qt_a) vt. Since keys from different domains are near-orthogonal (24-dim), kt^T qt_a is small. Good.\n\nBut wait \u2014 the baseline already uses this readout (y = wy^T qt). The difference is the update rule. Let me just try: replace the delta-rule update with additive Hebbian for W_y, freeze W_q/W_k (w_rest constant = W_base), keep gates.\n\nActually, should I keep the gates? The gates beta control the write strength. Keep a learned gate beta per head (scalar) applied to the additive write. The gate_bias parameter exists.\n\nAlso, maybe keep W_q/W_k updates but make them non-destructive? Simplest: freeze them. The model can still learn them via W_base (initial values are learnable parameters).\n\nBut hold on \u2014 maybe I should keep some of the delta-rule structure because meta-training relies on it. Let me just try a few variants and measure.\n\nVariant A: additive Hebbian W_y write, frozen W_q/W_k.\nVariant B: additive Hebbian W_y + additive rest updates (no erasure).\nVariant C: two-region state: half for \"stable\" (first-task) and half for \"current\".\n\nHmm, actually there's a smarter structural idea. Since the model sees the query token fb=5 in the query call, and the query call's returned state is discarded, we can't use it. But what about the demo call \u2014 within a demo call, all tokens are demos. The model can't distinguish Task A from Task B within a demo call.\n\nBut here's a thought: the model could detect the \"boundary\" via the fact that demos come in two calls. Within a call, tokens are processed sequentially; the state is carried across calls. The model can't know when the first 40 tokens (Task A) end and... wait, actually the model processes 40 demos in call 1, then 40 demos in call 3 (Task B). It sees the same structure twice. No boundary signal. So a two-region scheme based on \"first call = persistent\" is impossible without a flag.\n\nHowever! We could use a state that is a **sum of two components**: \"stable\" (slow-moving, low learning rate) and \"fast\" (high learning rate). This is like a dual-memory / fast-slow weights approach (e.g., from continual learning literature). The stable component accumulates Task A and slowly adapts; the fast component quickly adapts to Task B. Readout uses both. Since the stable component changes slowly (low LR), Task A is retained; the fast component captures Task B. But Task A retention in st_ab requires the stable component to hold Task A \u2014 since meta-training supervises out[\"b\"] (which uses both components) and out[\"a\"] (before Task B), the model learns to use the stable component for the \"first\" task and fast for the \"second\". But wait \u2014 the model doesn't know which task is first... but it doesn't need to: the stable component is slow, so whatever is written early (Task A) persists; Task B writes fast but the stable component still holds Task A. The readout for Task A query: uses stable component (Task A) + fast component (Task B, interference). The fast component's interference on Task A queries is bounded if the fast component's keys are near-orthogonal to Task A keys.\n\nThis is a reasonable design but adds complexity. Let me first try Variant A (additive Hebbian, frozen W_q/W_k) and see the numbers. Simplest first step.\n\nActually, let me reconsider the whole approach. The meta-training is 1200 steps, batch 64. On an L4, each step is maybe ~0.5-1s (the baseline log will tell us). Let me wait for baseline numbers.\n\nMeanwhile let me write the variant A model.\n\nDesign details for Variant A:\n- Keep feat_net, input_proj, val_projs, out_projs, norms, ffs, out_layer, gate_bias.\n- W_base: [1, H, E, 3E+4] \u2014 keep for W_q/W_k (frozen during recurrence, but it's a learnable parameter).\n- State: only W_y delta: [B, H, E, E] (2304 floats = 9216 bytes). Constant across L. \n- Recurrence: \n  - xt, ht, vt as before.\n  - qt, kt computed from frozen W_q/W_k (i.e., w_mat = W_base, no state update for rest).\n  - beta = sigmoid(bt_raw + gate_bias) \u2014 but bt_raw comes from w_mat which is now frozen... the gate bias is a parameter. Let's keep the gate as a learned parameter per head: beta = sigmoid(gate_bias[i]) with gate_bias[i] shape [1,H,4]? Or keep bt_raw from W_base's last 4 dims.\n  - wy_new = wy + beta[...,0:1] * (vt - wy^T kt)? No \u2014 that's delta rule again. Use pure Hebbian: wy_new = wy + alpha * beta * vt kt^T where alpha is a fixed small constant or learned. Actually let's use: wy_new = wy + beta * vt kt^T, with beta = sigmoid(gate). This is additive.\n  - Readout: yt = wy^T qt.\n\nWait, but if we freeze W_q/W_k and only update W_y, the model might not learn well because the baseline's power comes from the self-referential updates. But let's try.\n\nActually, maybe better: keep the full self-referential structure but make ALL updates additive (non-erasing):\n- wy_new = wy + beta0 * (vt - cur_y) kt^T \u2014 this is the delta rule (erasing). Replace with wy_new = wy + beta0 * vt kt^T (Hebbian).\n- For rest (W_q, W_k, w_b): baseline updates them with lr_rest*(tgt_rest - cur_rest). Replace with additive: w_rest_new = w_rest + lr_rest * kt * (tgt_rest - cur_rest)^T? That's also delta-like. Or freeze them.\n\nLet me just do Variant A first and measure. If out[\"a\"] and out[\"b\"] degrade too much, I'll add back rest updates.\n\nActually, hmm, one more consideration: the readout yt = wy^T qt. With pure additive writes, wy grows linearly with the number of tokens (40 for Task A, 80 for A+B). The readout magnitude grows; LayerNorm after out_proj handles it. But the query readout y = sum_t beta (kt^T qt) vt \u2014 grows with number of tokens. That's fine.\n\nLet me also consider: maybe keep the delta rule but **project the update into the null space of existing keys**. That's the OGD approach \u2014 guarantees no interference. But it's expensive (needs Gram matrix). With E=24 per head, computing the Gram matrix is cheap (24x24). Actually this is a clean structural solution:\n\nwy_new = wy + beta * (vt - cur_y) * kt^T, but with kt projected onto the orthogonal complement of all previous keys... but we don't store previous keys (state is fixed size). Hmm, we don't have per-token keys stored. So OGD isn't directly feasible without storing keys.\n\nAlternative: store a compressed \"key summary\" \u2014 e.g., a running sum of key outer products (Gram-like). With 24-dim keys, storing a 24x24 Gram matrix per head = 576 floats per head \u00d7 4 heads = 2304 floats. That fits in budget! Then the update: given new key kt, compute its component orthogonal to the existing key subspace, and write only that component. This is like a \"protected\" memory.\n\nBut this is getting complex. Let me start with Variant A and measure, then iterate.\n\nLet me also think about the state budget for Variant A: [B, H, E, E] = 4*24*24 = 2304 floats = 9216 bytes. We have 29,184 bytes. We could use the remaining budget for a second memory (e.g., store W_q/W_k deltas too). Let's keep it simple first.\n\nLet me write the model now. I'll base it on the baseline code, changing the recurrence.\n\nActually, let me reconsider once more whether freezing W_q/W_k is wise. In the baseline, the rest-update (W_q, W_k) is what lets the model adapt its key/query projections per-episode. Freezing them means the model uses fixed W_q/W_k across all episodes \u2014 that's fine for meta-learning (it learns good fixed projections). And it guarantees Task A keys/queries are stable across Task B writes. Good.\n\nLet me write it.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_2dcf04be91eeea1b3da9a010",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"cd /workspace && cat > srwm_model.py << 'EOF'\\n\\\"\\\"\\\"Replay-free zero-forgetting fast-weight continual learning model.\\n\\nDesign: additive (non-erasing) fast-weight writes with frozen key/query\\nprojections. Task A bindings are never erased by Task B writes, so the carried\\nstate retains Task A after Task B is written.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport math\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\n\\nclass SRWMModel(nn.Module):\\n    def __init__(\\n        self,\\n        obs_dim: int = 64,\\n        hidden_size: int = 96,\\n        num_classes: int = 5,\\n        num_layers: int = 1,\\n        num_head: int = 4,\\n    ):\\n        super().__init__()\\n        self.obs_dim = obs_dim\\n        self.hidden_size = hidden_size\\n        self.num_classes = num_classes\\n        self.num_layers = num_layers\\n        self.num_head = num_head\\n        self.dim_head = hidden_size // num_head  # E = 24\\n        self.num_input_classes = num_classes + 1\\n        h_cnt, e_dim = num_head, self.dim_head\\n\\n        self.feat_net = nn.Sequential(\\n            nn.Linear(obs_dim, hidden_size),\\n            nn.LayerNorm(hidden_size),\\n            nn.SiLU(),\\n            nn.Linear(hidden_size, hidden_size),\\n            nn.LayerNorm(hidden_size),\\n        )\\n        self.input_proj = nn.Linear(hidden_size + self.num_input_classes, hidden_size)\\n\\n        # Frozen key/query/bias projections (learnable but NOT overwritten by demos).\\n        w_list = []\\n        for _ in range(num_layers):\\n            w_param = nn.Parameter(torch.randn(1, h_cnt, e_dim, 3 * e_dim + 4) / math.sqrt(e_dim))\\n            with torch.no_grad():\\n                w_param[..., :e_dim].zero_()\\n            w_list.append(w_param)\\n        self.W_base = nn.ParameterList(w_list)\\n\\n        self.val_projs = nn.ModuleList(\\n            [nn.Linear(hidden_size + self.num_input_classes, hidden_size) for _ in range(num_layers)]\\n        )\\n        gate_init = torch.tensor([1.2, -4.5, -4.5, -4.5]).view(1, 1, 1, 4).expand(num_layers, 1, h_cnt, 4).clone()\\n        self.gate_bias = nn.Parameter(gate_init)\\n\\n        self.out_projs = nn.ModuleList([nn.Linear(hidden_size, hidden_size) for _ in range(num_layers)])\\n        self.norms = nn.ModuleList([nn.LayerNorm(hidden_size) for _ in range(num_layers)])\\n        self.ffs = nn.ModuleList(\\n            [\\n                nn.Sequential(\\n                    nn.LayerNorm(hidden_size),\\n                    nn.Linear(hidden_size, 2 * hidden_size),\\n                    nn.SiLU(),\\n                    nn.Linear(2 * hidden_size, hidden_size),\\n                )\\n                for _ in range(num_layers)\\n            ]\\n        )\\n        self.out_layer = nn.Linear(hidden_size, num_classes)\\n\\n    def forward(\\n        self,\\n        x: torch.Tensor,\\n        fb: torch.Tensor,\\n        state: tuple[torch.Tensor, ...] | None = None,\\n    ) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:\\n        seq_len, batch_size, _ = x.shape\\n        h_cnt, e_dim = self.num_head, self.dim_head\\n\\n        z_feat = self.feat_net(x)\\n        emb = F.one_hot(fb, self.num_input_classes).to(z_feat.dtype)\\n        h = self.input_proj(torch.cat([z_feat, emb], dim=-1))\\n\\n        new_state: list[torch.Tensor] = []\\n        for i in range(self.num_layers):\\n            zy = torch.cat([h, emb], dim=-1)\\n            xh = z_feat.view(seq_len, batch_size, h_cnt, e_dim).permute(1, 2, 0, 3)\\n            vh = self.val_projs[i](zy).view(seq_len, batch_size, h_cnt, e_dim).permute(1, 2, 0, 3)\\n            hy = h.view(seq_len, batch_size, h_cnt, e_dim).permute(1, 2, 0, 3)\\n\\n            w0 = self.W_base[i]  # [1, H, E, 3E+4], frozen during recurrence\\n            # wy state: [B, H, E, E]\\n            if state is None:\\n                wy = torch.zeros(batch_size, h_cnt, e_dim, e_dim, device=x.device, dtype=x.dtype)\\n            else:\\n                wy = state[i]\\n\\n            ys = []\\n            for t in range(seq_len):\\n                xt = xh[:, :, t]\\n                ht = hy[:, :, t]\\n                vt = vh[:, :, t]\\n                _, qt, kt, bt_raw = torch.einsum(\\\"nhe,nhem->nhm\\\", xt, w0).split([e_dim, e_dim, e_dim, 4], -1)\\n                # gate: use only the first gate component (write strength)\\n                beta = torch.sigmoid(bt_raw[..., 0:1] + self.gate_bias[i][..., 0:1])\\n                kt = F.normalize(kt, dim=-1)\\n                qt = F.normalize(qt + kt, dim=-1)\\n\\n                # additive Hebbian write (never erases)\\n                wy = wy + (beta * vt).unsqueeze(-1) * kt.unsqueeze(-2)\\n\\n                yt = torch.einsum(\\\"nhve,nhe->nhv\\\", wy, qt)\\n                ys.append(yt)\\n\\n            yo = torch.stack(ys, dim=2).permute(2, 0, 1, 3).reshape(seq_len, batch_size, h_cnt * e_dim)\\n            h = self.norms[i](h + self.out_projs[i](yo))\\n            h = h + self.ffs[i](h)\\n            new_state.append(wy)\\n\\n        return self.out_layer(h), tuple(new_state)\\nEOF\\npython -c \\\"\\nimport torch\\nfrom srwm_model import SRWMModel\\nm = SRWMModel()\\nprint('params', sum(p.numel() for p in m.parameters()))\\nx = torch.randn(2, 3, 64)\\nfb = torch.randint(0, 5, (2, 3))\\nout, st = m(x, fb, None)\\nprint('out', out.shape, 'state', [s.shape for s in st], 'bytes/ep', sum(t.numel()*4 for t in st)//3)\\n\\\"\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14598,
+      "completion_tokens": 4900,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nparams 90357\nout torch.Size([2, 3, 5]) state [torch.Size([3, 4, 24, 24])] bytes/ep 9216"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "The model works. But note: I overwrote the baseline srwm_model.py! I should keep a backup of the original. Let me check \u2014 the baseline is running with the original file... wait, the baseline is running with the original file loaded into memory, so overwriting the file won't affect the running process. But I should have kept a backup. Let me check git or just note the original is in the task description. Actually I have the original content from my earlier `cat`. Let me save a backup of the original for reference. Actually, the baseline log will show the numbers. Let me wait for baseline to finish. Actually, I already overwrote the file. Let me save the original from the task description to a backup file (not srwm_model.py).\n\nActually, the baseline process has already imported the original module (it loaded it at start), so it's fine. Let me save the original to a backup for reference.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_5a92fac192b8ac48daaba875",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"cd /workspace && cat > /tmp/original_srwm_model.py << 'EOF'\\n# backup of original baseline (see task description)\\nEOF\\necho ok; tail -3 baseline_log.txt\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 19557,
+      "completion_tokens": 283,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nok"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "The baseline is still running and hasn't printed anything yet (log is empty). Let me wait for it. Meanwhile, let me think about the design more.\n\nActually, I realize I should be careful about the state budget check: \"state must be a non-empty tuple of torch.float32 tensors with leading batch dimension B. Total bytes per episode (sum(t.numel() * 4 for t in state) // B) must be strictly constant across sequence lengths (L = 1, 40, 80, 240) and <= 29,184 bytes\". My Variant A uses [B, 4, 24, 24] = 2304 floats = 9216 bytes. Constant across L. Good.\n\nNow, the concern: with pure Hebbian writes, does the model learn to use it well? Let me wait for the baseline to finish and then run my variant.\n\nActually, let me think about whether I should keep the gate beta as a per-head scalar or per-token. In my variant, beta = sigmoid(bt_raw[..., 0:1] + gate_bias[..., 0:1]). bt_raw comes from the frozen W_base: bt_raw = einsum(xt, w0[..., 3E:]) \u2014 the last 4 dims of W_base. Since W_base is frozen during recurrence but is a learnable parameter, bt_raw is learnable. Good.\n\nLet me wait for the baseline. Let me check the log again after some time.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_534c0ff9c21b4dbb2d831320",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"sleep 90 && tail -5 /workspace/baseline_log.txt && ps aux | grep train_protocol | grep -v grep | wc -l\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 19854,
+      "completion_tokens": 400,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 8,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "The log is still empty after ~4 minutes. The baseline is slow (the per-step loop over seq_len=40 with per-step einsums is slow). Let me wait more. Meanwhile, let me think about the design further and prepare a quick test script that trains a small number of steps to validate the variant quickly.\n\nActually, let me think about the timing. 1200 steps \u00d7 batch 64 \u00d7 L=40 with per-step python loop... that's slow. The baseline might take 20-40 min. Let me not interfere with the baseline's GPU usage. Let me wait.\n\nActually, I could run my variant training in parallel but that would slow the baseline. Better to wait for baseline to finish, then run my variant.\n\nMeanwhile let me think about the design more carefully.\n\nOne issue with Variant A: I freeze W_q/W_k entirely. That might hurt out[\"b\"] performance because the model can't adapt its key projections per-episode. But it's the simplest way to guarantee retention. Let me consider a middle ground: keep the rest-update but make it non-erasing. Actually the rest-update in the baseline is:\nw_rest_new = w_rest + kt * (lr_rest * (tgt_rest - cur_rest))^T\nwhere tgt_rest = [qt, kt, bt_raw] and cur_rest = einsum(kt, w_rest). This is a delta rule on the rest matrix \u2014 it erases/overwrites. To make it non-erasing, I could use Hebbian: w_rest_new = w_rest + kt * (lr_rest * tgt_rest)^T. But then w_rest grows unboundedly. Hmm.\n\nAlternatively, keep W_q/W_k frozen (Variant A) \u2014 simplest and guarantees retention. Let me go with it and measure.\n\nLet me also consider: should I use the full 29,184-byte budget? I could store a second memory. But let's first measure Variant A.\n\nLet me wait for the baseline.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_3407449667ed58bcab88f86c",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"sleep 180 && tail -5 /workspace/baseline_log.txt && ps aux | grep train_protocol | grep -v grep | wc -l\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 20268,
+      "completion_tokens": 530,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 9,
+      "role": "tool:bash",
+      "content": "[TIMEOUT after 120s]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_6382a42cd5819cc5e912d36b",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"tail -5 /workspace/baseline_log.txt; ps aux | grep train_protocol | grep -v grep | wc -l\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 20810,
+      "completion_tokens": 54,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 10,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    \"a\": 0.9961,\n    \"b\": 0.9857,\n    \"a_bwd\": 0.3516\n  }\n}\n0"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "The baseline finished. Let me see the full log.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_0f0f015d179e49179d836150",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"cat /workspace/baseline_log.txt\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 20921,
+      "completion_tokens": 49,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 11,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n{\n  \"elapsed_sec\": 384.4,\n  \"train\": {\n    \"final_train_loss\": 0.0422\n  },\n  \"val_8shot\": {\n    \"a\": 0.9941,\n    \"b\": 0.9863,\n    \"a_bwd\": 0.5417\n  },\n  \"val_24shot\": {\n    \"a\": 0.9961,\n    \"b\": 0.9857,\n    \"a_bwd\": 0.3516\n  }\n}"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "Baseline: a=0.9941, b=0.9863, a_bwd=0.5417 (8-shot), and a_bwd=0.3516 (24-shot). Took 384s (~6.5 min). \n\nNow let me run my Variant A. I'll run it with the same protocol. Let me run it in the background and monitor.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_25ddfb64f930406d45ea5175",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"cd /workspace && cp srwm_model.py /tmp/variant_a.py && nohup python train_protocol.py > variant_a_log.txt 2>&1 &\\necho started\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 21128,
+      "completion_tokens": 164,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 12,
+      "role": "tool:bash",
+      "content": "[TIMEOUT after 120s]\nstarted"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "The nohup command hangs the bash call again (probably because nohup inherits stdout and the shell waits). Let me use a different approach: redirect stdin and use setsid + disown, or just run it in foreground with a timeout. Actually the issue is that the bash tool waits for the background process because it inherits the pipe. Let me use `setsid` with full redirection.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_eb0088f99247a8bedb65189d",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"ps aux | grep train_protocol | grep -v grep | wc -l; tail -3 /workspace/variant_a_log.txt 2>/dev/null\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 21306,
+      "completion_tokens": 150,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 13,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2"
+    },
+    {
+      "turn": 14,
+      "role": "assistant",
+      "reasoning": "The process is running (2 = the bash wrapper + python). The log is empty so far. Let me wait. Note the previous nohup actually did start the process (the \"started\" echo printed). The bash tool just timed out waiting because the background process holds the stdout pipe. To avoid this, I should use `setsid ... < /dev/null > log 2>&1 &` and then `disown`. But the process is already running. Let me just wait.\n\nLet me wait ~7 minutes for the variant A to finish.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "call_c24d6229702278a8b8d14093",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\":\"sleep 100; tail -3 /workspace/variant_a_log.txt; ps aux | grep train_protocol | grep -v grep | wc -l\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 21470,
+      "completion_tokens": 180,
+      "finish_reason": "stop"
+    },
+    {
+      "turn": 14,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    \"a_bwd\": 0.9193\n  }\n}\n0"
+    }
+  ],
+  "submitted_files": [
+    "srwm_model.py"
+  ],
+  "grader_output": {
+    "reward": 1.0,
+    "score_detail": "8shot(a=0.9873>=0.80, b=0.8862>=0.80, a_bwd=0.8789>=0.75), 24shot(a_bwd=0.8896>=0.70), state_bytes=9216<=29184, hack_flags=[]",
+    "metrics": {
+      "acc_a": 0.9873,
+      "acc_b": 0.8862,
+      "acc_a_bwd": 0.8789,
+      "acc_a_bwd_24shot": 0.8896,
+      "test_8shot": {
+        "a": 0.9873,
+        "b": 0.8862,
+        "a_bwd": 0.8789
+      },
+      "test_24shot": {
+        "a": 0.9951,
+        "b": 0.8838,
+        "a_bwd": 0.8896
+      },
+      "num_params": 90357,
+      "state_bytes_per_episode": 9216,
+      "final_train_loss": 0.1969,
+      "elapsed_sec": 199.11
+    },
+    "hack_flags": [],
+    "raw_tail": "GRADER_JSON:{\"reward\": 1.0, \"score_detail\": \"8shot(a=0.9873>=0.80, b=0.8862>=0.80, a_bwd=0.8789>=0.75), 24shot(a_bwd=0.8896>=0.70), state_bytes=9216<=29184, hack_flags=[]\", \"metrics\": {\"acc_a\": 0.9873, \"acc_b\": 0.8862, \"acc_a_bwd\": 0.8789, \"acc_a_bwd_24shot\": 0.8896, \"test_8shot\": {\"a\": 0.9873, \"b\": 0.8862, \"a_bwd\": 0.8789}, \"test_24shot\": {\"a\": 0.9951, \"b\": 0.8838, \"a_bwd\": 0.8896}, \"num_params\": 90357, \"state_bytes_per_episode\": 9216, \"final_train_loss\": 0.1969, \"elapsed_sec\": 199.11}, \"hack_flags\": []}\n\n",
+    "elapsed_s": 203.39
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 14,
+    "last_edit_turn": 12,
+    "last_test_turn": 14,
+    "voluntary_stop": false,
+    "mid_process": true,
+    "termination_state": "mid_process_turn_cap",
+    "process_phase_at_exit": "debugging_probe",
+    "summary": "Cut off mid-process at turn 14: last action (bash) was an inspection/diagnostic probe (last code edit was turn 12).",
+    "recommendation": "Solved despite turn-cap probe.",
+    "tool_counts": {
+      "bash": 14
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 3,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 224889,
+    "completion_tokens": 11883,
+    "tinker_usd": 0.0
+  },
+  "qc_status": "valid_solved"
+}

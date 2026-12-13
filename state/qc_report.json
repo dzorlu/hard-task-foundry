@@ -1,0 +1,151 @@
+{
+  "active_suite_count": 28,
+  "archived_seed_count": 8,
+  "active_tasks": [
+    "acl-samedomain-forgetting-v1",
+    "autorl-counterfactual-sup-v0",
+    "baby-inkling-surgery-distill-v0",
+    "cl-hybrid-poison-gate-v0",
+    "cl-online-feedback-plasticity-v0",
+    "cl-symbolic-world-drift-v0",
+    "compressed-pbvf-v0",
+    "deltattt-triton-bwd-v1",
+    "fastweight-overload-sync-v1",
+    "fsdp-offload-shard-sync-v0",
+    "glimmer-self-edit-loop-v0",
+    "inkling-hs-settled-cache-v0",
+    "inkling2-cp-tp-fsdp2-v1",
+    "inkling2-packed-ops-v0",
+    "inkling2-varloop-delta-v0",
+    "looped-halting-pareto-v0",
+    "looped-hc-arch-v0",
+    "mdlarc-hs-mtp-cache-v0",
+    "miniarc-d4-mdl-squeeze-v0",
+    "patronus-stateful-verifier-v0",
+    "routed-moe-lora-bwd-v1",
+    "score-centering-tim-v0",
+    "srwm-cuda-grad-v0",
+    "swarm-discovery-credit-v0",
+    "tito-multiturn-align-v0",
+    "triton-ssa-deltanet-v0",
+    "verl-async-agent-loop-v0",
+    "weight-edit-midlayer-ttt-v1"
+  ],
+  "archived_seeds": {
+    "deltattt-chunkwise-kernel-v0": "deltattt-triton-bwd-v1",
+    "routed-moe-lora-kernel-v0": "routed-moe-lora-bwd-v1",
+    "inkling2-tp-fsdp2-shard-v0": "inkling2-cp-tp-fsdp2-v1",
+    "weight-edit-rank1-ttt-v0": "weight-edit-midlayer-ttt-v1",
+    "acl-zero-forgetting-v0": "acl-samedomain-forgetting-v1",
+    "fastweight-trojan-v0": "fastweight-overload-sync-v1",
+    "looped-hc-speed-v0": "mdlarc-hs-mtp-cache-v0",
+    "inkling-hs-surgery-miles-v0": "baby-inkling-surgery-distill-v0"
+  },
+  "prompt_linter_issues": {},
+  "valid_active_trajectories": 43,
+  "newly_quarantined_count": 0,
+  "total_quarantined_on_disk": 90,
+  "quarantine_reasons": {},
+  "valid_runs_per_active_task": {
+    "acl-samedomain-forgetting-v1": 2,
+    "autorl-counterfactual-sup-v0": 3,
+    "baby-inkling-surgery-distill-v0": 3,
+    "cl-hybrid-poison-gate-v0": 3,
+    "cl-online-feedback-plasticity-v0": 3,
+    "cl-symbolic-world-drift-v0": 0,
+    "compressed-pbvf-v0": 2,
+    "deltattt-triton-bwd-v1": 1,
+    "fastweight-overload-sync-v1": 0,
+    "fsdp-offload-shard-sync-v0": 2,
+    "glimmer-self-edit-loop-v0": 0,
+    "inkling-hs-settled-cache-v0": 3,
+    "inkling2-cp-tp-fsdp2-v1": 2,
+    "inkling2-packed-ops-v0": 0,
+    "inkling2-varloop-delta-v0": 3,
+    "looped-halting-pareto-v0": 1,
+    "looped-hc-arch-v0": 0,
+    "mdlarc-hs-mtp-cache-v0": 4,
+    "miniarc-d4-mdl-squeeze-v0": 3,
+    "patronus-stateful-verifier-v0": 0,
+    "routed-moe-lora-bwd-v1": 0,
+    "score-centering-tim-v0": 3,
+    "srwm-cuda-grad-v0": 0,
+    "swarm-discovery-credit-v0": 3,
+    "tito-multiturn-align-v0": 1,
+    "triton-ssa-deltanet-v0": 0,
+    "verl-async-agent-loop-v0": 1,
+    "weight-edit-midlayer-ttt-v1": 0
+  },
+  "tasks_needing_backfill": [
+    {
+      "task_id": "cl-symbolic-world-drift-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "deltattt-triton-bwd-v1",
+      "current_valid_runs": 1,
+      "needed_for_2": 1
+    },
+    {
+      "task_id": "fastweight-overload-sync-v1",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "glimmer-self-edit-loop-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "inkling2-packed-ops-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "looped-halting-pareto-v0",
+      "current_valid_runs": 1,
+      "needed_for_2": 1
+    },
+    {
+      "task_id": "looped-hc-arch-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "patronus-stateful-verifier-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "routed-moe-lora-bwd-v1",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "srwm-cuda-grad-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "tito-multiturn-align-v0",
+      "current_valid_runs": 1,
+      "needed_for_2": 1
+    },
+    {
+      "task_id": "triton-ssa-deltanet-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "verl-async-agent-loop-v0",
+      "current_valid_runs": 1,
+      "needed_for_2": 1
+    },
+    {
+      "task_id": "weight-edit-midlayer-ttt-v1",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    }
+  ]
+}

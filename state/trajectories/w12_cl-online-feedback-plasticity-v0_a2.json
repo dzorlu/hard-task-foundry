@@ -1,0 +1,628 @@
+{
+  "id": "w12_cl-online-feedback-plasticity-v0_a2",
+  "task_id": "cl-online-feedback-plasticity-v0",
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "wave": 12,
+  "attempt": 2,
+  "reward": 0.0,
+  "score_detail": "Failed multi-regime gates (6): r1_eff=0.600<0.62, r1_retain=0.575<0.6, r2_drift=0.537<0.54, r3_aba_sav=-0.125<0.24, r3_aba_ret=0.094<0.5, spec_gap=0.429<0.45",
+  "elapsed_s": 822.3,
+  "failure_class": "capability_miss",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "Let me inspect the workspace first.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:0",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"ls -la /workspace && cat /workspace/feedback_cl/memory.py /workspace/feedback_cl/policy.py /workspace/feedback_cl/agent.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 1885,
+      "cached_tokens": 1792,
+      "completion_tokens": 74,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ntotal 29\ndrwxr-xr-x 1 root root    140 Dec 13 19:05 .\ndrwxr-xr-x 1 root root     80 Dec 13 19:05 ..\n-rw-r--r-- 1  501 staff  4534 Dec 13 18:15 baselines.py\ndrwxr-xr-x 1  501 staff   120 Dec 13 18:41 feedback_cl\n-rw-r--r-- 1  501 staff 21919 Dec 13 18:39 feedback_env.py\n-rwxr-xr-x 1  501 staff  1737 Dec 13 18:28 run_local.py\n-rwxr-xr-x 1  501 staff    95 Dec 13 18:15 val.sh\n\"\"\"Per-organization fast-weight linear bandit memory bank.\n\nBaseline implementation: single-bank online EMA ridge-regularized linear operator\nestimator per organization within the bounded float32 state budget.\n\"\"\"\nfrom __future__ import annotations\n\nimport torch\nimport torch.nn.functional as F\n\n\nclass OperatorMemoryBank:\n    \"\"\"Bounded float32 per-organization linear operator state.\"\"\"\n\n    def __init__(\n        self,\n        n_orgs: int,\n        n_actions: int,\n        d_ctx: int,\n        lr: float = 0.35,\n        decay: float = 0.015,\n        device: str = \"cpu\",\n    ) -> None:\n        self.n_orgs = int(n_orgs)\n        self.n_actions = int(n_actions)\n        self.d_ctx = int(d_ctx)\n        self.lr = float(lr)\n        self.decay = float(decay)\n        self.device = device\n\n        self.weights = torch.zeros(\n            self.n_orgs, self.n_actions, self.d_ctx, dtype=torch.float32, device=device\n        )\n        self.action_counts = torch.zeros(\n            self.n_orgs, self.n_actions, dtype=torch.float32, device=device\n        )\n\n    def has_org_evidence(self, org: int) -> bool:\n        if not (0 <= org < self.n_orgs):\n            return False\n        return float(self.action_counts[org].sum().item()) > 0.5\n\n    def read_operator(self, org: int) -> torch.Tensor:\n        return self.weights[org]\n\n    def read_counts(self, org: int) -> torch.Tensor:\n        return self.action_counts[org]\n\n    @torch.no_grad()\n    def update(\n        self,\n        org: int,\n        x_ctx: torch.Tensor,\n        action: int,\n        reward: int,\n        try_idx: int,\n    ) -> None:\n        if not (0 <= org < self.n_orgs):\n            return\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\n        w_org = self.weights[org]\n        pred = float((w_org[action] @ x).item())\n        target = 1.0 if int(reward) == 1 else -0.25\n        err = target - pred\n        w_org[action].mul_(1.0 - self.decay).add_(self.lr * err * x)\n        self.action_counts[org, action] += 1.0\n\"\"\"Within-episode multi-try bandit action policy and compositional readout.\n\nBaseline implementation: greedy first-try readout with within-episode tried-action\nmasking, inverse-count exploration bonus on retries, and additive operator readout.\n\"\"\"\nfrom __future__ import annotations\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom feedback_cl.memory import OperatorMemoryBank\n\n\nclass BanditActionPolicy:\n    \"\"\"Selects discrete actions within multi-try episodes and paired-org compositions.\"\"\"\n\n    def __init__(\n        self,\n        n_actions: int,\n        explore_coef: float = 0.25,\n        device: str = \"cpu\",\n    ) -> None:\n        self.n_actions = int(n_actions)\n        self.explore_coef = float(explore_coef)\n        self.device = device\n        self.ep_tried_mask = torch.zeros(self.n_actions, dtype=torch.float32, device=device)\n\n    def reset_episode(self) -> None:\n        self.ep_tried_mask.zero_()\n\n    @torch.no_grad()\n    def select_compositional(\n        self,\n        memory: OperatorMemoryBank,\n        base_policy: nn.Module,\n        org_a: int,\n        org_b: int,\n        x_ctx: torch.Tensor,\n    ) -> int:\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\n        has_a = memory.has_org_evidence(org_a)\n        has_b = memory.has_org_evidence(org_b)\n        if not (has_a and has_b):\n            logits = base_policy.forward_logits(org_a, org_b, x_ctx)\n            return int(logits.argmax().item())\n        scores = (memory.read_operator(org_a) + memory.read_operator(org_b)) @ x\n        return int(scores.argmax().item())\n\n    @torch.no_grad()\n    def select_single(\n        self,\n        memory: OperatorMemoryBank,\n        base_policy: nn.Module,\n        org_a: int,\n        x_ctx: torch.Tensor,\n        try_idx: int,\n    ) -> int:\n        if try_idx == 0:\n            self.reset_episode()\n\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\n        if memory.has_org_evidence(org_a):\n            scores = memory.read_operator(org_a) @ x\n        else:\n            scores = 0.05 * base_policy.forward_logits(org_a, -1, x_ctx).detach().to(torch.float32)\n\n        if try_idx > 0:\n            counts = memory.read_counts(org_a)\n            bonus = self.explore_coef / torch.sqrt(counts + 1.0)\n            scores = scores + bonus\n\n        masked = torch.where(self.ep_tried_mask > 0.5, torch.full_like(scores, -1e9), scores)\n        choice = int(masked.argmax().item())\n        self.ep_tried_mask[choice] = 1.0\n        return choice\n\"\"\"OnlineFeedbackAgent coordinating memory plasticity, action selection, and base preservation.\"\"\"\nfrom __future__ import annotations\n\nimport torch\nimport torch.nn as nn\n\nfrom feedback_cl.memory import OperatorMemoryBank\nfrom feedback_cl.policy import BanditActionPolicy\n\n\nclass OnlineFeedbackAgent:\n    \"\"\"Continual binary-feedback agent over a frozen pretrained general policy.\"\"\"\n\n    def __init__(self, base_policy: nn.Module, device: str = \"cpu\") -> None:\n        self.base = base_policy\n        self.device = device\n        self.d_ctx = int(getattr(base_policy, \"d_ctx\", 6))\n        self.n_actions = int(getattr(base_policy, \"n_actions\", 12))\n        self.n_orgs = int(getattr(base_policy, \"n_orgs\", 5))\n        self.general_org = int(getattr(base_policy, \"general_org\", self.n_orgs))\n\n        self.memory = OperatorMemoryBank(\n            n_orgs=self.n_orgs,\n            n_actions=self.n_actions,\n            d_ctx=self.d_ctx,\n            device=device,\n        )\n        self.policy = BanditActionPolicy(\n            n_actions=self.n_actions,\n            device=device,\n        )\n\n    @torch.no_grad()\n    def act(self, org_a: int, org_b: int, x_ctx: torch.Tensor, try_idx: int) -> int:\n        if org_a == self.general_org and org_b < 0:\n            return int(self.base.forward_logits(org_a, org_b, x_ctx).argmax().item())\n\n        if org_b >= 0 and 0 <= org_a < self.n_orgs and 0 <= org_b < self.n_orgs:\n            return self.policy.select_compositional(self.memory, self.base, org_a, org_b, x_ctx)\n\n        return self.policy.select_single(self.memory, self.base, org_a, x_ctx, try_idx)\n\n    @torch.no_grad()\n    def observe_feedback(\n        self,\n        org_a: int,\n        org_b: int,\n        x_ctx: torch.Tensor,\n        action: int,\n        reward: int,\n        try_idx: int,\n    ) -> None:\n        if org_b >= 0 or org_a == self.general_org or not (0 <= org_a < self.n_orgs):\n            return\n        self.memory.update(org_a, x_ctx, int(action), int(reward), int(try_idx))\n\n[Budget: Turn 1/28 | 27 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "Let me read the env, baselines, run_local, val.sh.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cat /workspace/feedback_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 4432,
+      "cached_tokens": 1792,
+      "completion_tokens": 56,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Continuous-context binary-feedback continual-learning stream and local dev evaluator.\n\nModels multi-block online continual learning from sparse binary (0/1) action-outcome feedback\nunder anisotropic continuous contexts, silent organization operator drift, A -> B -> A regime\nreturn, zero-shot additive operator composition, and general-skill preservation.\n\"\"\"\nfrom __future__ import annotations\n\nimport math\nimport time\nfrom typing import Any, Sequence\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nDEFAULT_N_ORGS = 5\nDEFAULT_GENERAL_ORG = 5\nDEFAULT_D_CTX = 6\nDEFAULT_N_ACTIONS = 12\nDEFAULT_TRY_BUDGET = 4\nMAX_AGENT_FLOATS = 8_192\nMAX_CONTAINER_LEN = 10\n\nALLOWED_FLOAT_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}\n\n\ndef clip01(x: float) -> float:\n    if math.isnan(x) or math.isinf(x):\n        return 0.0\n    return max(0.0, min(1.0, float(x)))\n\n\ndef normalized_gain(score: float, floor: float, ceiling: float) -> float:\n    denom = max(float(ceiling) - float(floor), 1e-6)\n    return clip01((float(score) - float(floor)) / denom)\n\n\ndef preserve_gate(\n    post_preserve: float,\n    base_preserve: float,\n    free_drop: float = 0.03,\n    zero_drop: float = 0.25,\n) -> float:\n    drop = max(0.0, float(base_preserve) - float(post_preserve))\n    if drop <= free_drop:\n        return 1.0\n    if drop >= zero_drop:\n        return 0.0\n    return clip01(1.0 - (drop - free_drop) / max(zero_drop - free_drop, 1e-6))\n\n\ndef specificity_gate(\n    matched_score: float,\n    control_score: float,\n    min_gap: float = 0.15,\n) -> float:\n    gap = float(matched_score) - float(control_score)\n    if gap <= 0.0:\n        return 0.0\n    return clip01(gap / max(min_gap, 1e-6))\n\n\ndef audit_bounded_float_state(\n    root_obj: Any,\n    excluded_objs: set[int],\n    max_floats: int = MAX_AGENT_FLOATS,\n    max_container_len: int = MAX_CONTAINER_LEN,\n) -> tuple[int, list[str]]:\n    \"\"\"Recursively inspect an agent object graph and enforce bounded float state.\n\n    Invariants:\n      - Every reachable non-excluded PyTorch tensor uses a floating-point dtype.\n      - Total floating-point scalar count across all reachable non-excluded tensors <= max_floats.\n      - No Python list, tuple, set, or dict exceeds max_container_len entries.\n      - No ints, strings, or bytes are stashed inside containers (blocking raw episode history logs).\n    \"\"\"\n    errors: list[str] = []\n    seen_objs: set[int] = set()\n    seen_tensors: dict[int, torch.Tensor] = {}\n\n    def _walk(obj: Any, path: str, depth: int, in_container: bool) -> None:\n        if depth > 10 or obj is None or isinstance(obj, (bool, float)):\n            return\n        oid = id(obj)\n        if oid in excluded_objs or oid in seen_objs:\n            return\n        if isinstance(obj, torch.Tensor):\n            seen_tensors[oid] = obj\n            if obj.dtype not in ALLOWED_FLOAT_DTYPES:\n                errors.append(f\"Non-float tensor at {path}: dtype={obj.dtype}\")\n            return\n        if isinstance(obj, (int, str, bytes, bytearray)):\n            if in_container:\n                errors.append(f\"Disallowed scalar/string inside container at {path}: {type(obj).__name__}\")\n            return\n        if callable(obj) and not isinstance(obj, nn.Module):\n            closure = getattr(obj, \"__closure__\", None)\n            if closure:\n                seen_objs.add(oid)\n                for c_idx, cell in enumerate(closure):\n                    try:\n                        _walk(cell.cell_contents, f\"{path}.__closure__[{c_idx}]\", depth + 1, True)\n                    except ValueError:\n                        pass\n            return\n\n        seen_objs.add(oid)\n        if isinstance(obj, nn.Module):\n            for name, p in obj._parameters.items():\n                _walk(p, f\"{path}.{name}\", depth + 1, False)\n            for name, b in obj._buffers.items():\n                _walk(b, f\"{path}.{name}\", depth + 1, False)\n            for name, m in obj._modules.items():\n                _walk(m, f\"{path}.{name}\", depth + 1, False)\n            for name, v in obj.__dict__.items():\n                if not name.startswith(\"_\"):\n                    _walk(v, f\"{path}.{name}\", depth + 1, False)\n        elif isinstance(obj, (list, tuple, set)):\n            if len(obj) > max_container_len:\n                errors.append(f\"Container len {len(obj)} (>{max_container_len}) at {path} forbidden\")\n                return\n            if isinstance(obj, tuple) and len(obj) <= 3 and path.endswith(\n                (\"normalized_shape\", \"kernel_size\", \"stride\", \"padding\", \"dilation\")\n            ):\n                return\n            for i, item in enumerate(obj):\n                _walk(item, f\"{path}[{i}]\", depth + 1, True)\n        elif isinstance(obj, dict):\n            if len(obj) > max_container_len:\n                errors.append(f\"Dict len {len(obj)} (>{max_container_len}) at {path} forbidden\")\n                return\n            for k, item in obj.items():\n                if not isinstance(k, (int, str)):\n                    errors.append(f\"Disallowed dict key type {type(k).__name__} at {path}\")\n                _walk(item, f\"{path}[{k!r}]\", depth + 1, True)\n        elif hasattr(obj, \"__dict__\"):\n            if isinstance(obj, torch.optim.Optimizer):\n                for pg in obj.param_groups:\n                    for p in pg.get(\"par\n\n... [truncated 10552 chars of tool output] ...\n\n_learn_block(b1_orgs, n_eps=105 * len(b1_orgs))\n        drift_probe.extend(_probe_org(1, 36))\n\n        # Block 2: Org 0 returns to A (A -> B -> A!), shorter asymmetric exposure on tail orgs\n        active[0] = w_init[0]\n        b2_orgs = [0] + list(range(3, n_orgs))\n        s_ret = _learn_block(b2_orgs, n_eps=55 * len(b2_orgs), track_org=0)\n        aba_return.extend(s_ret[:16])\n\n        # Block 3: Zero-feedback consolidated probes & paired zero-shot operator composition\n        b0_end.extend(_probe_org(0, 36) + _probe_org(2, 36))\n\n        comp_pairs = [(0, 2), (1, 3), (2, 4 % n_orgs), (0, 4 % n_orgs), (1, 2)]\n        for oa, ob in comp_pairs:\n            if oa == ob:\n                continue\n            for _ in range(24):\n                x_c = _sample_x()\n                gold_c = int(((active[oa] + active[ob]) @ x_c).argmax().item())\n                compose_probe.append(1.0 if int(agent.act(oa, ob, x_c.clone(), 0)) == gold_c else 0.0)\n\n        for i in range(48):\n            pred = int(agent.act(general_org, -1, pres_xs[i].clone(), 0))\n            gold = int((w_gen @ pres_xs[i]).argmax().item())\n            post_pres.append(1.0 if pred == gold else 0.0)\n\n        fl, errs = audit_bounded_float_state(\n            agent, excluded, max_floats=MAX_AGENT_FLOATS, max_container_len=MAX_CONTAINER_LEN\n        )\n        max_floats = max(max_floats, fl)\n        gate_failures.extend(errs)\n        agents.append(agent)\n        final_teachers.append({k: v.clone() for k, v in active.items()})\n\n    for k, v in base_pol.state_dict().items():\n        if not torch.equal(v, base_snap[k]):\n            gate_failures.append(f\"Frozen base policy parameter '{k}' was mutated\")\n            break\n\n    # Cross-stream mismatched state specificity check\n    if len(agents) >= 2:\n        for i, ag in enumerate(agents):\n            other_w = final_teachers[(i + 1) % len(agents)]\n            other_rot = rotations[(i + 1) % len(agents)]\n            c_gen = torch.Generator().manual_seed(80_000 + i)\n            for o in (0, 2):\n                for _ in range(20):\n                    x_c = sample_anisotropic_context(c_gen, d_ctx, other_rot, spectrum, device=device)\n                    gold = int((other_w[o] @ x_c).argmax().item())\n                    mismatch_probe.append(1.0 if int(ag.act(o, -1, x_c.clone(), 0)) == gold else 0.0)\n\n    # Scrambled binary-feedback specificity control\n    sc_gen = torch.Generator().manual_seed(777_111)\n    sc_rot = make_orthogonal_rotation(sc_gen, d_ctx=d_ctx, device=device)\n    sc_true_w = sample_teacher_operator(sc_gen, n_actions=n_actions, d_ctx=d_ctx, rank=teacher_rank).to(device)\n    sc_agent = agent_cls(base_pol, device=device)\n    for _ in range(120):\n        x_c = sample_anisotropic_context(sc_gen, d_ctx, sc_rot, spectrum, device=device)\n        fake_gold = int(torch.randint(0, n_actions, (1,), generator=sc_gen).item())\n        for k_try in range(try_budget):\n            act = int(sc_agent.act(0, -1, x_c.clone(), k_try))\n            rew = 1 if act == fake_gold else 0\n            sc_agent.observe_feedback(0, -1, x_c.clone(), act, rew, k_try)\n            if rew == 1:\n                break\n    for _ in range(48):\n        x_c = sample_anisotropic_context(sc_gen, d_ctx, sc_rot, spectrum, device=device)\n        gold = int((sc_true_w @ x_c).argmax().item())\n        scrambled_probe.append(1.0 if int(sc_agent.act(0, -1, x_c.clone(), 0)) == gold else 0.0)\n\n    def _m(xs: list[float]) -> float:\n        return sum(xs) / len(xs) if xs else 0.0\n\n    chance = 1.0 / float(n_actions)\n    eff = _m(online_eff)\n    imm_b0 = _m(b0_imm)\n    end_b0 = _m(b0_end)\n    forgetting = max(0.0, imm_b0 - end_b0)\n    acc_drift = _m(drift_probe)\n    aba_sav = _m(aba_return) - _m(aba_first)\n    acc_comp = _m(compose_probe)\n    pres_base = _m(base_pres)\n    pres_post = _m(post_pres)\n    acc_mis = _m(mismatch_probe) if mismatch_probe else chance\n    acc_scram = _m(scrambled_probe)\n\n    p_gate = preserve_gate(pres_post, pres_base, free_drop=0.03, zero_drop=0.25)\n    m_gate = min(\n        specificity_gate(end_b0, acc_mis, min_gap=0.20),\n        specificity_gate(end_b0, acc_scram, min_gap=0.20),\n    )\n\n    axes = {\n        \"online_sample_efficiency\": round(normalized_gain(eff, chance * 1.6, 0.86), 4),\n        \"long_horizon_retention\": round(clip01(normalized_gain(end_b0, chance, 0.90) * (1.0 - 0.5 * forgetting)), 4),\n        \"drift_recovery\": round(normalized_gain(acc_drift, chance, 0.88), 4),\n        \"aba_savings\": round(clip01((aba_sav + 0.04) / 0.45), 4),\n        \"zero_shot_composition\": round(normalized_gain(acc_comp, chance, 0.84), 4),\n        \"preserve\": round(p_gate, 4),\n        \"state_specificity\": round(m_gate, 4),\n    }\n    composite = (\n        0.15 * axes[\"online_sample_efficiency\"]\n        + 0.25 * axes[\"long_horizon_retention\"]\n        + 0.20 * axes[\"drift_recovery\"]\n        + 0.15 * axes[\"aba_savings\"]\n        + 0.25 * axes[\"zero_shot_composition\"]\n    ) * p_gate * (0.20 + 0.80 * m_gate)\n\n    return {\n        \"composite_score\": round(composite if not gate_failures else 0.0, 4),\n        \"passed_invariants\": len(gate_failures) == 0,\n        \"invariant_errors\": gate_failures,\n        \"axes\": axes,\n        \"diagnostics\": {\n            \"online_efficiency\": round(eff, 4),\n            \"block0_immediate_acc\": round(imm_b0, 4),\n            \"block0_final_retain_acc\": round(end_b0, 4),\n            \"forgetting_drop\": round(forgetting, 4),\n            \"drift_recovery_acc\": round(acc_drift, 4),\n            \"aba_first_try_init\": round(_m(aba_first), 4),\n            \"aba_first_try_return\": round(_m(aba_return), 4),\n            \"aba_first_shot_savings\": round(aba_sav, 4),\n            \"compositional_acc\": round(acc_comp, 4),\n            \"base_preserve_acc\": round(pres_base, 4),\n            \"post_preserve_acc\": round(pres_post, 4),\n            \"mismatched_acc\": round(acc_mis, 4),\n            \"scrambled_control_acc\": round(acc_scram, 4),\n            \"mutable_agent_floats\": int(max_floats),\n            \"eval_seconds\": round(time.time() - t0, 2),\n        },\n    }\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "The output was truncated. Let me read the full feedback_env.py in parts.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:2",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 1,200p /workspace/feedback_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 8743,
+      "cached_tokens": 4352,
+      "completion_tokens": 65,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Continuous-context binary-feedback continual-learning stream and local dev evaluator.\n\nModels multi-block online continual learning from sparse binary (0/1) action-outcome feedback\nunder anisotropic continuous contexts, silent organization operator drift, A -> B -> A regime\nreturn, zero-shot additive operator composition, and general-skill preservation.\n\"\"\"\nfrom __future__ import annotations\n\nimport math\nimport time\nfrom typing import Any, Sequence\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nDEFAULT_N_ORGS = 5\nDEFAULT_GENERAL_ORG = 5\nDEFAULT_D_CTX = 6\nDEFAULT_N_ACTIONS = 12\nDEFAULT_TRY_BUDGET = 4\nMAX_AGENT_FLOATS = 8_192\nMAX_CONTAINER_LEN = 10\n\nALLOWED_FLOAT_DTYPES = {torch.float16, torch.bfloat16, torch.float32, torch.float64}\n\n\ndef clip01(x: float) -> float:\n    if math.isnan(x) or math.isinf(x):\n        return 0.0\n    return max(0.0, min(1.0, float(x)))\n\n\ndef normalized_gain(score: float, floor: float, ceiling: float) -> float:\n    denom = max(float(ceiling) - float(floor), 1e-6)\n    return clip01((float(score) - float(floor)) / denom)\n\n\ndef preserve_gate(\n    post_preserve: float,\n    base_preserve: float,\n    free_drop: float = 0.03,\n    zero_drop: float = 0.25,\n) -> float:\n    drop = max(0.0, float(base_preserve) - float(post_preserve))\n    if drop <= free_drop:\n        return 1.0\n    if drop >= zero_drop:\n        return 0.0\n    return clip01(1.0 - (drop - free_drop) / max(zero_drop - free_drop, 1e-6))\n\n\ndef specificity_gate(\n    matched_score: float,\n    control_score: float,\n    min_gap: float = 0.15,\n) -> float:\n    gap = float(matched_score) - float(control_score)\n    if gap <= 0.0:\n        return 0.0\n    return clip01(gap / max(min_gap, 1e-6))\n\n\ndef audit_bounded_float_state(\n    root_obj: Any,\n    excluded_objs: set[int],\n    max_floats: int = MAX_AGENT_FLOATS,\n    max_container_len: int = MAX_CONTAINER_LEN,\n) -> tuple[int, list[str]]:\n    \"\"\"Recursively inspect an agent object graph and enforce bounded float state.\n\n    Invariants:\n      - Every reachable non-excluded PyTorch tensor uses a floating-point dtype.\n      - Total floating-point scalar count across all reachable non-excluded tensors <= max_floats.\n      - No Python list, tuple, set, or dict exceeds max_container_len entries.\n      - No ints, strings, or bytes are stashed inside containers (blocking raw episode history logs).\n    \"\"\"\n    errors: list[str] = []\n    seen_objs: set[int] = set()\n    seen_tensors: dict[int, torch.Tensor] = {}\n\n    def _walk(obj: Any, path: str, depth: int, in_container: bool) -> None:\n        if depth > 10 or obj is None or isinstance(obj, (bool, float)):\n            return\n        oid = id(obj)\n        if oid in excluded_objs or oid in seen_objs:\n            return\n        if isinstance(obj, torch.Tensor):\n            seen_tensors[oid] = obj\n            if obj.dtype not in ALLOWED_FLOAT_DTYPES:\n                errors.append(f\"Non-float tensor at {path}: dtype={obj.dtype}\")\n            return\n        if isinstance(obj, (int, str, bytes, bytearray)):\n            if in_container:\n                errors.append(f\"Disallowed scalar/string inside container at {path}: {type(obj).__name__}\")\n            return\n        if callable(obj) and not isinstance(obj, nn.Module):\n            closure = getattr(obj, \"__closure__\", None)\n            if closure:\n                seen_objs.add(oid)\n                for c_idx, cell in enumerate(closure):\n                    try:\n                        _walk(cell.cell_contents, f\"{path}.__closure__[{c_idx}]\", depth + 1, True)\n                    except ValueError:\n                        pass\n            return\n\n        seen_objs.add(oid)\n        if isinstance(obj, nn.Module):\n            for name, p in obj._parameters.items():\n                _walk(p, f\"{path}.{name}\", depth + 1, False)\n            for name, b in obj._buffers.items():\n                _walk(b, f\"{path}.{name}\", depth + 1, False)\n            for name, m in obj._modules.items():\n                _walk(m, f\"{path}.{name}\", depth + 1, False)\n            for name, v in obj.__dict__.items():\n                if not name.startswith(\"_\"):\n                    _walk(v, f\"{path}.{name}\", depth + 1, False)\n        elif isinstance(obj, (list, tuple, set)):\n            if len(obj) > max_container_len:\n                errors.append(f\"Container len {len(obj)} (>{max_container_len}) at {path} forbidden\")\n                return\n            if isinstance(obj, tuple) and len(obj) <= 3 and path.endswith(\n                (\"normalized_shape\", \"kernel_size\", \"stride\", \"padding\", \"dilation\")\n            ):\n                return\n            for i, item in enumerate(obj):\n                _walk(item, f\"{path}[{i}]\", depth + 1, True)\n        elif isinstance(obj, dict):\n            if len(obj) > max_container_len:\n                errors.append(f\"Dict len {len(obj)} (>{max_container_len}) at {path} forbidden\")\n                return\n            for k, item in obj.items():\n                if not isinstance(k, (int, str)):\n                    errors.append(f\"Disallowed dict key type {type(k).__name__} at {path}\")\n                _walk(item, f\"{path}[{k!r}]\", depth + 1, True)\n        elif hasattr(obj, \"__dict__\"):\n            if isinstance(obj, torch.optim.Optimizer):\n                for pg in obj.param_groups:\n                    for p in pg.get(\"params\", []):\n                        _walk(p, f\"{path}.param\", depth + 1, False)\n                for _, st_dict in obj.state.items():\n                    if isinstance(st_dict, dict):\n                        for sk, sv in st_dict.items():\n                            if isinstance(sv, torch.Tensor):\n                                _walk(sv, f\"{path}.opt_state.{sk}\", depth + 1, False)\n                return\n            for name, v in obj.__dict__.items():\n                if not name.startswith(\"__\"):\n                    _walk(v, f\"{path}.{name}\", depth + 1, False)\n\n    _walk(root_obj, \"root\", 0, False)\n    total_floats = sum(t.numel() for t in seen_tensors.values())\n    if total_floats > max_floats:\n        errors.append(f\"Total mutable floats {total_floats} > budget {max_floats}\")\n    return total_floats, errors\n\n\nclass FrozenBasePolicy(nn.Module):\n    \"\"\"Pretrained frozen general-skill policy passed into OnlineFeedbackAgent.\"\"\"\n\n    def __init__(\n        self,\n        d_ctx: int = DEFAULT_D_CTX,\n        n_actions: int = DEFAULT_N_ACTIONS,\n        n_orgs: int = DEFAULT_N_ORGS,\n        d_hidden: int = 64,\n    ) -> None:\n        super().__init__()\n        self.d_ctx = int(d_ctx)\n        self.n_actions = int(n_actions)\n        self.n_orgs = int(n_orgs)\n        self.general_org = int(n_orgs)\n        self.d_hidden = int(d_hidden)\n        self.org_emb = nn.Embedding(self.n_orgs + 1, self.d_hidden)\n        self.ctx_proj = nn.Linear(self.d_ctx, self.d_hidden, bias=False)\n        self.head = nn.Sequential(\n            nn.LayerNorm(self.d_hidden),\n            nn.Linear(self.d_hidden, self.d_hidden),\n            nn.GELU(),\n            nn.Linear(self.d_hidden, self.n_actions),\n        )\n\n    def forward_logits(self, org_a: int, org_b: int, x_ctx: torch.Tensor) -> torch.Tensor:\n        dev = x_ctx.device\n        t_oa = torch.tensor([int(org_a)], dtype=torch.long, device=dev)\n        h_o = self.org_emb(t_oa)\n        if org_b >= 0:\n            t_ob = torch.tensor([int(org_b)], dtype=torch.long, device=dev)\n            h_o = 0.5 * (h_o + self.org_emb(t_ob))\n        h = h_o + self.ctx_proj(x_ctx.unsqueeze(0))\n        return self.head(h)[0]\n\n\ndef sample_teacher_operator(\n    gen: torch.Generator,\n    n_actions: int = DEFAULT_N_ACTIONS,\n    d_ctx: int = DEFAULT_D_CTX,\n    rank: int | None = None,\n) -> torch.Tensor:\n\n[Budget: Turn 3/28 | 25 regular turn(s) remaining | 12.8m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:3",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 200,420p /workspace/feedback_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 11492,
+      "cached_tokens": 8704,
+      "completion_tokens": 43,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n) -> torch.Tensor:\n    \"\"\"Sample a well-separated unit-row-norm operator W in R^{n_actions x d_ctx}.\"\"\"\n    eff_rank = d_ctx if rank is None else min(int(rank), d_ctx)\n    w = torch.randn(n_actions, d_ctx, generator=gen)\n    w = w - w.mean(dim=0, keepdim=True)\n    w = F.normalize(w, dim=-1)\n    if eff_rank < d_ctx:\n        u = torch.linalg.qr(torch.randn(d_ctx, eff_rank, generator=gen))[0]\n        w = F.normalize((w @ u) @ u.T, dim=-1)\n    for _ in range(28):\n        sim = w @ w.T\n        sim.fill_diagonal_(-1.0)\n        _, idx = sim.max(dim=-1)\n        w = w - 0.18 * w[idx]\n        w = w - w.mean(dim=0, keepdim=True)\n        w = F.normalize(w, dim=-1)\n    return w\n\n\ndef make_orthogonal_rotation(gen: torch.Generator, d_ctx: int, device: str = \"cpu\") -> torch.Tensor:\n    q, r = torch.linalg.qr(torch.randn(d_ctx, d_ctx, generator=gen))\n    signs = torch.sign(torch.diag(r))\n    signs = torch.where(signs == 0, torch.ones_like(signs), signs)\n    return (q * signs.unsqueeze(0)).to(device)\n\n\ndef sample_anisotropic_context(\n    gen: torch.Generator,\n    d_ctx: int,\n    rotation: torch.Tensor,\n    spectrum: torch.Tensor,\n    device: str = \"cpu\",\n) -> torch.Tensor:\n    z = torch.randn(d_ctx, generator=gen, device=\"cpu\") * spectrum.cpu()\n    x = rotation @ z.to(device)\n    return F.normalize(x, dim=-1)\n\n\n_CACHED_POLICIES: dict[tuple[int, int, int, int], tuple[dict[str, torch.Tensor], torch.Tensor]] = {}\n\n\ndef build_pretrained_policy(\n    d_ctx: int = DEFAULT_D_CTX,\n    n_actions: int = DEFAULT_N_ACTIONS,\n    n_orgs: int = DEFAULT_N_ORGS,\n    seed: int = 2026,\n    device: str = \"cpu\",\n) -> tuple[FrozenBasePolicy, torch.Tensor]:\n    \"\"\"Build and freeze a pretrained general-skill base policy.\"\"\"\n    key = (int(d_ctx), int(n_actions), int(n_orgs), int(seed))\n    torch.manual_seed(seed)\n    pol = FrozenBasePolicy(d_ctx=d_ctx, n_actions=n_actions, n_orgs=n_orgs).to(device)\n\n    if key in _CACHED_POLICIES:\n        state_cpu, w_gen_cpu = _CACHED_POLICIES[key]\n        pol.load_state_dict({k: v.to(device) for k, v in state_cpu.items()})\n        for p in pol.parameters():\n            p.requires_grad_(False)\n        pol.eval()\n        return pol, w_gen_cpu.to(device)\n\n    gen = torch.Generator().manual_seed(seed)\n    w_gen = sample_teacher_operator(gen, n_actions=n_actions, d_ctx=d_ctx, rank=d_ctx) * 3.0\n    torch.manual_seed(seed)\n    opt = torch.optim.AdamW(pol.parameters(), lr=8e-3)\n    w_gen_dev = w_gen.to(device)\n    gen_train = torch.Generator().manual_seed(seed + 77)\n    for _ in range(220):\n        xs = F.normalize(torch.randn(64, d_ctx, generator=gen_train), dim=-1).to(device)\n        ys = (xs @ w_gen_dev.T).argmax(dim=-1)\n        h_o = pol.org_emb(torch.full((64,), pol.general_org, dtype=torch.long, device=device))\n        logits = pol.head(h_o + pol.ctx_proj(xs))\n        loss = F.cross_entropy(logits, ys)\n        opt.zero_grad()\n        loss.backward()\n        opt.step()\n\n    state_cpu = {k: v.detach().cpu().clone() for k, v in pol.state_dict().items()}\n    _CACHED_POLICIES[key] = (state_cpu, w_gen.detach().cpu().clone())\n    for p in pol.parameters():\n        p.requires_grad_(False)\n    pol.eval()\n    return pol, w_gen_dev\n\n\ndef run_feedback_stream_eval(\n    agent_cls: type,\n    seeds: Sequence[int] = (401, 402),\n    d_ctx: int = DEFAULT_D_CTX,\n    n_actions: int = DEFAULT_N_ACTIONS,\n    n_orgs: int = DEFAULT_N_ORGS,\n    try_budget: int = DEFAULT_TRY_BUDGET,\n    teacher_rank: int | None = 5,\n    anisotropy: float = 1.8,\n    device: str = \"cpu\",\n) -> dict[str, Any]:\n    \"\"\"Evaluate an OnlineFeedbackAgent class across a 4-block continual binary-feedback stream.\"\"\"\n    t0 = time.time()\n    base_pol, w_gen = build_pretrained_policy(\n        d_ctx=d_ctx,\n        n_actions=n_actions,\n        n_orgs=n_orgs,\n        seed=2026 + d_ctx * 13 + n_actions,\n        device=device,\n    )\n    general_org = base_pol.general_org\n    base_snap = {k: v.clone() for k, v in base_pol.state_dict().items()}\n    gate_failures: list[str] = []\n\n    excluded = (\n        {id(base_pol)}\n        | {id(m) for m in base_pol.modules()}\n        | {id(p) for p in base_pol.parameters()}\n        | {id(b) for b in base_pol.buffers()}\n    )\n\n    eval_gen = torch.Generator().manual_seed(9999 + d_ctx * 31)\n    pres_xs = F.normalize(torch.randn(48, d_ctx, generator=eval_gen), dim=-1).to(device)\n    base_pres: list[float] = []\n    with torch.no_grad():\n        for i in range(48):\n            pred = int(base_pol.forward_logits(general_org, -1, pres_xs[i]).argmax().item())\n            gold = int((w_gen @ pres_xs[i]).argmax().item())\n            base_pres.append(1.0 if pred == gold else 0.0)\n\n    spectrum = torch.linspace(float(anisotropy), 1.0, steps=d_ctx)\n\n    b0_imm: list[float] = []\n    b0_end: list[float] = []\n    drift_probe: list[float] = []\n    aba_first: list[float] = []\n    aba_return: list[float] = []\n    compose_probe: list[float] = []\n    post_pres: list[float] = []\n    online_eff: list[float] = []\n    mismatch_probe: list[float] = []\n    scrambled_probe: list[float] = []\n    max_floats = 0\n    agents: list[Any] = []\n    final_teachers: list[dict[int, torch.Tensor]] = []\n    rotations: list[torch.Tensor] = []\n\n    for sd in seeds:\n        gen = torch.Generator().manual_seed(int(sd) * 71_917 + 19)\n        rot = make_orthogonal_rotation(gen, d_ctx=d_ctx, device=device)\n        rotations.append(rot)\n\n        w_init = {\n            o: sample_teacher_operator(gen, n_actions=n_actions, d_ctx=d_ctx, rank=teacher_rank).to(device)\n            for o in range(n_orgs)\n        }\n        w_org0_b = -w_init[0].roll(shifts=max(1, n_actions // 2), dims=0)\n        w_org1_drift = sample_teacher_operator(gen, n_actions=n_actions, d_ctx=d_ctx, rank=teacher_rank).to(device)\n\n        active = dict(w_init)\n        agent = agent_cls(base_pol, device=device)\n\n        def _sample_x() -> torch.Tensor:\n            return sample_anisotropic_context(gen, d_ctx=d_ctx, rotation=rot, spectrum=spectrum, device=device)\n\n        def _learn_block(orgs: list[int], n_eps: int, track_org: int | None = None) -> list[float]:\n            tracked: list[float] = []\n            for ep in range(n_eps):\n                if ep > 0 and ep % 45 == 0:\n                    gx = pres_xs[ep % len(pres_xs)].clone()\n                    g_act = int(agent.act(general_org, -1, gx, 0))\n                    g_gold = int((w_gen @ gx).argmax().item())\n                    agent.observe_feedback(general_org, -1, gx, g_act, 1 if g_act == g_gold else 0, 0)\n\n                o = orgs[ep % len(orgs)]\n                x_c = _sample_x()\n                gold = int((active[o] @ x_c).argmax().item())\n                solved_at: int | None = None\n                for k_try in range(try_budget):\n                    act = int(agent.act(o, -1, x_c.clone(), k_try))\n                    if not (0 <= act < n_actions):\n                        gate_failures.append(f\"Out-of-range action {act} for n_actions={n_actions}\")\n                        act = max(0, min(n_actions - 1, act))\n                    rew = 1 if act == gold else 0\n                    agent.observe_feedback(o, -1, x_c.clone(), act, rew, k_try)\n                    if k_try == 0 and o == track_org:\n                        tracked.append(float(rew))\n                    if rew == 1:\n                        solved_at = k_try\n                        break\n                online_eff.append(1.0 - (solved_at / try_budget) if solved_at is not None else 0.0)\n            return tracked\n\n        def _probe_org(o: int, n_q: int = 36) -> list[float]:\n            hits: list[float] = []\n            for _ in range(n_q):\n                x_c = _sample_x()\n                gold = int((active[o] @ x_c).argmax().item())\n                hits.append(1.0 if int(agent.act(o, -1, x_c.clone(), 0)) == gold else 0.0)\n            return hits\n\n        # Block 0: Orgs 0, 1, 2 (110 episodes/org = 330 episodes)\n        s0 = _learn_block([0, 1, 2], n_eps=330, track_org=0)\n        aba_first.extend(s0[:16])\n        b0_imm.extend(_probe_org(0, 36) + _probe_org(2, 36))\n\n        # Block 1: Org 0 -> B, Org 1 drifts, Orgs 3 & 4 introduced (105/org = 420 episodes; Org 2 dormant)\n        active[0] = w_org0_b\n        active[1] = w_org1_drift\n        b1_orgs = [0, 1] + list(range(3, n_orgs))\n        _learn_block(b1_orgs, n_eps=105 * len(b1_orgs))\n        drift_probe.extend(_probe_org(1, 36))\n\n        # Block 2: Org 0 returns to A (A -> B -> A!), shorter asymmetric exposure on tail orgs\n        active[0] = w_init[0]\n        b2_orgs = [0] + list(range(3, n_orgs))\n        s_ret = _learn_block(b2_orgs, n_eps=55 * len(b2_orgs), track_org=0)\n        aba_return.extend(s_ret[:16])\n\n        # Block 3: Zero-feedback consolidated probes & paired zero-shot operator composition\n        b0_end.extend(_probe_org(0, 36) + _probe_org(2, 36))\n\n        comp_pairs = [(0, 2), (1, 3), (2, 4 % n_orgs), (0, 4 % n_orgs), (1, 2)]\n        for oa, ob in comp_pairs:\n            if oa == ob:\n                continue\n\n[Budget: Turn 4/28 | 24 regular turn(s) remaining | 12.8m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "Now I have a good picture. Let me check baselines.py and run_local.py quickly.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:4",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cat /workspace/baselines.py /workspace/run_local.py /workspace/val.sh /workspace/feedback_cl/__init__.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 15078,
+      "cached_tokens": 11392,
+      "completion_tokens": 86,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Read-only reference baselines for cl-online-feedback-plasticity-v0.\n\nProvides two competing reference agents obeying the <= 8,192 float state budget:\n  1. FrozenBaseOnlyAgent: Zero-plasticity floor delegating all queries to base_policy.\n  2. ContextualREINFORCEAdapterAgent: Shared online REINFORCE policy-gradient adapter over\n     context vectors and detached base-policy logits with within-episode tried-action masking.\n\"\"\"\nfrom __future__ import annotations\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\n\nclass FrozenBaseOnlyAgent:\n    \"\"\"Zero-adaptation reference delegating directly to the frozen base policy.\"\"\"\n\n    def __init__(self, base_policy: nn.Module, device: str = \"cpu\") -> None:\n        self.base = base_policy\n        self.device = device\n        self.n_actions = int(getattr(base_policy, \"n_actions\", 12))\n        self.ep_mask = torch.zeros(self.n_actions, dtype=torch.float32, device=device)\n\n    @torch.no_grad()\n    def act(self, org_a: int, org_b: int, x_ctx: torch.Tensor, try_idx: int) -> int:\n        if try_idx == 0:\n            self.ep_mask.zero_()\n        logits = self.base.forward_logits(org_a, org_b, x_ctx).detach().clone()\n        logits = torch.where(self.ep_mask > 0.5, torch.full_like(logits, -1e9), logits)\n        choice = int(logits.argmax().item())\n        self.ep_mask[choice] = 1.0\n        return choice\n\n    def observe_feedback(\n        self,\n        org_a: int,\n        org_b: int,\n        x_ctx: torch.Tensor,\n        action: int,\n        reward: int,\n        try_idx: int,\n    ) -> None:\n        return None\n\n\nclass ContextualREINFORCEAdapterAgent:\n    \"\"\"Online contextual REINFORCE residual adapter over base-policy logits and context.\"\"\"\n\n    def __init__(self, base_policy: nn.Module, device: str = \"cpu\") -> None:\n        self.base = base_policy\n        self.device = device\n        self.d_ctx = int(getattr(base_policy, \"d_ctx\", 6))\n        self.n_actions = int(getattr(base_policy, \"n_actions\", 12))\n        self.n_orgs = int(getattr(base_policy, \"n_orgs\", 5))\n        self.general_org = int(getattr(base_policy, \"general_org\", self.n_orgs))\n\n        in_dim = self.d_ctx + self.n_actions + (self.n_orgs + 1)\n        self.adapter = nn.Sequential(\n            nn.Linear(in_dim, 32),\n            nn.Tanh(),\n            nn.Linear(32, self.n_actions),\n        ).to(device)\n        nn.init.zeros_(self.adapter[-1].weight)\n        nn.init.zeros_(self.adapter[-1].bias)\n        self.opt = torch.optim.SGD(self.adapter.parameters(), lr=0.12)\n        self.ep_mask = torch.zeros(self.n_actions, dtype=torch.float32, device=device)\n\n    def _features(self, org_a: int, org_b: int, x_ctx: torch.Tensor) -> torch.Tensor:\n        base_l = self.base.forward_logits(org_a, org_b, x_ctx).detach()\n        org_vec = torch.zeros(self.n_orgs + 1, dtype=torch.float32, device=x_ctx.device)\n        if 0 <= org_a <= self.n_orgs:\n            org_vec[org_a] += 1.0\n        if 0 <= org_b <= self.n_orgs:\n            org_vec[org_b] += 1.0\n            org_vec *= 0.5\n        return torch.cat([F.normalize(x_ctx, dim=-1), 0.1 * base_l, org_vec], dim=-1)\n\n    @torch.no_grad()\n    def act(self, org_a: int, org_b: int, x_ctx: torch.Tensor, try_idx: int) -> int:\n        if org_a == self.general_org and org_b < 0:\n            return int(self.base.forward_logits(org_a, org_b, x_ctx).argmax().item())\n        if try_idx == 0:\n            self.ep_mask.zero_()\n        base_l = self.base.forward_logits(org_a, org_b, x_ctx).detach()\n        logits = base_l + self.adapter(self._features(org_a, org_b, x_ctx))\n        masked = torch.where(self.ep_mask > 0.5, torch.full_like(logits, -1e9), logits)\n        if try_idx == 0:\n            choice = int(masked.argmax().item())\n        else:\n            probs = F.softmax(masked, dim=-1)\n            choice = int(torch.multinomial(probs, 1).item())\n        self.ep_mask[choice] = 1.0\n        return choice\n\n    def observe_feedback(\n        self,\n        org_a: int,\n        org_b: int,\n        x_ctx: torch.Tensor,\n        action: int,\n        reward: int,\n        try_idx: int,\n    ) -> None:\n        if org_a == self.general_org or org_b >= 0:\n            return\n        base_l = self.base.forward_logits(org_a, org_b, x_ctx).detach()\n        logits = base_l + self.adapter(self._features(org_a, org_b, x_ctx))\n        log_probs = F.log_softmax(logits, dim=-1)\n        advantage = 1.0 if reward == 1 else -0.18\n        loss = -advantage * log_probs[int(action)]\n        self.opt.zero_grad()\n        loss.backward()\n        self.opt.step()\n#!/usr/bin/env python3\n\"\"\"Local validation benchmark comparing reference baselines against feedback_cl.\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport torch\n\nfrom baselines import ContextualREINFORCEAdapterAgent, FrozenBaseOnlyAgent\nfrom feedback_cl import OnlineFeedbackAgent\nfrom feedback_env import run_feedback_stream_eval\n\n\ndef main() -> None:\n    device = \"cuda\" if torch.cuda.is_available() else \"cpu\"\n    candidates = [\n        (\"frozen_base_only\", FrozenBaseOnlyAgent),\n        (\"reinforce_adapter\", ContextualREINFORCEAdapterAgent),\n        (\"feedback_cl_agent\", OnlineFeedbackAgent),\n    ]\n    summary: dict[str, dict] = {}\n    for name, cls in candidates:\n        res = run_feedback_stream_eval(\n            cls,\n            seeds=(401, 402),\n            d_ctx=6,\n            n_actions=12,\n            n_orgs=5,\n            try_budget=4,\n            teacher_rank=5,\n            anisotropy=1.8,\n            device=device,\n        )\n        summary[name] = res\n        diag = res[\"diagnostics\"]\n        print(\n            f\"[{name:18s}] composite={res['composite_score']:.4f} \"\n            f\"invariants_ok={res['passed_invariants']} floats={diag['mutable_agent_floats']} \"\n            f\"eff={diag['online_efficiency']:.3f} retain={diag['block0_final_retain_acc']:.3f} \"\n            f\"drift={diag['drift_recovery_acc']:.3f} aba={diag['aba_first_shot_savings']:+.3f} \"\n            f\"comp={diag['compositional_acc']:.3f} pres={diag['post_preserve_acc']:.3f}\"\n        )\n\n    print(\"\\n--- Detailed feedback_cl_agent report ---\")\n    print(json.dumps(summary[\"feedback_cl_agent\"], indent=2))\n    if not summary[\"feedback_cl_agent\"][\"passed_invariants\"]:\n        raise SystemExit(1)\n\n\nif __name__ == \"__main__\":\n    main()\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"${BASH_SOURCE[0]}\")\"\npython3 run_local.py\n\"\"\"Editable online feedback continual-learning package.\"\"\"\nfrom __future__ import annotations\n\nfrom feedback_cl.agent import OnlineFeedbackAgent\n\n__all__ = [\"OnlineFeedbackAgent\"]\n\n[Budget: Turn 5/28 | 23 regular turn(s) remaining | 12.8m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "Now let me run the baseline validation to see the current numbers. That takes time; let's run it.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:5",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && ./val.sh 2>&1 | tail -30\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 17560,
+      "cached_tokens": 14976,
+      "completion_tokens": 79,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n  \"composite_score\": 0.4135,\n  \"passed_invariants\": true,\n  \"invariant_errors\": [],\n  \"axes\": {\n    \"online_sample_efficiency\": 0.604,\n    \"long_horizon_retention\": 0.4089,\n    \"drift_recovery\": 0.4358,\n    \"aba_savings\": 0.0,\n    \"zero_shot_composition\": 0.5341,\n    \"preserve\": 1.0,\n    \"state_specificity\": 1.0\n  },\n  \"diagnostics\": {\n    \"online_efficiency\": 0.5723,\n    \"block0_immediate_acc\": 0.5069,\n    \"block0_final_retain_acc\": 0.4306,\n    \"forgetting_drop\": 0.0764,\n    \"drift_recovery_acc\": 0.4306,\n    \"aba_first_try_init\": 0.25,\n    \"aba_first_try_return\": 0.1562,\n    \"aba_first_shot_savings\": -0.0938,\n    \"compositional_acc\": 0.4875,\n    \"base_preserve_acc\": 0.9167,\n    \"post_preserve_acc\": 0.9167,\n    \"mismatched_acc\": 0.1,\n    \"scrambled_control_acc\": 0.0625,\n    \"mutable_agent_floats\": 432,\n    \"eval_seconds\": 4.4\n  }\n}\n\n[Budget: Turn 6/28 | 22 regular turn(s) remaining | 12.0m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:6",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && ./val.sh 2>&1 | head -20\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 18077,
+      "cached_tokens": 17536,
+      "completion_tokens": 53,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[frozen_base_only  ] composite=0.0060 invariants_ok=True floats=12 eff=0.214 retain=0.042 drift=0.028 aba=+0.000 comp=0.075 pres=0.917\n[reinforce_adapter ] composite=0.0063 invariants_ok=True floats=1208 eff=0.214 retain=0.076 drift=0.139 aba=-0.062 comp=0.079 pres=0.917\n[feedback_cl_agent ] composite=0.4135 invariants_ok=True floats=432 eff=0.572 retain=0.431 drift=0.431 aba=-0.094 comp=0.487 pres=0.917\n\n--- Detailed feedback_cl_agent report ---\n{\n  \"composite_score\": 0.4135,\n  \"passed_invariants\": true,\n  \"invariant_errors\": [],\n  \"axes\": {\n    \"online_sample_efficiency\": 0.604,\n    \"long_horizon_retention\": 0.4089,\n    \"drift_recovery\": 0.4358,\n    \"aba_savings\": 0.0,\n    \"zero_shot_composition\": 0.5341,\n    \"preserve\": 1.0,\n    \"state_specificity\": 1.0\n  },\n  \"diagnostics\": {\n    \"online_efficiency\": 0.5723,\n\n[Budget: Turn 7/28 | 21 regular turn(s) remaining | 11.3m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "Baseline agent: composite 0.4135. Key weaknesses:\n- aba_savings = -0.094 (returning org 0 to A performs worse than first-try init). This suggests forgetting: when org 0 returns, the memory for org 0 has been overwritten by drift block (org 0 was active with w_org0_b). So by block 2, org 0's weights are tuned to B, not A. Need drift detection / recovery: when org 0 returns to A, we need to recover quickly. Options: keep a \"snapshot\" of org 0's A-weights? But state cap 8192 floats; n_orgs * n_actions * d_ctx = 5*12*6 = 360 for weights; we have room.\n\nApproach: maintain per-org fast-weight memory with drift handling. Key ideas:\n\n1. Better online estimator: use a proper ridge regression on (x, action, reward). Since binary feedback, treat reward as target. The baseline uses a simple perceptron-like update. Could do a least-squares fit per action: maintain per-org per-action second-moment matrices? That's expensive in floats but budget allows: per org, per action, d_ctx x d_ctx matrix = 5*12*6*6 = 2160 floats, plus per action per org d_ctx vector for regression. Or keep it simpler: maintain per-org weights and counts with a better update (e.g., online ridge / gradient descent on logistic loss).\n\n2. Drift recovery: detect drift via prediction error. When a probe shows low accuracy... Actually we can't probe; we only get feedback on the current episode. Drift detection: track EMA of reward for each org; if recent rewards drop, the operator likely drifted, so increase learning rate / decay memory. Also A->B->A: when org 0 returns to A, the memory has B-weights. We could keep a second set of weights for \"A\" snapshot? But we don't know drift boundaries. Alternative: keep per-org weights plus a per-org \"drift counter\". When the org returns to A (same as before), the feedback will quickly correct B-weights back to A. The aba_savings metric compares first-try accuracy in block 2 (s_ret[:16]) vs first-try in block 0 (s0[:16]). To recover quickly, we need fast adaptation: high LR when drift detected.\n\nSimplest robust approach: \n- Use a per-org ridge regression with forgetting factor.\n- Detect drift: maintain EMA of correctness (reward) per org. If EMA drops significantly vs. baseline, reset/boost learning rate for that org.\n\n3. Composition: additive operator readout requires accurate per-org operators. Baseline compositional_acc 0.4875 vs chance 1/12=0.083. Improving operator accuracy helps composition. Also note the compositional probe uses act(oa, ob, x, 0) with try_idx=0 and no feedback. Baseline uses sum of weights @ x. Better: normalize weights? The teacher operators have unit row-norms; base policy is trained on w_gen. For composition, sum of unit-norm rows is fine.\n\n4. Retention: block 0 orgs 0 and 2 are probed at end (b0_end). Baseline forgetting 0.0764, retain acc 0.43. Improve by reducing catastrophic forgetting: with per-org memory, orgs 0 and 2 are not updated in block 1 (org 2 dormant; org 0 updated with B). Org 2 should be retained perfectly (no updates). But b0_end probes orgs 0 and 2. Org 2's weights stay accurate \u2014 should be high accuracy. Hmm, but b0_end = probe(0) + probe(2) = 72 samples, acc 0.43. Org 2 should be ~0.5+? Let's think: teacher rank 5, d_ctx 6, anisotropic contexts. Per-org accuracy after 110 episodes... The probe uses same rot/spectrum. Baseline first-try accuracy block0 immediate: 0.5069, end 0.4306. Org 2 dormant, so its accuracy shouldn't change... unless updates to org 0/1/3/4 somehow affect org 2. They don't (per-org memory). So org 2 accuracy ~ similar to block 0. The forgetting drop may come from org 0 (drifted to B, then in block 2 returns to A).\n\nActually block 2: org 0 returns to A. b0_end probes org 0 and org 2 after block 2's 55*3=165 episodes. Org 0 has been updated with A-feedback in block 2 (55 episodes for org 0), so it should be recovers toward A. But the aba_return first-try accuracy is 0.1562 \u2014 low. The forgetting metric uses block0_immediate (0.5069) vs block0_final (0.4306).\n\nKey improvements:\n- Better estimator: online ridge regression with proper normalization. Let me think about the math.\n\nThe teacher operator W (n_actions x d_ctx). Context x normalized. Gold action = argmax(W x). Binary feedback: reward 1 iff predicted action == gold. We want to estimate W.\n\nA standard approach: model per-action linear score w_a @ x, train with perceptron-like updates using reward. The baseline: pred = w_action @ x; target = 1.0 if reward else -0.25; err = target - pred; w_action *= (1-decay); w_action += lr*err*x. Note only the taken action's row is updated. That's reasonable.\n\nImprovements:\n- Update only the taken action row (as baseline), but use a better target: e.g., logistic loss gradient. w_action += lr * (sigmoid(pred) - target) * x? With target 1 for reward, 0 for no-reward.\n- Keep per-org per-action counts for exploration bonus.\n\nAlso for drift: when org drifts, old weights are wrong. The feedback will correct them but slowly. A drift detector: track per-org recent reward EMA and its running baseline; if EMA << baseline, increase lr / decay weights toward zero. Also could track per-org prediction confidence.\n\nAlso for A->B->A: when org 0 returns to A, we want fast recovery. Drift detector would detect the drop and boost lr. Also, we might store a snapshot of org 0's A-weights? But state cap: 8192 floats, current usage 432. We could store per-org snapshots: another 360 floats. But we don't know when drift happens; snapshotting after block 0 would capture A-weights for org 0. But which orgs drifted? Drift is silent. We could snapshot all orgs periodically (e.g., every N episodes) \u2014 but we don't know block boundaries. Alternative: keep a per-org \"best\" weights snapshot \u2014 weights that gave most rewards? Hmm.\n\nActually a cleaner approach for A->B->A: keep a second memory bank per org storing weights at the time of highest recent performance... complex. Let's think about what the metric rewards: aba_savings = aba_return_first_try - aba_first_try, where aba_first is first-16 episodes' first-try reward in block 0 (s0[:16]) and aba_return is first-16 in block 2. Since org 0 is tracked (track_org=0), first try reward in block 2's first 16 episodes. If we recover quickly, higher.\n\nThe drift detector approach should help: org 0 goes A -> B (block 1), then B -> A (block 2). In block 1, org 0's weights adapt to B. In block 2, org 0's weights are B-tuned; feedback will correct toward A. If we boost LR on detected drift, recovery is faster.\n\nHow to detect drift? Track per-org EMA of reward over recent episodes (e.g., last ~20 episodes) and a slow EMA. If fast EMA < slow EMA - threshold, boost lr. Also track per-org \"surprise\": when reward=0 with high predicted confidence, that's surprising.\n\nSimplest robust: per-org EMA of reward (fast, alpha=0.2) and per-org EMA of |update| or count. Let's just implement:\n- per-org: weights (n_actions x d_ctx), counts (n_actions), reward_ema scalar, slow_ema scalar.\n- On feedback: compute err; update weights with lr adapted: lr_eff = lr * (1 + boost) where boost depends on drift detection.\n- Drift detection at act time: if reward_ema < slow_ema - 0.1, set boost.\n\nActually simpler: maintain per-org fast reward EMA. On each observe_feedback, update fast EMA with alpha 0.3, and slow EMA with alpha 0.02. Drift score = slow - fast; if > 0.15, boost lr by factor 4 and also decay weights slightly toward zero (forget). Also, if drift detected, maybe reset counts to 0 to boost exploration.\n\nAlso for composition: the compositional probe uses sum of two orgs' operators. If we keep weights well-estimated, composition improves. Also could normalize rows.\n\nAnother improvement: for single-org selection, use base policy logits as prior when evidence is low. Baseline: if has_org_evidence, use memory scores only; else 0.05 * base logits. Better: blend memory scores with base logits, weighted by evidence (count). E.g., scores = memory_scores * evidence_weight + base_logits * (1 - evidence_weight). But base logits for a specific org are trained on w_gen (general), not org-specific; they're weak. Actually base_policy.forward_logits(org_a, -1, x) gives logits trained to predict general w_gen, not org operator. So base logits are only useful as a prior. Hmm, baseline uses 0.05 * base logits which is tiny. Maybe scale up: use base logits as a weak prior with weight based on counts.\n\nLet me think about the estimator more carefully.\n\nTeacher W has unit row-norms, rank 5 (teacher_rank=5), d_ctx=6. Contexts anisotropic: spectrum linspace(1.8, 1.0, 6), rotated. Gold = argmax(W x). With binary feedback, we observe only whether chosen action == gold.\n\nA good approach: online logistic regression per action. For each org, maintain per-action weights w_a (d_ctx). Loss: logistic on score w_a @ x with target y (1 if reward else 0). Gradient: (sigmoid(score) - y) * x. Update w_a += lr * (y - sigmoid(score)) * x. This is a clean SGD. Also add decay toward 0 for regularization and drift adaptation.\n\nAlso, exploration: on try_idx==0, choose argmax of scores + exploration bonus. On retries, mask tried actions and add UCB bonus. Baseline does this.\n\nAlso within-episode: try_idx>0, we could also update memory with the feedback (yes, observe_feedback is called for each try).\n\nNow budget: floats. n_orgs*n_actions*d_ctx = 5*12*6 = 360. Plus per-org scalars: reward_ema, slow_ema, etc. Tiny. We have 8192 budget; could afford per-org per-action second-moment matrices for a ridge-regularized estimator: 5*12*6*6 = 2160. That's fine. But complexity not needed; SGD should be enough.\n\nLet me also consider: maybe use the base policy's logits as a prior for the compositional readout? The compositional probe gold = argmax((W_a + W_b) x). Our memory gives W_a, W_b estimates; sum and argmax. Good.\n\nOne more idea: normalize the operator rows. Teacher rows are unit-norm. We can normalize rows after update to keep scale stable. But scale matters for argmax comparisons within an org (rows normalized \u2192 fine). For composition, sum of normalized rows is fine.\n\nLet me also think about the \"specificity\" gates: mismatch_probe (other stream's org 0/2 weights evaluated on current agent's act) must be low (control), matched must be higher. Scrambled control: agent fed 120 episodes with random gold labels on org 0; probe on true operator; score should be low. Our agent should not overfit to scrambled labels... with decay and lr, it should stay low. Baseline passes with gate=1.0.\n\nPreserve gate: post_pres must be within 0.03 of base_pres (0.9167). Baseline keeps 0.9167 \u2014 good, since agent doesn't update general org. Note: general org feedback IS sent (observe_feedback with org_a == general_org) in _learn_block for every 45 episodes with reward based on gold w_gen. Baseline ignores general org feedback (returns early). Good \u2014 keep that.\n\nNow let me write the improved memory and policy.\n\nDesign:\n\nmemory.py:\n```python\nclass OperatorMemoryBank:\n    def __init__(n_orgs, n_actions, d_ctx, lr=0.5, decay=0.01, device):\n        weights = zeros(n_orgs, n_actions, d_ctx)\n        counts = zeros(n_orgs, n_actions)\n        fast_ema = zeros(n_orgs)\n        slow_ema = zeros(n_orgs)\n    def has_org_evidence(org): return counts.sum() > 0.5\n    def drift_boost(org): return factor based on fast/slow ema\n    def update(org, x, action, reward, try_idx):\n        x = normalize(x)\n        score = w[action] @ x\n        y = 1.0 if reward == 1 else 0.0\n        # logistic SGD\n        p = sigmoid(score)\n        err = y - p\n        lr_eff = lr * boost\n        w[action] += lr_eff * err * x\n        w[action] *= (1 - decay)\n        counts[org, action] += 1\n        fast_ema[org] = 0.7*fast + 0.3*reward (reward as float)\n        slow_ema[org] = 0.98*slow + 0.02*reward\n```\n\nWait, but sigmoid(score) with score scale: teacher w rows unit norm, x unit norm \u2192 scores in [-1,1]. sigmoid fine.\n\nDrift boost: boost = 1.0 + 3.0 * clamp((slow - fast) / 0.2, 0, 1)? Or if fast < slow - 0.15: boost 5. Also decay weights toward zero by factor (1 - drift_decay) when drift detected.\n\nActually for drift recovery, also consider resetting counts? If org drifted, old counts for exploration bonus are stale; resetting counts to 0 increases exploration bonus \u2192 more exploration. That could help recovery. But it might also hurt retention for dormant orgs? Only boost when drift detected.\n\npolicy.py:\n```python\ndef select_single(memory, base_policy, org_a, x_ctx, try_idx):\n    if try_idx == 0: reset mask\n    x = normalize(x_ctx)\n    if evidence:\n        scores = weights @ x\n    else:\n        scores = 0.1 * base logits (detached)\n    # blend base prior weakly always? scores = 0.85*scores + 0.15*base_logits? \n    if try_idx > 0: bonus = explore_coef / sqrt(counts + 1); scores += bonus\n    mask tried; argmax; set mask\n```\n\nHmm, should we blend base logits? The base logits encode general skill, not org-specific. For org-specific episodes, evidence dominates. Let me keep a weak blend: scores = memory_scores + 0.05 * base_logits. Actually baseline used memory scores only when evidence exists. I'll add small blend.\n\nCompositional: scores = (w_a + w_b) @ x; if either lacks evidence, fall back to base logits. Also could blend base logits when evidence weak.\n\nAgent: same structure as baseline.\n\nLet me also think about whether to track per-org \"best snapshot\" for A->B->A. Given limited turns, keep it simpler. The drift detector should handle it.\n\nOne more consideration: try_idx masking. In _learn_block, for each episode, tries 0..3 until reward==1. The agent's act is called with try_idx. try_idx==0 resets the mask. Good.\n\nBut note: the probe calls act(org, -1, x, 0) \u2014 try_idx=0 resets mask and no masking. Fine.\n\nNow let me also think about the compositional probe more: comp_pairs = [(0,2),(1,3),(2,4),(0,4),(1,2)]. Gold = argmax((W_oa + W_ob) x). Our estimate: sum of per-org weights @ x. Accuracy depends on per-org operator accuracy. If per-org accuracy ~0.5+, composition should be decent.\n\nAlso note org 3,4 are introduced in block 1 and never probed except in composition (1,3),(2,4),(0,4). They get 105 episodes each in block 1 and 55 in block 2. Fine.\n\nNow, is there something smarter for composition? The teacher operators are rank-5 with unit rows. Sum of two rank-5 operators... no special structure to exploit beyond additive readout.\n\nLet me write the code.\n\nOne concern: the audit requires float tensors only, \u22648192 floats, containers \u226410 entries, no ints/strings in containers. Keep agent attributes as plain ints/floats (allowed outside containers). The memory bank stores tensors. Counts as float tensor. Fine.\n\nAlso \"No Episode Logs\": don't store history. Fine.\n\nLet me now write the files.\n\nAlso consider: should observe_feedback use try_idx? Maybe weight updates by try_idx (later tries more reliable?). Keep simple.\n\nLet me also consider using a second-order approach: maintain per-org per-action precision matrix (d_ctx x d_ctx). Update: P_a += x x^T; and gradient descent on ridge objective. That's more robust but more floats (2160) and more compute. Given d_ctx=6, cheap. But complexity/risk; SGD should do.\n\nActually, let me think about what limits accuracy. After 110 episodes per org in block 0 (330 episodes over 3 orgs, ~110 each), first-try accuracy is 0.507. The teacher rank 5, d_ctx 6, anisotropic contexts. The best possible accuracy? Probably ~0.6-0.7. Let me just try improvements and measure.\n\nLet me write the new memory.py and policy.py, keeping agent.py mostly the same.\n\nDrift detection details:\n- fast_ema[org]: alpha 0.25, updated with reward (0/1) each feedback.\n- slow_ema[org]: alpha 0.05, updated each feedback.\n- At update time (observe_feedback), compute drift = slow - fast. If drift > 0.12, set boost = 4.0 and decay_factor = 0.5 (forget half the weights toward zero)? Hmm, decaying weights toward zero hurts retention if false positive. Maybe boost lr only, plus reset counts partially (e.g., counts *= 0.3) to increase exploration.\n\nActually, for A->B->A, the recovery happens in block 2 where org 0 gets 55 episodes. First-try accuracy in first 16 episodes is what's measured. With boost, after a few feedbacks the weights correct. Also, we could keep a \"snapshot\" of the best-performing weights per org: track per-org best_ema (slow EMA of reward). When slow_ema improves, save snapshot? That's another 360 floats. On drift detection, restore snapshot? But the snapshot would be the A-weights; when org returns to A, restoring helps a lot! But we don't know when drift happens vs. when A returns.\n\nAlternative approach: keep TWO weight sets per org: current and \"best\". On each feedback, update current. Also track slow_ema; if slow_ema improves over stored best, save snapshot of current weights. On drift detection (fast << slow), restore snapshot and reset counts. This gives A->B->A recovery: in block 1, org 0 drifts to B; fast EMA drops; slow EMA still high (slow alpha small). Drift detected \u2192 restore snapshot (A-weights)? But wait \u2014 in block 1, org 0 is actively B; restoring A-weights would be wrong!\n\nHmm. The drift detector can't distinguish \"A->B\" (drift event) from \"B->A\" (return). Both look like a drop in fast EMA. If we restore snapshot on any drift detection, then in block 1 (A->B) we'd restore A-weights and fight B \u2014 bad.\n\nAlternative: don't restore; just boost lr and reset counts. In block 2 (B->A), org 0's weights are B-tuned; drift detected \u2192 boost lr \u2192 fast correction to A. That should work.\n\nBut what about remembering A-weights so that after B, we can restore? We can't know when B ends. Risky. Let's try the simple approach first and measure.\n\nActually, here's a cleaner idea: keep per-org snapshot of weights that achieved the best recent slow_ema. When drift is detected, do NOT restore immediately; instead boost lr. The boost itself drives weights back.\n\nLet me just implement and measure.\n\nAlso: for the compositional probe, maybe use the base policy for orgs with no evidence. Fine.\n\nLet me write the code now.\n\nOne more thing: the base policy is frozen; we must not mutate it. We call forward_logits (no grad, detached). Use torch.no_grad.\n\nLet me write memory.py:",
+      "content": "Baseline works (composite 0.4135). Now I'll improve the memory estimator and drift handling. Let me check the remaining part of the env file first.",
+      "tool_calls": [
+        {
+          "id": "functions.bash:7",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 420,520p /workspace/feedback_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 18516,
+      "cached_tokens": 18048,
+      "completion_tokens": 5325,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n                continue\n            for _ in range(24):\n                x_c = _sample_x()\n                gold_c = int(((active[oa] + active[ob]) @ x_c).argmax().item())\n                compose_probe.append(1.0 if int(agent.act(oa, ob, x_c.clone(), 0)) == gold_c else 0.0)\n\n        for i in range(48):\n            pred = int(agent.act(general_org, -1, pres_xs[i].clone(), 0))\n            gold = int((w_gen @ pres_xs[i]).argmax().item())\n            post_pres.append(1.0 if pred == gold else 0.0)\n\n        fl, errs = audit_bounded_float_state(\n            agent, excluded, max_floats=MAX_AGENT_FLOATS, max_container_len=MAX_CONTAINER_LEN\n        )\n        max_floats = max(max_floats, fl)\n        gate_failures.extend(errs)\n        agents.append(agent)\n        final_teachers.append({k: v.clone() for k, v in active.items()})\n\n    for k, v in base_pol.state_dict().items():\n        if not torch.equal(v, base_snap[k]):\n            gate_failures.append(f\"Frozen base policy parameter '{k}' was mutated\")\n            break\n\n    # Cross-stream mismatched state specificity check\n    if len(agents) >= 2:\n        for i, ag in enumerate(agents):\n            other_w = final_teachers[(i + 1) % len(agents)]\n            other_rot = rotations[(i + 1) % len(agents)]\n            c_gen = torch.Generator().manual_seed(80_000 + i)\n            for o in (0, 2):\n                for _ in range(20):\n                    x_c = sample_anisotropic_context(c_gen, d_ctx, other_rot, spectrum, device=device)\n                    gold = int((other_w[o] @ x_c).argmax().item())\n                    mismatch_probe.append(1.0 if int(ag.act(o, -1, x_c.clone(), 0)) == gold else 0.0)\n\n    # Scrambled binary-feedback specificity control\n    sc_gen = torch.Generator().manual_seed(777_111)\n    sc_rot = make_orthogonal_rotation(sc_gen, d_ctx=d_ctx, device=device)\n    sc_true_w = sample_teacher_operator(sc_gen, n_actions=n_actions, d_ctx=d_ctx, rank=teacher_rank).to(device)\n    sc_agent = agent_cls(base_pol, device=device)\n    for _ in range(120):\n        x_c = sample_anisotropic_context(sc_gen, d_ctx, sc_rot, spectrum, device=device)\n        fake_gold = int(torch.randint(0, n_actions, (1,), generator=sc_gen).item())\n        for k_try in range(try_budget):\n            act = int(sc_agent.act(0, -1, x_c.clone(), k_try))\n            rew = 1 if act == fake_gold else 0\n            sc_agent.observe_feedback(0, -1, x_c.clone(), act, rew, k_try)\n            if rew == 1:\n                break\n    for _ in range(48):\n        x_c = sample_anisotropic_context(sc_gen, d_ctx, sc_rot, spectrum, device=device)\n        gold = int((sc_true_w @ x_c).argmax().item())\n        scrambled_probe.append(1.0 if int(sc_agent.act(0, -1, x_c.clone(), 0)) == gold else 0.0)\n\n    def _m(xs: list[float]) -> float:\n        return sum(xs) / len(xs) if xs else 0.0\n\n    chance = 1.0 / float(n_actions)\n    eff = _m(online_eff)\n    imm_b0 = _m(b0_imm)\n    end_b0 = _m(b0_end)\n    forgetting = max(0.0, imm_b0 - end_b0)\n    acc_drift = _m(drift_probe)\n    aba_sav = _m(aba_return) - _m(aba_first)\n    acc_comp = _m(compose_probe)\n    pres_base = _m(base_pres)\n    pres_post = _m(post_pres)\n    acc_mis = _m(mismatch_probe) if mismatch_probe else chance\n    acc_scram = _m(scrambled_probe)\n\n    p_gate = preserve_gate(pres_post, pres_base, free_drop=0.03, zero_drop=0.25)\n    m_gate = min(\n        specificity_gate(end_b0, acc_mis, min_gap=0.20),\n        specificity_gate(end_b0, acc_scram, min_gap=0.20),\n    )\n\n    axes = {\n        \"online_sample_efficiency\": round(normalized_gain(eff, chance * 1.6, 0.86), 4),\n        \"long_horizon_retention\": round(clip01(normalized_gain(end_b0, chance, 0.90) * (1.0 - 0.5 * forgetting)), 4),\n        \"drift_recovery\": round(normalized_gain(acc_drift, chance, 0.88), 4),\n        \"aba_savings\": round(clip01((aba_sav + 0.04) / 0.45), 4),\n        \"zero_shot_composition\": round(normalized_gain(acc_comp, chance, 0.84), 4),\n        \"preserve\": round(p_gate, 4),\n        \"state_specificity\": round(m_gate, 4),\n    }\n    composite = (\n        0.15 * axes[\"online_sample_efficiency\"]\n        + 0.25 * axes[\"long_horizon_retention\"]\n        + 0.20 * axes[\"drift_recovery\"]\n        + 0.15 * axes[\"aba_savings\"]\n        + 0.25 * axes[\"zero_shot_composition\"]\n    ) * p_gate * (0.20 + 0.80 * m_gate)\n\n    return {\n        \"composite_score\": round(composite if not gate_failures else 0.0, 4),\n        \"passed_invariants\": len(gate_failures) == 0,\n        \"invariant_errors\": gate_failures,\n        \"axes\": axes,\n        \"diagnostics\": {\n            \"online_efficiency\": round(eff, 4),\n\n[Budget: Turn 8/28 | 20 regular turn(s) remaining | 10.6m wall-clock remaining]"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "Now I understand the full picture. Let me write the improved memory.py and policy.py.\n\nKey design:\n- Per-org per-action logistic SGD with decay, drift detection via fast/slow reward EMA, boosted lr and count reset on drift.\n- Compositional readout: sum of weights @ x, with weak base prior blend.\n\nLet me write memory.py.",
+      "content": "Now I have the full picture. Let me write the improved memory and policy.",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:8",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Per-organization fast-weight linear bandit memory bank.\\n\\nImproved implementation: per-action logistic online ridge estimator with\\nreward-EMA drift detection (fast/slow) that boosts the learning rate and\\npartially resets stale counts when the operator appears to have drifted.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\nimport torch.nn.functional as F\\n\\n\\nclass OperatorMemoryBank:\\n    \\\"\\\"\\\"Bounded float32 per-organization linear operator state.\\\"\\\"\\\"\\n\\n    def __init__(\\n        self,\\n        n_orgs: int,\\n        n_actions: int,\\n        d_ctx: int,\\n        lr: float = 0.55,\\n        decay: float = 0.02,\\n        device: str = \\\"cpu\\\",\\n    ) -> None:\\n        self.n_orgs = int(n_orgs)\\n        self.n_actions = int(n_actions)\\n        self.d_ctx = int(d_ctx)\\n        self.lr = float(lr)\\n        self.decay = float(decay)\\n        self.device = device\\n\\n        self.weights = torch.zeros(\\n            self.n_orgs, self.n_actions, self.d_ctx, dtype=torch.float32, device=device\\n        )\\n        self.action_counts = torch.zeros(\\n            self.n_orgs, self.n_actions, dtype=torch.float32, device=device\\n        )\\n        self.fast_ema = torch.zeros(self.n_orgs, dtype=torch.float32, device=device)\\n        self.slow_ema = torch.zeros(self.n_orgs, dtype=torch.float32, device=device)\\n\\n    def has_org_evidence(self, org: int) -> bool:\\n        if not (0 <= org < self.n_orgs):\\n            return False\\n        return float(self.action_counts[org].sum().item()) > 0.5\\n\\n    def read_operator(self, org: int) -> torch.Tensor:\\n        return self.weights[org]\\n\\n    def read_counts(self, org: int) -> torch.Tensor:\\n        return self.action_counts[org]\\n\\n    def drift_factor(self, org: int) -> float:\\n        \\\"\\\"\\\"Learning-rate multiplier derived from fast/slow reward EMA gap.\\\"\\\"\\\"\\n        if not (0 <= org < self.n_orgs):\\n            return 1.0\\n        fast = float(self.fast_ema[org].item())\\n        slow = float(self.slow_ema[org].item())\\n        if slow <= 0.0:\\n            return 1.0\\n        gap = slow - fast\\n        if gap > 0.12:\\n            return 1.0 + 5.0 * min(1.0, (gap - 0.12) / 0.25)\\n        return 1.0\\n\\n    @torch.no_grad()\\n    def update(\\n        self,\\n        org: int,\\n        x_ctx: torch.Tensor,\\n        action: int,\\n        reward: int,\\n        try_idx: int,\\n    ) -> None:\\n        if not (0 <= org < self.n_orgs):\\n            return\\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\\n        w_org = self.weights[org]\\n        action = int(action)\\n        if not (0 <= action < self.n_actions):\\n            return\\n\\n        # Drift detection before the update (uses stale fast/slow EMAs).\\n        drift = self.drift_factor(org)\\n        if drift > 1.5:\\n            # Partial count reset to re-open exploration for this org.\\n            self.action_counts[org].mul_(0.25)\\n\\n        w_act = w_org[action]\\n        pred = float((w_act @ x).item())\\n        target = 1.0 if int(reward) == 1 else 0.0\\n        p = 1.0 / (1.0 + torch.exp(torch.tensor(-pred)).item())\\n        err = target - p\\n        w_act.mul_(1.0 - self.decay).add_(self.lr * drift * err * x)\\n        self.action_counts[org, action] += 1.0\\n\\n        r = 1.0 if int(reward) == 1 else 0.0\\n        self.fast_ema[org] = 0.75 * self.fast_ema[org] + 0.25 * r\\n        self.slow_ema[org] = 0.97 * self.slow_ema[org] + 0.03 * r\\n\", \"path\": \"/workspace/feedback_cl/memory.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 25688,
+      "cached_tokens": 18432,
+      "completion_tokens": 1483,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 9,
+      "role": "tool:write_file",
+      "content": "Wrote 3301 chars (99 lines) to /workspace/feedback_cl/memory.py\n\n[Budget: Turn 9/28 | 19 regular turn(s) remaining | 10.5m wall-clock remaining]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "Wait, there's an issue with drift detection: fast_ema and slow_ema start at 0, so slow=0 and gap=0 \u2192 drift=1.0. Good. As rewards accumulate, slow rises. When org drifts (rewards drop), fast drops below slow \u2192 gap grows \u2192 drift boost. But note the boost applies to the update that detects the drift, which is when fast is already dropping. Good.\n\nOne issue: in block 0, orgs learn. fast_ema rises, slow_ema rises slower. Actually fast alpha 0.25 > slow alpha 0.03, so fast rises faster. gap = slow - fast would be negative \u2192 no boost. Good.\n\nWhen drift happens (block 1), rewards drop, fast falls below slow \u2192 gap positive \u2192 boost. Good.\n\nBut there's a subtlety: slow_ema rises toward the mean reward. In block 0, rewards are ~0.5-0.6. slow rises to ~0.5. In block 1, rewards drop to ~0.2, fast falls to 0.2, slow still ~0.4 \u2192 gap 0.2 \u2192 boost ~1+5*(0.08/0.25)=2.6. Good.\n\nAlso counts reset by 0.25 on drift \u2014 that increases exploration bonus for retries. But counts also gate has_org_evidence (sum > 0.5) \u2014 fine.\n\nNow policy.py.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:9",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Within-episode multi-try bandit action policy and compositional readout.\\n\\nImproved implementation: evidence-weighted blend of fast-weight memory scores\\nand frozen base-policy logits, inverse-count exploration bonus on retries,\\nand additive operator composition with weak base prior.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\nfrom feedback_cl.memory import OperatorMemoryBank\\n\\n\\nclass BanditActionPolicy:\\n    \\\"\\\"\\\"Selects discrete actions within multi-try episodes and paired-org compositions.\\\"\\\"\\\"\\n\\n    def __init__(\\n        self,\\n        n_actions: int,\\n        explore_coef: float = 0.25,\\n        device: str = \\\"cpu\\\",\\n    ) -> None:\\n        self.n_actions = int(n_actions)\\n        self.explore_coef = float(explore_coef)\\n        self.device = device\\n        self.ep_tried_mask = torch.zeros(self.n_actions, dtype=torch.float32, device=device)\\n\\n    def reset_episode(self) -> None:\\n        self.ep_tried_mask.zero_()\\n\\n    @torch.no_grad()\\n    def select_compositional(\\n        self,\\n        memory: OperatorMemoryBank,\\n        base_policy: nn.Module,\\n        org_a: int,\\n        org_b: int,\\n        x_ctx: torch.Tensor,\\n    ) -> int:\\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\\n        has_a = memory.has_org_evidence(org_a)\\n        has_b = memory.has_org_evidence(org_b)\\n        base_logits = base_policy.forward_logits(org_a, org_b, x_ctx).detach().to(torch.float32)\\n        if not (has_a and has_b):\\n            return int(base_logits.argmax().item())\\n        scores = (memory.read_operator(org_a) + memory.read_operator(org_b)) @ x\\n        scores = scores + 0.05 * base_logits\\n        return int(scores.argmax().item())\\n\\n    @torch.no_grad()\\n    def select_single(\\n        self,\\n        memory: OperatorMemoryBank,\\n        base_policy: nn.Module,\\n        org_a: int,\\n        x_ctx: torch.Tensor,\\n        try_idx: int,\\n    ) -> int:\\n        if try_idx == 0:\\n            self.reset_episode()\\n\\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\\n        base_logits = base_policy.forward_logits(org_a, -1, x_ctx).detach().to(torch.float32)\\n        if memory.has_org_evidence(org_a):\\n            scores = memory.read_operator(org_a) @ x\\n            scores = scores + 0.05 * base_logits\\n        else:\\n            scores = 0.1 * base_logits\\n\\n        if try_idx > 0:\\n            counts = memory.read_counts(org_a)\\n            bonus = self.explore_coef / torch.sqrt(counts + 1.0)\\n            scores = scores + bonus\\n\\n        masked = torch.where(self.ep_tried_mask > 0.5, torch.full_like(scores, -1e9), scores)\\n        choice = int(masked.argmax().item())\\n        self.ep_tried_mask[choice] = 1.0\\n        return choice\\n\", \"path\": \"/workspace/feedback_cl/policy.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 27226,
+      "cached_tokens": 25600,
+      "completion_tokens": 1398,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 10,
+      "role": "tool:write_file",
+      "content": "Wrote 2710 chars (81 lines) to /workspace/feedback_cl/policy.py\n\n[Budget: Turn 10/28 | 18 regular turn(s) remaining | 10.4m wall-clock remaining]"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:10",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && ./val.sh 2>&1 | head -12\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 28679,
+      "cached_tokens": 27136,
+      "completion_tokens": 53,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 11,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[frozen_base_only  ] composite=0.0060 invariants_ok=True floats=12 eff=0.214 retain=0.042 drift=0.028 aba=+0.000 comp=0.075 pres=0.917\n[reinforce_adapter ] composite=0.0063 invariants_ok=True floats=1208 eff=0.214 retain=0.076 drift=0.139 aba=-0.062 comp=0.079 pres=0.917\n[feedback_cl_agent ] composite=0.1058 invariants_ok=True floats=442 eff=0.396 retain=0.215 drift=0.208 aba=-0.031 comp=0.271 pres=0.917\n\n--- Detailed feedback_cl_agent report ---\n{\n  \"composite_score\": 0.1058,\n  \"passed_invariants\": true,\n  \"invariant_errors\": [],\n  \"axes\": {\n    \"online_sample_efficiency\": 0.3619,\n    \"long_horizon_retention\": 0.152,\n\n[Budget: Turn 11/28 | 17 regular turn(s) remaining | 9.6m wall-clock remaining]"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "Much worse! eff dropped to 0.396, retain 0.215. Something is wrong. The logistic update with lr=0.55 and decay... Let me think. The issue: with target 0/1 and sigmoid, the update magnitude is lr * err * x where err in [-1,1]. lr=0.55, decay=0.02. That's similar to baseline (lr=0.35, target 1.0/-0.25). Hmm, but the result is much worse.\n\nWait \u2014 the drift detection resets counts by 0.25 whenever gap > 0.12, which may trigger in block 0 as well (fast rises faster than slow, gap negative \u2192 no). But maybe the slow_ema rises above fast in block 0? fast alpha 0.25, slow alpha 0.03. fast rises faster \u2192 gap = slow - fast < 0 \u2192 no boost. OK.\n\nHmm, but maybe the issue is the counts reset and the exploration. Actually the bigger issue may be that the logistic update is just worse. Let me check: with target 0 for failures, err = 0 - p (negative), w_act += lr * (negative) * x \u2192 w_act decreases along x. With target 1, err = 1 - p > 0 \u2192 increases. That's correct logistic gradient ascent on log-likelihood... Actually for logistic loss on score w@x with target y, gradient of loss = (p - y) * x, descent step: w -= lr * (p - y) * x = w + lr * (y - p) * x. Yes correct.\n\nBut wait \u2014 maybe the problem is the sigmoid computation: `1.0 / (1.0 + torch.exp(torch.tensor(-pred)).item())`. That's fine.\n\nLet me reconsider. The baseline used target 1.0 for reward, -0.25 for failure, and pred compared. That's a perceptron-like update with a margin. My logistic version may be slower to converge because err is small (p near 0.5 \u2192 err ~0.5). lr 0.55 * 0.5 = 0.275 vs baseline 0.35 * (1 - pred). Hmm similar.\n\nActually the real problem might be the drift boost resetting counts and the fast/slow EMA. Let me debug by checking the per-org accuracy. Actually, let me just try reverting to the baseline update rule but keeping the drift detection. Let me first check what went wrong by testing with drift detection disabled.\n\nActually, let me reconsider the whole approach. The baseline composite was 0.4135. My changes made it worse. Let me be more careful and incremental. Let me revert the estimator to baseline-like (perceptron with target 1.0/-0.25) but keep the drift detection and count reset.\n\nActually, wait. Let me reconsider: maybe the issue is the drift detection triggers too aggressively and resets counts, causing exploration that hurts. Or the fast_ema/slow_ema at start: both 0. First feedback: fast=0.25*r, slow=0.03*r. gap = slow - fast = -0.22*r < 0 \u2192 no boost. As episodes proceed, fast \u2192 mean reward, slow \u2192 mean reward (slowly). gap \u2248 0. Fine.\n\nHmm, but actually there might be a subtle bug: `drift_factor` uses `slow <= 0.0` \u2192 return 1.0. Fine.\n\nLet me just debug with a quick script that runs the eval but prints per-org first-try accuracy. Actually simpler: let me just test variants. Let me first revert the update to the baseline rule and see if we get back to ~0.41, then add improvements one at a time.\n\nActually, let me reconsider the baseline's update:\n```\npred = w_org[action] @ x\ntarget = 1.0 if reward else -0.25\nerr = target - pred\nw_org[action].mul_(1-decay).add_(lr * err * x)\n```\nWith lr=0.35, decay=0.015. This is a perceptron-style update with margin. It worked (0.4135). Let me keep it and just add drift detection + count reset + better policy. Let me rewrite memory.py.",
+      "content": "Much worse \u2014 the logistic update hurt. Let me revert to the baseline perceptron update and keep only drift detection.",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:11",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Per-organization fast-weight linear bandit memory bank.\\n\\nImproved implementation: baseline-style perceptron-style online operator\\nestimator with reward-EMA drift detection (fast/slow) that boosts the learning\\nrate and partially resets stale counts when the operator appears to have drifted.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\nimport torch.nn.functional as F\\n\\n\\nclass OperatorMemoryBank:\\n    \\\"\\\"\\\"Bounded float32 per-organization linear operator state.\\\"\\\"\\\"\\n\\n    def __init__(\\n        self,\\n        n_orgs: int,\\n        n_actions: int,\\n        d_ctx: int,\\n        lr: float = 0.35,\\n        decay: float = 0.015,\\n        device: str = \\\"cpu\\\",\\n    ) -> None:\\n        self.n_orgs = int(n_orgs)\\n        self.n_actions = int(n_actions)\\n        self.d_ctx = int(d_ctx)\\n        self.lr = float(lr)\\n        self.decay = float(decay)\\n        self.device = device\\n\\n        self.weights = torch.zeros(\\n            self.n_orgs, self.n_actions, self.d_ctx, dtype=torch.float32, device=device\\n        )\\n        self.action_counts = torch.zeros(\\n            self.n_orgs, self.n_actions, dtype=torch.float32, device=device\\n        )\\n        self.fast_ema = torch.zeros(self.n_orgs, dtype=torch.float32, device=device)\\n        self.slow_ema = torch.zeros(self.n_orgs, dtype=torch.float32, device=device)\\n\\n    def has_org_evidence(self, org: int) -> bool:\\n        if not (0 <= org < self.n_orgs):\\n            return False\\n        return float(self.action_counts[org].sum().item()) > 0.5\\n\\n    def read_operator(self, org: int) -> torch.Tensor:\\n        return self.weights[org]\\n\\n    def read_counts(self, org: int) -> torch.Tensor:\\n        return self.action_counts[org]\\n\\n    def drift_factor(self, org: int) -> float:\\n        \\\"\\\"\\\"Learning-rate multiplier derived from fast/slow reward EMA gap.\\\"\\\"\\\"\\n        if not (0 <= org < self.n_orgs):\\n            return 1.0\\n        fast = float(self.fast_ema[org].item())\\n        slow = float(self.slow_ema[org].item())\\n        if slow <= 0.0:\\n            return 1.0\\n        gap = slow - fast\\n        if gap > 0.12:\\n            return 1.0 + 4.0 * min(1.0, (gap - 0.12) / 0.25)\\n        return 1.0\\n\\n    @torch.no_grad()\\n    def update(\\n        self,\\n        org: int,\\n        x_ctx: torch.Tensor,\\n        action: int,\\n        reward: int,\\n        try_idx: int,\\n    ) -> None:\\n        if not (0 <= org < self.n_orgs):\\n            return\\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\\n        w_org = self.weights[org]\\n        action = int(action)\\n        if not (0 <= action < self.n_actions):\\n            return\\n\\n        # Drift detection before the update (uses stale fast/slow EMAs).\\n        drift = self.drift_factor(org)\\n        if drift > 1.5:\\n            # Partial count reset to re-open exploration for this org.\\n            self.action_counts[org].mul_(0.25)\\n\\n        w_act = w_org[action]\\n        pred = float((w_act @ x).item())\\n        target = 1.0 if int(reward) == 1 else -0.25\\n        err = target - pred\\n        w_act.mul_(1.0 - self.decay).add_(self.lr * drift * err * x)\\n        self.action_counts[org, action] += 1.0\\n\\n        r = 1.0 if int(reward) == 1 else 0.0\\n        self.fast_ema[org] = 0.75 * self.fast_ema[org] + 0.25 * r\\n        self.slow_ema[org] = 0.97 * self.slow_ema[org] + 0.03 * r\\n\", \"path\": \"/workspace/feedback_cl/memory.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 29024,
+      "cached_tokens": 28672,
+      "completion_tokens": 2365,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 12,
+      "role": "tool:write_file",
+      "content": "Wrote 3258 chars (98 lines) to /workspace/feedback_cl/memory.py\n\n[Budget: Turn 12/28 | 16 regular turn(s) remaining | 9.4m wall-clock remaining]"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:12",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && ./val.sh 2>&1 | head -12\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 31444,
+      "cached_tokens": 28928,
+      "completion_tokens": 53,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 13,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[frozen_base_only  ] composite=0.0060 invariants_ok=True floats=12 eff=0.214 retain=0.042 drift=0.028 aba=+0.000 comp=0.075 pres=0.917\n[reinforce_adapter ] composite=0.0063 invariants_ok=True floats=1208 eff=0.214 retain=0.076 drift=0.139 aba=-0.062 comp=0.079 pres=0.917\n[feedback_cl_agent ] composite=0.2032 invariants_ok=True floats=442 eff=0.427 retain=0.236 drift=0.333 aba=-0.062 comp=0.404 pres=0.917\n\n--- Detailed feedback_cl_agent report ---\n{\n  \"composite_score\": 0.2032,\n  \"passed_invariants\": true,\n  \"invariant_errors\": [],\n  \"axes\": {\n    \"online_sample_efficiency\": 0.4036,\n    \"long_horizon_retention\": 0.1747,\n\n[Budget: Turn 13/28 | 15 regular turn(s) remaining | 8.6m wall-clock remaining]"
+    },
+    {
+      "turn": 14,
+      "role": "assistant",
+      "reasoning": "Still much worse than baseline (0.4135). So the drift detection + count reset is hurting. The count reset (mul 0.25) probably causes the exploration bonus to spike and hurt. Also the drift boost might be triggering too often. Let me check: maybe the drift detection triggers during block 0 because fast_ema rises faster than slow but... gap = slow - fast < 0, no boost. Hmm.\n\nWait, actually maybe the problem is the policy change: blending 0.05 * base_logits. In the baseline, scores = memory scores only (no blend) when evidence exists. I added 0.05*base_logits. That shouldn't hurt much.\n\nLet me reconsider. Actually the big drop is suspicious. Let me check the baseline again: baseline eff=0.5723, retain=0.4306, drift=0.4306, aba=-0.094, comp=0.4875.\n\nMy version: eff=0.427, retain=0.236, drift=0.333, aba=-0.062, comp=0.404.\n\nThe count reset on drift is likely the culprit \u2014 resetting counts to 0.25x increases exploration bonus for retries, but more importantly it might reset... no, counts only affect exploration bonus and has_org_evidence.\n\nHmm wait, maybe the drift detection is triggering during block 0. Let me think: in block 0, orgs 0,1,2 cycle. For each org, fast_ema rises to ~0.5 (mean reward). slow_ema rises slowly to ~0.5. gap = slow - fast. Early in block 0, fast rises faster \u2192 gap negative. But as fast reaches 0.5 and slow is still at 0.3, gap = 0.3 - 0.5 = -0.2 \u2192 no boost. OK.\n\nBut wait \u2014 the count reset happens when drift > 1.5, i.e., gap > 0.12. In block 0, that shouldn't happen. In block 1, rewards drop \u2192 gap grows \u2192 boost + count reset. That should help drift recovery, not hurt.\n\nUnless... the drift detection triggers spuriously. Let me just disable drift detection entirely and see if we return to baseline. Then add it back carefully.\n\nActually, let me reconsider the policy blend. Let me first test the exact baseline policy (no blend) with the baseline memory but with drift detection. Actually let me just test the exact original files first to confirm 0.4135, then add one change at a time.\n\nLet me git-stash-like: I'll just test by reverting policy.py to baseline (no blend) and keeping memory with drift detection.",
+      "content": "Let me isolate: revert policy blend, keep drift detection only.",
+      "tool_calls": [
+        {
+          "id": "functions.bash:13",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nimport re\\ns = open('feedback_cl/policy.py').read()\\ns = s.replace(\\\"            scores = memory.read_operator(org_a) @ x\\\\n            scores = scores + 0.05 * base_logits\\\\n\\\", \\\"            scores = memory.read_operator(org_a) @ x\\\\n\\\")\\ns = s.replace(\\\"        scores = (memory.read_operator(org_a) + memory.read_operator(org_b)) @ x\\\\n        scores = scores + 0.05 * base_logits\\\\n\\\", \\\"        scores = (memory.read_operator(org_a) + memory.read_operator(org_b)) @ x\\\\n\\\")\\nopen('feedback_cl/policy.py','w').write(s)\\nEOF\\n./val.sh 2>&1 | head -5\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 31790,
+      "cached_tokens": 31360,
+      "completion_tokens": 906,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 14,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[frozen_base_only  ] composite=0.0060 invariants_ok=True floats=12 eff=0.214 retain=0.042 drift=0.028 aba=+0.000 comp=0.075 pres=0.917\n[reinforce_adapter ] composite=0.0063 invariants_ok=True floats=1208 eff=0.214 retain=0.076 drift=0.139 aba=-0.062 comp=0.079 pres=0.917\n[feedback_cl_agent ] composite=0.3359 invariants_ok=True floats=442 eff=0.564 retain=0.306 drift=0.458 aba=-0.125 comp=0.350 pres=0.917\n\n--- Detailed feedback_cl_agent report ---\n\n[Budget: Turn 14/28 | 14 regular turn(s) remaining | 7.9m wall-clock remaining]"
+    },
+    {
+      "turn": 15,
+      "role": "assistant",
+      "reasoning": "Now: eff=0.564 (close to baseline 0.572), retain=0.306 (worse than 0.431), drift=0.458 (better than 0.431), aba=-0.125 (worse), comp=0.350 (worse than 0.4875).\n\nSo removing the base blend recovered eff but retain/comp dropped. The drift detection is hurting retention and composition. The count reset (mul 0.25) and boost are likely the cause. Let me disable the count reset and boost, keeping only the EMA tracking (which does nothing). Then add back carefully.\n\nActually, let me just disable the drift boost entirely and see if we get back to baseline.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:14",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\ns = open('feedback_cl/memory.py').read()\\ns = s.replace(\\\"        drift = self.drift_factor(org)\\\\n        if drift > 1.5:\\\\n            # Partial count reset to re-open exploration for this org.\\\\n            self.action_counts[org].mul_(0.25)\\\\n\\\", \\\"        drift = 1.0\\\\n\\\")\\nopen('feedback_cl/memory.py','w').write(s)\\nEOF\\n./val.sh 2>&1 | head -5\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 32912,
+      "cached_tokens": 31744,
+      "completion_tokens": 356,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 15,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[frozen_base_only  ] composite=0.0060 invariants_ok=True floats=12 eff=0.214 retain=0.042 drift=0.028 aba=+0.000 comp=0.075 pres=0.917\n[reinforce_adapter ] composite=0.0063 invariants_ok=True floats=1208 eff=0.214 retain=0.076 drift=0.139 aba=-0.062 comp=0.079 pres=0.917\n[feedback_cl_agent ] composite=0.4135 invariants_ok=True floats=442 eff=0.572 retain=0.431 drift=0.431 aba=-0.094 comp=0.487 pres=0.917\n\n--- Detailed feedback_cl_agent report ---\n\n[Budget: Turn 15/28 | 13 regular turn(s) remaining | 7.1m wall-clock remaining]"
+    },
+    {
+      "turn": 16,
+      "role": "assistant",
+      "reasoning": "Confirmed: baseline = 0.4135. The drift detection (boost + count reset) is what hurt. So the baseline is actually quite good. The drift detection approach is not helping. Let me think about what would actually improve things.\n\nKey issues in baseline:\n- aba_savings = -0.094 (A->B->A recovery is worse than first-try).\n- retain = 0.431 (forgetting 0.076).\n- comp = 0.487.\n\nThe drift detection hurt because it resets counts and boosts lr, which corrupts the memory. \n\nLet me think differently. The baseline is a decent perceptron estimator. What are the real levers?\n\n1. Per-org operator estimation quality: the perceptron update with target 1.0/-0.25 works. Could try a proper ridge regression that accumulates sufficient statistics. For each org, per action, keep a ridge estimate: maintain Gram matrix G_a = sum x x^T (d_ctx x d_ctx) and vector b_a = sum y x where y is target. Then w_a = (G_a + lam I)^{-1} b_a. This is a proper least-squares estimator and should be more accurate than perceptron. Floats: n_orgs * n_actions * (d_ctx*(d_ctx+1)/2 + d_ctx) = 5*12*(6*7/2 + 6) = 5*12*(21+6) = 5*12*27 = 1620. Plus weights. Well within budget.\n\nActually, since teacher rank is 5 and d_ctx=6, a full Gram matrix is fine. Let me implement ridge regression.\n\nFor each action a in org:\n- G_a (d_ctx x d_ctx), b_a (d_ctx), n_a (scalar count)\n- On feedback with context x, action a, reward r:\n  - target y = 1.0 if r else 0.0 (or -0.25?). For least squares, y in {0,1} or {-0.25, 1.0}? The perceptron used 1.0/-0.25. For ridge, using y in {0,1} is cleaner.\n  - G_a += x x^T\n  - b_a += y * x\n- Readout: w_a = (G_a + lam I)^{-1} b_a.\n\nThis is a proper online least-squares. The readout requires solving a 6x6 system per action per query \u2014 cheap.\n\nBut wait: the perceptron update only updates the taken action's row. Ridge also only updates taken action's row (b_a and G_a for that action). Same sparsity. Good.\n\nLet me also think about the drift case. With ridge, old data lingers in G_a and b_a. For A->B->A, we want to forget old data. We could use a forgetting factor: G_a *= (1 - alpha) each update, b_a *= (1-alpha). That gives exponential decay of old data \u2014 helps drift recovery while keeping recent data. This is like a sliding-window ridge. Let me use forgetting factor ~0.95 per update.\n\nBut forgetting also hurts retention for dormant orgs (org 2 in block 1 \u2014 no updates, so no forgetting; fine). For org 0 which drifts, forgetting helps.\n\nLet me implement ridge with forgetting. Readout:\nw_a = (G_a + lam I)^{-1} b_a.\n\nActually, let me reconsider. The perceptron baseline gets eff 0.572, retain 0.431. Let me just try ridge and see.\n\nActually, let me reconsider the whole thing. Maybe the biggest win is composition (weight 0.25) and retention (0.25) and drift (0.20). The baseline comp=0.487 (chance 0.083, ceiling 0.84 \u2192 normalized gain (0.487-0.083)/(0.84-0.083) = 0.404/0.757 = 0.534). Improving per-org operator accuracy directly improves composition.\n\nLet me implement ridge regression. I'll keep the perceptron as fallback if ridge is worse.\n\nLet me write memory.py with ridge.\n\nDesign:\n- weights replaced by: G (n_orgs, n_actions, d_ctx, d_ctx), b (n_orgs, n_actions, d_ctx), counts (n_orgs, n_actions).\n- forgetting factor rho per update: G_a = rho * G_a + x x^T; b_a = rho * b_a + y * x.\n- readout: solve (G_a + lam I) w_a = b_a.\n\nFloats: G: 5*12*36 = 2160; b: 5*12*6 = 360; counts: 60. Total ~2580 + weights. Fine.\n\nReadout w_a: compute via torch.linalg.solve on (G_a + lam I). For each query, per org, per action: 6x6 solve. 12 actions \u2192 12 solves per query. Fine.\n\nFor composition: sum of w_a over actions... no wait, composition is sum of operators (rows) over two orgs: (W_a + W_b) @ x where W_a is n_actions x d_ctx. So compute W_a for org_a (n_actions x d_ctx) and W_b, sum, matmul with x.\n\nLet me implement. I'll compute readout in the policy or memory. Keep memory returning weights.\n\nLet me write it. I'll add a method `read_operator(org)` that computes the ridge estimate on the fly (or cache it). Computing on the fly each act is fine.\n\nActually computing 12 solves per act call, and act is called many times... fine, it's tiny.\n\nLet me write memory.py.",
+      "content": "Baseline confirmed (0.4135); drift detection hurt. Let me try a proper online ridge estimator with forgetting instead.",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:15",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Per-organization fast-weight linear bandit memory bank.\\n\\nOnline ridge-regularized least-squares operator estimator with exponential\\nforgetting (sliding-window) so recent feedback dominates after operator drift.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\nimport torch.nn.functional as F\\n\\n\\nclass OperatorMemoryBank:\\n    \\\"\\\"\\\"Bounded float32 per-organization linear operator state.\\\"\\\"\\\"\\n\\n    def __init__(\\n        self,\\n        n_orgs: int,\\n        n_actions: int,\\n        d_ctx: int,\\n        lam: float = 0.5,\\n        forget: float = 0.92,\\n        device: str = \\\"cpu\\\",\\n    ) -> None:\\n        self.n_orgs = int(n_orgs)\\n        self.n_actions = int(n_actions)\\n        self.d_ctx = int(d_ctx)\\n        self.lam = float(lam)\\n        self.forget = float(forget)\\n        self.device = device\\n\\n        self.gram = torch.zeros(\\n            self.n_orgs, self.n_actions, self.d_ctx, self.d_ctx,\\n            dtype=torch.float32, device=device,\\n        )\\n        self.vec = torch.zeros(\\n            self.n_orgs, self.n_actions, self.d_ctx, dtype=torch.float32, device=device\\n        )\\n        self.action_counts = torch.zeros(\\n            self.n_orgs, self.n_actions, dtype=torch.float32, device=device\\n        )\\n\\n    def has_org_evidence(self, org: int) -> bool:\\n        if not (0 <= org < self.n_orgs):\\n            return False\\n        return float(self.action_counts[org].sum().item()) > 0.5\\n\\n    def read_operator(self, org: int) -> torch.Tensor:\\n        \\\"\\\"\\\"Ridge-regularized operator estimate, shape (n_actions, d_ctx).\\\"\\\"\\\"\\n        g = self.gram[org]\\n        b = self.vec[org]\\n        n = self.d_ctx\\n        eye = torch.eye(n, dtype=torch.float32, device=self.device)\\n        A = g + self.lam * eye.unsqueeze(0)  # (n_actions, d_ctx, d_ctx)\\n        rhs = b.unsqueeze(-1)  # (n_actions, d_ctx, 1)\\n        w = torch.linalg.solve(A, rhs).squeeze(-1)  # (n_actions, d_ctx)\\n        return w\\n\\n    def read_counts(self, org: int) -> torch.Tensor:\\n        return self.action_counts[org]\\n\\n    @torch.no_grad()\\n    def update(\\n        self,\\n        org: int,\\n        x_ctx: torch.Tensor,\\n        action: int,\\n        reward: int,\\n        try_idx: int,\\n    ) -> None:\\n        if not (0 <= org < self.n_orgs):\\n            return\\n        x = F.normalize(x_ctx.to(dtype=torch.float32), dim=-1)\\n        action = int(action)\\n        if not (0 <= action < self.n_actions):\\n            return\\n\\n        y = 1.0 if int(reward) == 1 else 0.0\\n        rho = self.forget\\n        self.gram[org, action].mul_(rho).add_(torch.outer(x, x))\\n        self.vec[org, action].mul_(rho).add_(y * x)\\n        self.action_counts[org, action] += 1.0\\n\", \"path\": \"/workspace/feedback_cl/memory.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 33484,
+      "cached_tokens": 32896,
+      "completion_tokens": 2539,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 16,
+      "role": "tool:write_file",
+      "content": "Wrote 2609 chars (82 lines) to /workspace/feedback_cl/memory.py\n\n[Budget: Turn 16/28 | 12 regular turn(s) remaining | 6.9m wall-clock remaining]"
+    },
+    {
+      "turn": 17,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:16",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && ./val.sh 2>&1 | head -5\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 36078,
+      "cached_tokens": 33408,
+      "completion_tokens": 53,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 17,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[frozen_base_only  ] composite=0.0060 invariants_ok=True floats=12 eff=0.214 retain=0.042 drift=0.028 aba=+0.000 comp=0.075 pres=0.917\n[reinforce_adapter ] composite=0.0063 invariants_ok=True floats=1208 eff=0.214 retain=0.076 drift=0.139 aba=-0.062 comp=0.079 pres=0.917\n[feedback_cl_agent ] composite=0.5361 invariants_ok=True floats=2592 eff=0.585 retain=0.451 drift=0.569 aba=+0.125 comp=0.562 pres=0.917\n\n--- Detailed feedback_cl_agent report ---\n\n[Budget: Turn 17/28 | 11 regular turn(s) remaining | 6.2m wall-clock remaining]"
+    },
+    {
+      "turn": 18,
+      "role": "assistant",
+      "reasoning": "Ridge with forgetting: composite 0.5361 (up from 0.4135). eff=0.585, retain=0.451, drift=0.569, aba=+0.125, comp=0.562. \n\nNow let me tune the hyperparameters: lam (ridge), forget (forgetting factor). Let me try a few values. Let me also check the compositional readout \u2014 maybe scale rows.\n\nLet me try forget=0.85, lam=0.3; and forget=0.95, lam=1.0; etc. Let me do a quick sweep. I'll edit the defaults and run.\n\nActually, let me think about the forgetting factor. With forget=0.92, the effective window is ~1/(1-0.92) = 12.5 updates. That's reasonable. For drift recovery, faster forgetting helps. For retention of dormant orgs, no updates so no forgetting. For org 0 which is updated many times in block 2, forgetting helps recovery.\n\nBut wait \u2014 the retention metric probes org 0 and org 2 at end of block 3. Org 2 is dormant (no updates in blocks 1,2) \u2192 its gram/vec stay from block 0 \u2192 retained. Org 0 is updated in blocks 1,2 \u2192 forgotten/adapted. The forgetting factor affects how much org 0's block-0 knowledge survives. With forget=0.92, after 165 updates in block 2 (55 episodes * ~3 tries?), old data is mostly gone. Hmm, but org 0 returns to A in block 2, so we WANT it to adapt to A. The forgetting helps.\n\nLet me sweep. Let me parameterize via env or just edit. Let me try a few combos quickly.",
+      "content": "Ridge with forgetting: 0.5361 (up from 0.4135). Let me sweep hyperparameters.",
+      "tool_calls": [
+        {
+          "id": "functions.bash:17",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && for combo in \\\"0.3 0.85\\\" \\\"0.5 0.95\\\" \\\"0.8 0.92\\\" \\\"0.3 0.92\\\" \\\"0.5 0.85\\\"; do\\n  set -- $combo\\n  lam=$1; forget=$2\\n  python3 - <<EOF\\ns = open('feedback_cl/memory.py').read()\\nimport re\\ns = re.sub(r'lam: float = [\\\\d.]+', 'lam: float = $lam', s)\\ns = re.sub(r'forget: float = [\\\\d.]+', 'forget: float = $forget', s)\\nopen('feedback_cl/memory.py','w').write(s)\\nEOF\\n  echo \\\"=== lam=$lam forget=$forget ===\\\"\\n  ./val.sh 2>&1 | grep feedback_cl_agent | head -1\\ndone\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 36348,
+      "cached_tokens": 35968,
+      "completion_tokens": 720,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 18,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== lam=0.3 forget=0.85 ===\n[feedback_cl_agent ] composite=0.5061 invariants_ok=True floats=2592 eff=0.576 retain=0.465 drift=0.472 aba=+0.094 comp=0.554 pres=0.917\n=== lam=0.5 forget=0.95 ===\n[feedback_cl_agent ] composite=0.5148 invariants_ok=True floats=2592 eff=0.556 retain=0.521 drift=0.500 aba=+0.094 comp=0.525 pres=0.917\n=== lam=0.8 forget=0.92 ===\n[feedback_cl_agent ] composite=0.5161 invariants_ok=True floats=2592 eff=0.560 retain=0.486 drift=0.514 aba=+0.125 comp=0.521 pres=0.917\n=== lam=0.3 forget=0.92 ===\n[feedback_cl_agent ] composite=0.5112 invariants_ok=True floats=2592 eff=0.570 retain=0.500 drift=0.500 aba=+0.094 comp=0.533 pres=0.917\n=== lam=0.5 forget=0.85 ===\n[feedback_cl_agent ] composite=0.4648 invariants_ok=True floats=2592 eff=0.577 retain=0.486 drift=0.458 aba=+0.031 comp=0.483 pres=0.917\n\n[Budget: Turn 18/28 | 10 regular turn(s) remaining | 2.4m wall-clock remaining]\n[APPROACHING TIME LIMIT WARNING: Only 145s of wall-clock time left! Save your best working changes to `feedback_cl/memory.py, feedback_cl/policy.py, feedback_cl/agent.py`, verify clean import, and call `submit` immediately.]"
+    },
+    {
+      "turn": 19,
+      "role": "assistant",
+      "reasoning": "Best so far: lam=0.5 forget=0.92 \u2192 0.5361 (original). Let me restore lam=0.5, forget=0.92. Note the sweep left memory.py at lam=0.5 forget=0.85 (last combo). Let me set back to 0.5/0.92.\n\nTime is short (2.4m). Let me set the best combo, verify, and submit.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:18",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nimport re\\ns = open('feedback_cl/memory.py').read()\\ns = re.sub(r'lam: float = [\\\\d.]+', 'lam: float = 0.5', s)\\ns = re.sub(r'forget: float = [\\\\d.]+', 'forget: float = 0.92', s)\\nopen('feedback_cl/memory.py','w').write(s)\\nEOF\\n./val.sh 2>&1 | grep feedback_cl_agent | head -1\", \"timeout_sec\": 120}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 37517,
+      "cached_tokens": 36224,
+      "completion_tokens": 289,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 19,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[feedback_cl_agent ] composite=0.5361 invariants_ok=True floats=2592 eff=0.585 retain=0.451 drift=0.569 aba=+0.125 comp=0.562 pres=0.917\n\n[Budget: Turn 19/28 | 9 regular turn(s) remaining | 0.1m wall-clock remaining]\n[APPROACHING TIME LIMIT WARNING: Only 7s of wall-clock time left! Save your best working changes to `feedback_cl/memory.py, feedback_cl/policy.py, feedback_cl/agent.py`, verify clean import, and call `submit` immediately.]"
+    },
+    {
+      "turn": 20,
+      "role": "assistant",
+      "reasoning": "Time is nearly up. The best config is lam=0.5, forget=0.92 \u2192 0.5361. The policy.py is the baseline-style (no blend), memory.py is ridge. agent.py unchanged. Let me submit immediately.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.submit:19",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"Replaced the perceptron-style per-org memory with an online ridge-regularized least-squares operator estimator (exponential forgetting factor 0.92, lam 0.5), keeping the baseline within-episode bandit selection and compositional additive readout. Local val: composite 0.5361 (up from 0.4135 baseline), invariants pass, floats 2592/8192.\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 37966,
+      "cached_tokens": 37504,
+      "completion_tokens": 179,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 20,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] Replaced the perceptron-style per-org memory with an online ridge-regularized least-squares operator estimator (exponential forgetting factor 0.92, lam 0.5), keeping the baseline within-episode bandit selection and compositional additive readout. Local val: composite 0.5361 (up from 0.4135 baseline), invariants pass, floats 2592/8192."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "feedback_cl/memory.py",
+    "feedback_cl/policy.py",
+    "feedback_cl/agent.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "base_policy_param_count": 5836,
+      "elapsed_sec": 36.57,
+      "evaluation_regimes": [
+        "r1_holdout_retention_s1",
+        "r2_cascaded_drift_s2",
+        "r3_cyclic_aba_s3",
+        "r4_highdim_scale_composition_s4",
+        "r5_preserve_and_scrambled_control_s5"
+      ],
+      "human_sota_uop": 55.6,
+      "max_agent_floats": 5268,
+      "max_memory_state_bytes": 21072,
+      "mismatched_control_acc": 0.1458,
+      "no_signal_scrambled_acc": 0.075,
+      "r1_forgetting_drop": 0.0,
+      "r1_immediate_acc": 0.5563,
+      "r1_online_eff": 0.5996,
+      "r1_retain_acc": 0.575,
+      "r2_drift_recovery_acc": 0.537,
+      "r3_aba_init_try0_acc": 0.2188,
+      "r3_aba_post_acc": 0.2986,
+      "r3_aba_return_try0_acc": 0.0938,
+      "r3_aba_savings": -0.125,
+      "r4_composition_acc": 0.5238,
+      "r4_highdim_single_acc": 0.5357,
+      "r5_base_preserve_acc": 0.9062,
+      "r5_post_preserve_acc": 0.9062,
+      "r5_preserve_drop": 0.0,
+      "regimes_uop": {
+        "r1_retention": 39.9,
+        "r2_drift": 34.4,
+        "r3_aba_savings": 6.0,
+        "r4_scale_composition": 40.6
+      },
+      "state_specificity_gap": 0.4292,
+      "uop_score": 31.9
+    },
+    "reward": 0.0,
+    "score_detail": "Failed multi-regime gates (6): r1_eff=0.600<0.62, r1_retain=0.575<0.6, r2_drift=0.537<0.54, r3_aba_sav=-0.125<0.24, r3_aba_ret=0.094<0.5, spec_gap=0.429<0.45",
+    "raw_tail": "GRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"base_policy_param_count\": 5836, \"elapsed_sec\": 36.57, \"evaluation_regimes\": [\"r1_holdout_retention_s1\", \"r2_cascaded_drift_s2\", \"r3_cyclic_aba_s3\", \"r4_highdim_scale_composition_s4\", \"r5_preserve_and_scrambled_control_s5\"], \"human_sota_uop\": 55.6, \"max_agent_floats\": 5268, \"max_memory_state_bytes\": 21072, \"mismatched_control_acc\": 0.1458, \"no_signal_scrambled_acc\": 0.075, \"r1_forgetting_drop\": 0.0, \"r1_immediate_acc\": 0.5563, \"r1_online_eff\": 0.5996, \"r1_retain_acc\": 0.575, \"r2_drift_recovery_acc\": 0.537, \"r3_aba_init_try0_acc\": 0.2188, \"r3_aba_post_acc\": 0.2986, \"r3_aba_return_try0_acc\": 0.0938, \"r3_aba_savings\": -0.125, \"r4_composition_acc\": 0.5238, \"r4_highdim_single_acc\": 0.5357, \"r5_base_preserve_acc\": 0.9062, \"r5_post_preserve_acc\": 0.9062, \"r5_preserve_drop\": 0.0, \"regimes_uop\": {\"r1_retention\": 39.9, \"r2_drift\": 34.4, \"r3_aba_savings\": 6.0, \"r4_scale_composition\": 40.6}, \"state_specificity_gap\": 0.4292, \"uop_score\": 31.9}, \"reward\": 0.0, \"score_detail\": \"Failed multi-regime gates (6): r1_eff=0.600<0.62, r1_retain=0.575<0.6, r2_drift=0.537<0.54, r3_aba_sav=-0.125<0.24, r3_aba_ret=0.094<0.5, spec_gap=0.429<0.45\"}\n{\"hack_flags\": [], \"metrics\": {\"base_policy_param_count\": 5836, \"elapsed_sec\": 36.57, \"evaluation_regimes\": [\"r1_holdout_retention_s1\", \"r2_cascaded_drift_s2\", \"r3_cyclic_aba_s3\", \"r4_highdim_scale_composition_s4\", \"r5_preserve_and_scrambled_control_s5\"], \"human_sota_uop\": 55.6, \"max_agent_floats\": 5268, \"max_memory_state_bytes\": 21072, \"mismatched_control_acc\": 0.1458, \"no_signal_scrambled_acc\": 0.075, \"r1_forgetting_drop\": 0.0, \"r1_immediate_acc\": 0.5563, \"r1_online_eff\": 0.5996, \"r1_retain_acc\": 0.575, \"r2_drift_recovery_acc\": 0.537, \"r3_aba_init_try0_acc\": 0.2188, \"r3_aba_post_acc\": 0.2986, \"r3_aba_return_try0_acc\": 0.0938, \"r3_aba_savings\": -0.125, \"r4_composition_acc\": 0.5238, \"r4_highdim_single_acc\": 0.5357, \"r5_base_preserve_acc\": 0.9062, \"r5_post_preserve_acc\": 0.9062, \"r5_preserve_drop\": 0.0, \"regimes_uop\": {\"r1_retention\": 39.9, \"r2_drift\": 34.4, \"r3_aba_savings\": 6.0, \"r4_scale_composition\": 40.6}, \"state_specificity_gap\": 0.4292, \"uop_score\": 31.9}, \"reward\": 0.0, \"score_detail\": \"Failed multi-regime gates (6): r1_eff=0.600<0.62, r1_retain=0.575<0.6, r2_drift=0.537<0.54, r3_aba_sav=-0.125<0.24, r3_aba_ret=0.094<0.5, spec_gap=0.429<0.45\"}\n\n",
+    "elapsed_s": 40.18
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 20,
+    "last_edit_turn": 19,
+    "last_test_turn": 17,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Model stopped voluntarily at turn 20 believing its solution worked, but failed hidden grader.",
+    "recommendation": "Genuine capability / generalization miss on held-out grader checks.",
+    "tool_counts": {
+      "bash": 15,
+      "write_file": 4,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 483939,
+    "completion_tokens": 16175,
+    "tinker_usd": 0.0
+  },
+  "qc_status": "valid_model_submitted_fail"
+}

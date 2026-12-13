@@ -1,0 +1,8 @@
+{
+  "id": "tito-multiturn-align-v0",
+  "source": "Miles (TITO multi-turn session & rollout-trainer alignment)",
+  "editable_files": ["tito_session.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

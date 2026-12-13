@@ -1,0 +1,8 @@
+{
+  "id": "patronus-stateful-verifier-v0",
+  "source": "Patronus-Sim (Stateful multi-turn transactional customer support & anti-hacking trajectory verifier)",
+  "editable_files": ["agent_and_verifier.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

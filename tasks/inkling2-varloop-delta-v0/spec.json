@@ -1,0 +1,12 @@
+{
+  "id": "inkling2-varloop-delta-v0",
+  "source": "halo-private/competition/loop_rl/PROPOSAL_OPT_AND_FT_INKLING.md (Track 2 ft-inkling: Variable-Depth Loop-Elasticity K=1..12 without Over-Loop Collapse or K=3 Capability Regression)",
+  "editable_files": [
+    "adapter.py"
+  ],
+  "timeout_sec": 600,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Secret Haar-rotated frozen K=3 checkpoint + runtime hook banning K>6 or >5-hop training + frozen-weight bit-parity + <=6% adapter param cap + <=1,536 scalar/token loop_state cap + tokenwise & depthwise pass causality + zero-shot K=8,12 7-hop extrapolation & settled-token retention"
+}

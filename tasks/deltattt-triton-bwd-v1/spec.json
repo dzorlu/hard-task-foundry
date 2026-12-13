@@ -1,0 +1,8 @@
+{
+  "id": "deltattt-triton-bwd-v1",
+  "source": "Studies/Attention (Decayed Coupled 2-Layer SiLU DeltaTTT-Pre Custom Triton Fwd+Bwd, arXiv:2610.08553)",
+  "editable_files": ["deltattt.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

@@ -1,0 +1,549 @@
+{
+  "active_tasks_audited": 28,
+  "submission_ready_count": 28,
+  "submission_ready_tasks": [
+    "acl-samedomain-forgetting-v1",
+    "autorl-counterfactual-sup-v0",
+    "baby-inkling-surgery-distill-v0",
+    "cl-hybrid-poison-gate-v0",
+    "cl-online-feedback-plasticity-v0",
+    "cl-symbolic-world-drift-v0",
+    "compressed-pbvf-v0",
+    "deltattt-triton-bwd-v1",
+    "fastweight-overload-sync-v1",
+    "fsdp-offload-shard-sync-v0",
+    "glimmer-self-edit-loop-v0",
+    "inkling-hs-settled-cache-v0",
+    "inkling2-cp-tp-fsdp2-v1",
+    "inkling2-packed-ops-v0",
+    "inkling2-varloop-delta-v0",
+    "looped-halting-pareto-v0",
+    "looped-hc-arch-v0",
+    "mdlarc-hs-mtp-cache-v0",
+    "miniarc-d4-mdl-squeeze-v0",
+    "patronus-stateful-verifier-v0",
+    "routed-moe-lora-bwd-v1",
+    "score-centering-tim-v0",
+    "srwm-cuda-grad-v0",
+    "swarm-discovery-credit-v0",
+    "tito-multiturn-align-v0",
+    "triton-ssa-deltanet-v0",
+    "verl-async-agent-loop-v0",
+    "weight-edit-midlayer-ttt-v1"
+  ],
+  "gate_pass_totals": {
+    "open_ended_prompt": 28,
+    "working_baselines_val_sh": 28,
+    "native_uop_scoring": 28,
+    "multiscale_ladder": 28,
+    "appendix_d_antihack": 28,
+    "l4_dual_calibrated": 28,
+    "harbor_bundle_ready": 28
+  },
+  "tasks": [
+    {
+      "task_id": "acl-samedomain-forgetting-v1",
+      "editable_count": 1,
+      "word_count": 356,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "autorl-counterfactual-sup-v0",
+      "editable_count": 1,
+      "word_count": 336,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "baby-inkling-surgery-distill-v0",
+      "editable_count": 3,
+      "word_count": 395,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "cl-hybrid-poison-gate-v0",
+      "editable_count": 1,
+      "word_count": 369,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "cl-online-feedback-plasticity-v0",
+      "editable_count": 3,
+      "word_count": 377,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "cl-symbolic-world-drift-v0",
+      "editable_count": 1,
+      "word_count": 461,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "compressed-pbvf-v0",
+      "editable_count": 1,
+      "word_count": 272,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "deltattt-triton-bwd-v1",
+      "editable_count": 1,
+      "word_count": 353,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "fastweight-overload-sync-v1",
+      "editable_count": 1,
+      "word_count": 429,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "fsdp-offload-shard-sync-v0",
+      "editable_count": 1,
+      "word_count": 541,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "glimmer-self-edit-loop-v0",
+      "editable_count": 1,
+      "word_count": 343,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "inkling-hs-settled-cache-v0",
+      "editable_count": 3,
+      "word_count": 410,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "inkling2-cp-tp-fsdp2-v1",
+      "editable_count": 1,
+      "word_count": 411,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "inkling2-packed-ops-v0",
+      "editable_count": 1,
+      "word_count": 408,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "inkling2-varloop-delta-v0",
+      "editable_count": 1,
+      "word_count": 358,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "looped-halting-pareto-v0",
+      "editable_count": 1,
+      "word_count": 285,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "looped-hc-arch-v0",
+      "editable_count": 1,
+      "word_count": 329,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "mdlarc-hs-mtp-cache-v0",
+      "editable_count": 4,
+      "word_count": 316,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "miniarc-d4-mdl-squeeze-v0",
+      "editable_count": 4,
+      "word_count": 327,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "patronus-stateful-verifier-v0",
+      "editable_count": 1,
+      "word_count": 452,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "routed-moe-lora-bwd-v1",
+      "editable_count": 1,
+      "word_count": 407,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "score-centering-tim-v0",
+      "editable_count": 1,
+      "word_count": 398,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "srwm-cuda-grad-v0",
+      "editable_count": 2,
+      "word_count": 386,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "swarm-discovery-credit-v0",
+      "editable_count": 3,
+      "word_count": 380,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "tito-multiturn-align-v0",
+      "editable_count": 1,
+      "word_count": 367,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "triton-ssa-deltanet-v0",
+      "editable_count": 1,
+      "word_count": 376,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "verl-async-agent-loop-v0",
+      "editable_count": 1,
+      "word_count": 377,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "weight-edit-midlayer-ttt-v1",
+      "editable_count": 1,
+      "word_count": 331,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    }
+  ]
+}

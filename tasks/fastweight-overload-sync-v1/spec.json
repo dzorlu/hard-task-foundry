@@ -1,0 +1,12 @@
+{
+  "id": "fastweight-overload-sync-v1",
+  "source": "schmidhuber-probes/exp1_ssa_deltanet/run_round2.py (8x Subspace-Overloaded Multi-Head Fast-Weight Associative Recall under Deceptive Overwrites)",
+  "editable_files": [
+    "models.py"
+  ],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Strict perturbation & Jacobian causality + <=108k param cap + <=6,400 scalar/layer constant state cap (blocks raw KV/token buffers & wider d_head) + zero-shot overloaded Trojan collateral>=0.52 & heavy_noise>=0.84"
+}

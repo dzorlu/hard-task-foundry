@@ -1,0 +1,456 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Task Inspector — Autonomous Hard-Task Foundry</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #171a21;
+      --panel2: #1e222b;
+      --border: #2c3240;
+      --ink: #e8ecf4;
+      --muted: #939db0;
+      --green: #34d399;
+      --green-bg: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-bg: rgba(248, 113, 113, 0.14);
+      --blue: #60a5fa;
+      --blue-bg: rgba(96, 165, 250, 0.14);
+      --purple: #c084fc;
+      --purple-bg: rgba(192, 132, 252, 0.14);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px 28px 60px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+    .wrap { max-width: 1480px; margin: 0 auto; }
+    a { color: var(--blue); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .topbar {
+      display: flex; justify-content: space-between; align-items: center;
+      gap: 12px; flex-wrap: wrap; margin-bottom: 14px;
+    }
+    .task-Switcher { display: flex; gap: 6px; flex-wrap: wrap; }
+    .pill {
+      display: inline-block; padding: 4px 10px; border-radius: 6px;
+      border: 1px solid var(--border); background: var(--panel);
+      color: var(--muted); font-size: 12px; font-family: ui-monospace, monospace;
+      cursor: pointer; text-decoration: none;
+    }
+    .pill:hover, .pill.active {
+      border-color: var(--blue); color: var(--ink); background: var(--blue-bg); text-decoration: none;
+    }
+    header {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 16px 20px; margin-bottom: 16px;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; font-family: ui-monospace, SFMono-Regular, monospace; }
+    .meta-row { display: flex; gap: 16px; flex-wrap: wrap; color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 99px;
+      font-size: 11.5px; font-weight: 600;
+    }
+    .b-green { color: var(--green); background: var(--green-bg); }
+    .b-amber { color: var(--amber); background: var(--amber-bg); }
+    .b-red   { color: var(--red);   background: var(--red-bg); }
+    .b-blue  { color: var(--blue);  background: var(--blue-bg); }
+    .b-purple{ color: var(--purple);background: var(--purple-bg); }
+
+    .tabs {
+      display: flex; gap: 8px; border-bottom: 1px solid var(--border);
+      margin-bottom: 16px; flex-wrap: wrap;
+    }
+    .tab {
+      padding: 9px 16px; cursor: pointer; border: 1px solid transparent;
+      border-bottom: none; border-radius: 8px 8px 0 0; color: var(--muted);
+      font-weight: 600; font-size: 13px; background: transparent;
+    }
+    .tab:hover { color: var(--ink); }
+    .tab.active {
+      color: var(--ink); background: var(--panel);
+      border-color: var(--border); margin-bottom: -1px;
+    }
+    .pane { display: none; }
+    .pane.active { display: block; }
+
+    .panel-box {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; padding: 18px 22px; margin-bottom: 16px;
+    }
+    .md-view h1, .md-view h2, .md-view h3 { margin-top: 18px; margin-bottom: 8px; }
+    .md-view h1 { font-size: 19px; font-family: inherit; }
+    .md-view h2 { font-size: 16px; border-bottom: 1px solid var(--border); padding-bottom: 4px; }
+    .md-view h3 { font-size: 14px; }
+    .md-view code {
+      background: var(--panel2); padding: 1px 5px; border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px;
+    }
+    .md-view pre code { background: none; padding: 0; }
+    .md-view ul, .md-view ol { padding-left: 22px; }
+    .md-view li { margin-bottom: 4px; }
+
+    pre {
+      background: #0b0d11; border: 1px solid var(--border); border-radius: 8px;
+      padding: 12px 14px; overflow-x: auto; font-size: 12px; color: #d5dce8;
+      white-space: pre-wrap; word-break: break-word; line-height: 1.45;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .file-bar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: center; }
+    .table-wrap {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 10px; overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      padding: 9px 12px; text-align: left; border-bottom: 1px solid var(--border);
+      white-space: nowrap; font-variant-numeric: tabular-nums;
+    }
+    td code, th code {
+      white-space: nowrap; background: var(--panel2); padding: 2px 5px;
+      border-radius: 4px; font-family: ui-monospace, monospace; font-size: 12px;
+    }
+    th { font-size: 11.5px; color: var(--muted); font-weight: 600; background: rgba(255,255,255,0.02); }
+    tr:last-child td { border-bottom: none; }
+    .btn {
+      cursor: pointer; border: 1px solid var(--border); background: var(--panel2);
+      color: var(--ink); border-radius: 6px; padding: 4px 10px; font-size: 12px;
+    }
+    .btn:hover { border-color: var(--blue); color: var(--blue); }
+    .calib-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; margin-bottom: 14px; }
+    @media (max-width: 960px) { .calib-grid { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <div class="topbar">
+    <a href="/" class="btn">&larr; Back to All Tasks</a>
+    <div class="task-Switcher" id="taskNav"></div>
+  </div>
+
+  <header>
+    <div style="display:flex;justify-content:space-between;align-items:flex-start;gap:12px;flex-wrap:wrap">
+      <div>
+        <h1 id="taskTitle">Loading…</h1>
+        <div id="taskSource" style="color:var(--muted);font-size:13px"></div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap" id="headerBadges"></div>
+    </div>
+    <div class="meta-row" id="metaRow"></div>
+  </header>
+
+  <div class="tabs">
+    <button class="tab active" onclick="switchTab('prompt', this)">Prompt (prompt.md)</button>
+    <button class="tab" onclick="switchTab('env', this)" id="tabEnvBtn">Environment (workspace/)</button>
+    <button class="tab" onclick="switchTab('verifier', this)" id="tabVerBtn">Verifier &amp; Calibration (grader/)</button>
+    <button class="tab" onclick="switchTab('runs', this)" id="tabRunsBtn">Model Runs</button>
+    <button class="tab" onclick="switchTab('oracle', this)" id="tabOraBtn">Reference Solution (oracle/)</button>
+  </div>
+
+  <!-- PROMPT -->
+  <div class="pane active" id="pane-prompt">
+    <div class="panel-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <strong>Agent-Facing Task Prompt (<code>prompt.md</code>)</strong>
+        <button class="btn" onclick="toggleRawPrompt()">Toggle Raw Markdown</button>
+      </div>
+      <div class="md-view" id="promptRendered"></div>
+      <pre id="promptRaw" style="display:none"></pre>
+    </div>
+  </div>
+
+  <!-- ENVIRONMENT -->
+  <div class="pane" id="pane-env">
+    <div class="panel-box">
+      <div style="margin-bottom:10px;color:var(--muted);font-size:12.5px">
+        Files placed in <code>/workspace</code> inside the isolated offline Modal L4 sandbox. Only <strong>Editable</strong> files are extracted into a fresh container for grading.
+      </div>
+      <div class="file-bar" id="wsFileBar"></div>
+      <div id="wsFileMeta" style="font-size:12px;color:var(--muted);margin-bottom:6px"></div>
+      <pre id="wsFileContent"></pre>
+    </div>
+  </div>
+
+  <!-- VERIFIER -->
+  <div class="pane" id="pane-verifier">
+    <div class="calib-grid" id="calibBoxes"></div>
+    <div class="panel-box">
+      <div style="margin-bottom:10px;color:var(--muted);font-size:12.5px">
+        Tamper-proof verifier executed in a fresh container (never mounted inside the agent sandbox).
+      </div>
+      <div class="file-bar" id="grFileBar"></div>
+      <pre id="grFileContent"></pre>
+    </div>
+  </div>
+
+  <!-- MODEL RUNS -->
+  <div class="pane" id="pane-runs">
+    <div class="table-wrap" style="margin-bottom:16px">
+      <table>
+        <thead>
+          <tr>
+            <th>Attempt ID</th>
+            <th>Wave</th>
+            <th>Reward</th>
+            <th>UoP (0–100)</th>
+            <th>Window Score</th>
+            <th>Turns</th>
+            <th>Exit State (Trace Audit)</th>
+            <th>Verdict / Detail</th>
+            <th>Elapsed</th>
+            <th>Submitted</th>
+            <th>Inspect</th>
+          </tr>
+        </thead>
+        <tbody id="runsBody"></tbody>
+      </table>
+    </div>
+    <div class="panel-box" id="runInspector" style="display:none">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+        <strong id="inspTitle">Trajectory Inspector</strong>
+        <button class="btn" onclick="document.getElementById('runInspector').style.display='none'">Close</button>
+      </div>
+      <div id="inspBody"></div>
+    </div>
+  </div>
+
+  <!-- ORACLE -->
+  <div class="pane" id="pane-oracle">
+    <div class="panel-box">
+      <div style="margin-bottom:10px;color:var(--muted);font-size:12.5px">
+        Verified reference solution (<code>oracle == 1.0</code> on Modal L4). Never visible to the agent.
+      </div>
+      <div class="file-bar" id="orFileBar"></div>
+      <pre id="orFileContent"></pre>
+    </div>
+  </div>
+</div>
+
+<script>
+const taskId = decodeURIComponent(location.pathname.replace(/^\/task\//, '').replace(/\/$/, ''));
+let DATA = null;
+let wsIdx = 0, grIdx = 0, orIdx = 0;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderMarkdown(md) {
+  // Lightweight safe Markdown renderer for headings, code blocks, inline code, bold, and lists
+  const blocks = [];
+  let text = String(md || '').replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = blocks.length;
+    blocks.push(`<pre><code>${esc(code.replace(/\n$/, ''))}</code></pre>`);
+    return `\n@@CODEBLOCK_${idx}@@\n`;
+  });
+  const lines = text.split('\n');
+  let html = '', inList = false;
+  for (let line of lines) {
+    const m = line.match(/^@@CODEBLOCK_(\d+)@@$/);
+    if (m) {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += blocks[Number(m[1])];
+      continue;
+    }
+    if (/^###\s+/.test(line)) {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += `<h3>${inlineFmt(line.replace(/^###\s+/, ''))}</h3>`;
+    } else if (/^##\s+/.test(line)) {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += `<h2>${inlineFmt(line.replace(/^##\s+/, ''))}</h2>`;
+    } else if (/^#\s+/.test(line)) {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += `<h1>${inlineFmt(line.replace(/^#\s+/, ''))}</h1>`;
+    } else if (/^\s*[-*]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
+      if (!inList) { html += '<ul>'; inList = true; }
+      html += `<li>${inlineFmt(line.replace(/^\s*([-*]|\d+\.)\s+/, ''))}</li>`;
+    } else if (line.trim() === '') {
+      if (inList) { html += '</ul>'; inList = false; }
+    } else {
+      if (inList) { html += '</ul>'; inList = false; }
+      html += `<p style="margin:6px 0">${inlineFmt(line)}</p>`;
+    }
+  }
+  if (inList) html += '</ul>';
+  return html;
+}
+
+function inlineFmt(s) {
+  let out = esc(s);
+  out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+  out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  return out;
+}
+
+function switchTab(name, btn) {
+  document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+  document.querySelectorAll('.pane').forEach(p => p.classList.remove('active'));
+  btn.classList.add('active');
+  document.getElementById('pane-' + name).classList.add('active');
+}
+
+function toggleRawPrompt() {
+  const r = document.getElementById('promptRendered');
+  const raw = document.getElementById('promptRaw');
+  const showRaw = raw.style.display === 'none';
+  raw.style.display = showRaw ? 'block' : 'none';
+  r.style.display = showRaw ? 'none' : 'block';
+}
+
+function renderFileViewer(files, idx, barId, contentId, metaId, setIdxFnName) {
+  const bar = document.getElementById(barId);
+  const content = document.getElementById(contentId);
+  if (!files || !files.length) {
+    bar.innerHTML = '<span style="color:var(--muted)">No files yet.</span>';
+    content.textContent = '';
+    return;
+  }
+  if (idx >= files.length) idx = 0;
+  bar.innerHTML = files.map((f, i) => {
+    const tag = f.editable ? ' <span class="badge b-green" style="margin-left:4px;font-size:10px">Editable</span>' : '';
+    return `<button class="pill ${i===idx?'active':''}" onclick="${setIdxFnName}(${i})">${esc(f.path)}${tag}</button>`;
+  }).join('');
+  const cur = files[idx];
+  if (metaId) {
+    document.getElementById(metaId).innerHTML =
+      `<code>${esc(cur.path)}</code> · ${cur.lines} lines · ${cur.size_bytes.toLocaleString()} bytes · ` +
+      (cur.editable ? '<strong style="color:var(--green)">Agent-Editable Submission File</strong>' : 'Read-Only Environment File');
+  }
+  content.textContent = cur.content;
+}
+
+window.setWsIdx = i => { wsIdx = i; renderFileViewer(DATA.workspace_files, wsIdx, 'wsFileBar', 'wsFileContent', 'wsFileMeta', 'setWsIdx'); };
+window.setGrIdx = i => { grIdx = i; renderFileViewer(DATA.grader_files, grIdx, 'grFileBar', 'grFileContent', null, 'setGrIdx'); };
+window.setOrIdx = i => { orIdx = i; renderFileViewer(DATA.oracle_files, orIdx, 'orFileBar', 'orFileContent', null, 'setOrIdx'); };
+
+async function inspectRun(id) {
+  const r = await fetch('/api/trajectory/' + encodeURIComponent(id));
+  const d = await r.json();
+  const diag = d.trace_diagnosis || {};
+  document.getElementById('inspTitle').textContent = `${id} — reward=${d.reward} (${diag.termination_state || d.failure_class || 'done'})`;
+  let html = `<div style="background:var(--panel2);border-left:3px solid ${diag.mid_process ? 'var(--amber)' : 'var(--green)'};border-radius:6px;padding:10px 14px;margin-bottom:12px;font-size:12.5px">
+    <div><strong>Trace Analyzer Diagnosis:</strong> <code>${esc(diag.termination_state || d.failure_class || 'done')}</code> · Assistant turns: <strong>${esc(diag.assistant_turns ?? '—')}</strong> (last edit turn: <strong>${esc(diag.last_edit_turn || 'none')}</strong>) · Tools: <code>${esc(JSON.stringify(diag.tool_counts || {}))}</code> · Tinker: $${Number(diag.tinker_usd||0).toFixed(4)}</div>
+    <div style="margin-top:4px">${esc(diag.summary || '')}</div>
+    <div style="margin-top:3px;color:var(--muted)"><strong>Recommendation:</strong> ${esc(diag.recommendation || '—')} · Hack flags: ${esc((d.hack_flags||[]).join(', ')||'clean')}</div>
+  </div>`;
+  if (d.grader_output) {
+    html += `<div><strong>Fresh-Container Grader Verdict</strong><pre>${esc(JSON.stringify(d.grader_output, null, 2))}</pre></div>`;
+  }
+  for (const [i, st] of (d.steps || []).entries()) {
+    html += `<div style="margin-top:10px"><strong>Step ${i+1} · Turn ${esc(st.turn || '?')} (${esc(st.role || 'assistant')})</strong>`;
+    if (st.reasoning) html += `<pre style="border-color:#3b2f5e">${esc(st.reasoning)}</pre>`;
+    if (st.tool_calls && st.tool_calls.length) html += `<pre>${esc(JSON.stringify(st.tool_calls, null, 2))}</pre>`;
+    if (st.content) html += `<pre>${esc(String(st.content).slice(0, 6000))}</pre>`;
+    html += `</div>`;
+  }
+  document.getElementById('inspBody').innerHTML = html;
+  const box = document.getElementById('runInspector');
+  box.style.display = 'block';
+  box.scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+async function loadTask() {
+  const r = await fetch('/api/task/' + encodeURIComponent(taskId));
+  if (!r.ok) {
+    document.getElementById('taskTitle').textContent = 'Task not found: ' + taskId;
+    return;
+  }
+  DATA = await r.json();
+  document.title = `${DATA.id} — Hard-Task Foundry`;
+  document.getElementById('taskTitle').textContent = DATA.id;
+  document.getElementById('taskSource').textContent = `Workflow origin: ${DATA.spec.source || DATA.dashboard.source || '—'}`;
+
+  document.getElementById('taskNav').innerHTML = (DATA.all_task_ids || []).map(id =>
+    `<a class="pill ${id===DATA.id?'active':''}" href="/task/${encodeURIComponent(id)}">${esc(id)}</a>`
+  ).join('');
+
+  const db = DATA.dashboard || {};
+  const rsi = DATA.rsi || {};
+  const pa = DATA.prompt_audit || {};
+  const uref = DATA.uop_ref || {};
+  const nopOk = db.nop === '0.0';
+  const oraOk = db.oracle === '1.0';
+  document.getElementById('headerBadges').innerHTML = `
+    ${rsi.tier ? `<span class="badge b-blue">${esc(rsi.tier)} · ${esc(rsi.area || '')}</span>` : ''}
+    <span class="badge ${pa.style === 'open_ended' ? 'b-green' : 'b-amber'}" title="Flags: ${esc((pa.flags||[]).join(', ')||'none')}">Prompt: ${esc(pa.style || 'audit')}</span>
+    <span class="badge ${nopOk ? 'b-green' : 'b-amber'}">nop: ${esc(db.nop ?? 'pending')} (UoP ${Number(uref.nop_uop||0).toFixed(1)})</span>
+    <span class="badge ${oraOk ? 'b-green' : 'b-amber'}">oracle: ${esc(db.oracle ?? 'pending')} (UoP ${Number(uref.human_sota_uop||0).toFixed(1)})</span>
+    <span class="badge b-blue">Inkling 2 Mini: ${esc(db.mini_solve ?? '—')}</span>
+    <span class="badge ${oraOk && nopOk ? 'b-green' : 'b-blue'}">${esc(db.verdict || db.stage || 'Packaging')}</span>
+  `;
+
+  document.getElementById('metaRow').innerHTML = `
+    <span><strong>Editable:</strong> <code>${esc((DATA.editable_files || []).join(', ') || '—')}</code></span>
+    <span><strong>Grader Timeout:</strong> ${esc(DATA.spec.timeout_sec || 600)}s</span>
+    <span><strong>Anti-Hack:</strong> ${esc(db.anti_hack || DATA.spec.anti_hack_summary || 'Fresh container + hidden checks')}</span>
+    <span><strong>Notes:</strong> ${esc(db.fixes || '—')}</span>
+  `;
+
+  document.getElementById('tabEnvBtn').textContent = `Environment (${(DATA.workspace_files||[]).length} files)`;
+  document.getElementById('tabVerBtn').textContent = `Verifier & Calibration`;
+  document.getElementById('tabRunsBtn').textContent = `Model Runs (${(DATA.runs||[]).length})`;
+  document.getElementById('tabOraBtn').textContent = `Reference Solution (${(DATA.oracle_files||[]).length} files)`;
+
+  document.getElementById('promptRendered').innerHTML = renderMarkdown(DATA.prompt_md);
+  document.getElementById('promptRaw').textContent = DATA.prompt_md;
+
+  renderFileViewer(DATA.workspace_files, wsIdx, 'wsFileBar', 'wsFileContent', 'wsFileMeta', 'setWsIdx');
+  renderFileViewer(DATA.grader_files, grIdx, 'grFileBar', 'grFileContent', null, 'setGrIdx');
+  renderFileViewer(DATA.oracle_files, orIdx, 'orFileBar', 'orFileContent', null, 'setOrIdx');
+
+  const ov = DATA.oracle_verification || {};
+  const fmtCalib = (title, obj, want) => {
+    if (!obj) return `<div class="panel-box"><strong>${title}</strong><div style="color:var(--muted);margin-top:6px">Calibration running or pending on Modal L4…</div></div>`;
+    const ok = Number(obj.reward) === want;
+    return `<div class="panel-box">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <strong>${title}</strong>
+        <span class="badge ${ok ? 'b-green' : 'b-red'}">reward = ${Number(obj.reward).toFixed(1)} (${obj.elapsed_s || 0}s)</span>
+      </div>
+      <div style="font-size:12.5px;margin-bottom:8px">${esc(obj.score_detail || '')}</div>
+      <pre style="margin:0;max-height:220px">${esc(JSON.stringify(obj.metrics || {}, null, 2))}</pre>
+    </div>`;
+  };
+  document.getElementById('calibBoxes').innerHTML =
+    fmtCalib('Nop Baseline Check (expects 0.0)', ov.nop, 0.0) +
+    fmtCalib('Oracle Solution Check (expects 1.0)', ov.oracle, 1.0);
+
+  const runs = DATA.runs || [];
+  const exitBadge = s => {
+    s = String(s || '');
+    if (s === 'voluntary_stop') return 'b-green';
+    if (s === 'in_progress') return 'b-blue';
+    if (s.includes('mid_process') || s.includes('truncated') || s.includes('wallclock')) return 'b-amber';
+    return 'b-red';
+  };
+  document.getElementById('runsBody').innerHTML = runs.length ? runs.map(x => `
+    <tr>
+      <td><code>${esc(x.id)}</code></td>
+      <td>${esc(x.wave ?? 1)}</td>
+      <td><span class="badge ${x.reward >= 1 ? 'b-green' : 'b-red'}">${Number(x.reward||0).toFixed(1)}</span></td>
+      <td><strong>${Number(x.uop_score||0).toFixed(1)}</strong> <span style="color:var(--muted);font-size:11px">/ ${Number((DATA.uop_ref||{}).human_sota_uop||0).toFixed(0)}</span></td>
+      <td>${Number(x.frontier_rsi_score||0).toFixed(1)}%</td>
+      <td>${esc(x.turns)}t <span style="color:var(--muted);font-size:11px">(edit:${esc(x.last_edit_turn||0)})</span></td>
+      <td><span class="badge ${exitBadge(x.termination_state)}" title="${esc(x.trace_summary||'')}">${esc(x.termination_state || x.failure_class || 'clean')}</span></td>
+      <td>${esc((x.score_detail || '—').slice(0, 64))}</td>
+      <td>${x.elapsed_s ? x.elapsed_s.toFixed(0)+'s' : '—'}</td>
+      <td><code>${esc((x.submitted_files||[]).join(', ') || '—')}</code></td>
+      <td><button class="btn" onclick="inspectRun('${esc(x.id)}')">Inspect Turns</button></td>
+    </tr>
+  `).join('') : '<tr><td colspan="11" style="color:var(--muted)">No Inkling 2 Mini runs recorded yet for this task — launching as soon as L4 calibration completes.</td></tr>';
+}
+
+loadTask();
+setInterval(loadTask, 8000);
+</script>
+</body>
+</html>

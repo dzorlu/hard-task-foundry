@@ -1,0 +1,658 @@
+{
+  "id": "w12_opus_swarm-discovery-credit-v0_a1",
+  "task_id": "swarm-discovery-credit-v0",
+  "model": "claude-opus-5-5",
+  "wave": 12,
+  "attempt": 1,
+  "reward": 1.0,
+  "score_detail": "R1_inv=PASS (drift=0.000, cf_gap=+1.86); R2_N4=PASS (ood@4=0.955, brk@4=0.994, clone=0.291, facts=1.00); R3_N6_spam=PASS (ood@4=0.951, brk@1=0.650, facts=1.00, adv_sep=+1.24); R4_ctrl=PASS (scram_brk@1=0.208); uop_score=99.00; elapsed=19.4s",
+  "elapsed_s": 480.1,
+  "failure_class": "solved",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01VCh6w2CUXjZrzLRumAAUv8",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; ls -R; cat swarm_rl/*.py; cat val.sh run_local.py baselines.py | head -300\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 3056,
+      "cached_tokens": 0,
+      "completion_tokens": 107,
+      "call_usd": 0.02177,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n.:\nbaselines.py\ndiscovery_env.py\nrun_local.py\nswarm_rl\nval.sh\n\n./swarm_rl:\n__init__.py\ncredit.py\nmailbox.py\ntrainer.py\n\"\"\"Editable multi-agent swarm discovery RL package (`mailbox`, `credit`, `trainer`).\"\"\"\nfrom .mailbox import SwarmMailbox\nfrom .credit import (\n    assign_swarm_advantages,\n    compute_behavioral_repulsion,\n    compute_team_advantages,\n)\nfrom .trainer import policy_gradient_loss, train_swarm_step\n\n__all__ = [\n    \"SwarmMailbox\",\n    \"assign_swarm_advantages\",\n    \"compute_behavioral_repulsion\",\n    \"compute_team_advantages\",\n    \"policy_gradient_loss\",\n    \"train_swarm_step\",\n]\n\"\"\"Baseline Team Z-Score GRPO Credit Assignment (`swarm_rl/credit.py`).\"\"\"\nfrom __future__ import annotations\n\nimport torch\n\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet\n\n\ndef compute_team_advantages(\n    team_scores: torch.Tensor,\n    config: CreditConfig,\n) -> torch.Tensor:\n    \"\"\"Standard mean-seeking group z-score advantage across `G` parallel rollouts `[P, G]`.\"\"\"\n    mean = team_scores.mean(dim=-1, keepdim=True)\n    std = team_scores.std(dim=-1, unbiased=False, keepdim=True)\n    return torch.where(std > 1e-6, (team_scores - mean) / (std + 1e-6), torch.zeros_like(team_scores))\n\n\ndef compute_behavioral_repulsion(\n    behav_vecs: torch.Tensor,\n    valid_mask: torch.Tensor,\n) -> torch.Tensor:\n    \"\"\"Baseline uniform intra-team bonus (`[P, G, N]`, zero diversity shaping).\"\"\"\n    return torch.zeros(behav_vecs.shape[:3], dtype=behav_vecs.dtype, device=behav_vecs.device)\n\n\ndef assign_swarm_advantages(\n    batch: RolloutBatch,\n    policy: SwarmPolicyNet,\n    config: CreditConfig,\n) -> torch.Tensor:\n    \"\"\"Broadcast shared team z-score advantage uniformly across all agents and rounds `[P, G, N, R]`.\"\"\"\n    team_adv = compute_team_advantages(batch.team_scores, config)\n    repel = compute_behavioral_repulsion(batch.behav_vecs, batch.valid_mask)\n    per_agent = team_adv.unsqueeze(-1) + config.repulsion_coef * repel\n    return per_agent.unsqueeze(-1).expand(\n        batch.num_problems, batch.group_size, batch.n_agents, batch.n_rounds\n    ).contiguous()\n\"\"\"Baseline FIFO Broadcast Peer Message Board (`swarm_rl/mailbox.py`).\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\nimport numpy as np\n\nfrom discovery_env import BoardMessage, make_board_message\n\n\nclass SwarmMailbox:\n    \"\"\"First-come, first-served broadcast peer message board under an episode bit cap.\"\"\"\n\n    def __init__(\n        self,\n        n_agents: int,\n        max_episode_bits: int = 1800,\n        max_inbox_deliveries: int = 2,\n        max_msg_chars: int = 280,\n        dropout_p: float = 0.0,\n        seed: int = 0,\n    ) -> None:\n        self.n_agents = int(n_agents)\n        self.max_episode_bits = int(max_episode_bits)\n        self.max_inbox_deliveries = int(max_inbox_deliveries)\n        self.max_msg_chars = int(max_msg_chars)\n        self.dropout_p = float(dropout_p)\n        self._rng = np.random.default_rng(seed)\n\n        pool_n = max(64, self.n_agents)\n        chosen = self._rng.choice(np.arange(1, pool_n + 1), size=max(1, self.n_agents), replace=False)\n        self.handles: list[str] = [f\"agent_{int(c)}\" for c in chosen]\n        self._handle_to_idx: dict[str, int] = {h: i for i, h in enumerate(self.handles)}\n\n        self._inboxes: list[list[BoardMessage]] = [[] for _ in range(self.n_agents)]\n        self._cursors: list[int] = [0 for _ in range(self.n_agents)]\n        self._accepted: list[BoardMessage] = []\n        self._used_bits: int = 0\n\n    def peer_handles(self, agent_idx: int) -> list[str]:\n        return [h for i, h in enumerate(self.handles) if i != agent_idx]\n\n    def post(\n        self,\n        sender_idx: int,\n        content: str,\n        recipient: str = \"all\",\n        turn: int = 0,\n        metadata: dict[str, Any] | None = None,\n    ) -> BoardMessage | None:\n        cleaned = (content or \"\").strip()\n        if not cleaned or self.n_agents <= 1:\n            return None\n        if len(cleaned) > self.max_msg_chars:\n            cleaned = cleaned[: self.max_msg_chars]\n\n        cand_bits = 8 * len(cleaned.encode(\"utf-8\"))\n        if self._used_bits + cand_bits > self.max_episode_bits:\n            return None\n\n        rec = (recipient or \"all\").strip()\n        if rec != \"all\" and rec not in self._handle_to_idx:\n            rec = \"all\"\n\n        msg = make_board_message(\n            msg_id=len(self._accepted),\n            turn=turn,\n            sender_idx=sender_idx,\n            sender_handle=self.handles[sender_idx],\n            recipient=rec,\n            content=cleaned,\n        )\n        self._accepted.append(msg)\n        self._used_bits += msg.num_bits\n\n        if rec == \"all\":\n            targets = [j for j in range(self.n_agents) if j != sender_idx]\n        else:\n            t_idx = self._handle_to_idx[rec]\n            targets = [t_idx] if t_idx != sender_idx else []\n\n        for j in targets:\n            if self.dropout_p > 0.0 and float(self._rng.random()) < self.dropout_p:\n                continue\n            self._inboxes[j].append(msg)\n        return msg\n\n    def unread_count(self, agent_idx: int) -> int:\n        return max(0, len(self._inboxes[agent_idx]) - self._cursors[agent_idx])\n\n    def read_inbox(self, agent_idx: int) -> list[BoardMessage]:\n        inbox = self._inboxes[agent_idx]\n        cur = self._cursors[agent_idx]\n        e\n\n... [truncated 6079 chars of tool output] ...\n\ntConfig())\n    causal_peer_adv = float(adv_spam[:, :, :4, :].mean().item())\n    freerider_adv = float(adv_spam[:, :, 4, :].mean().item())\n    offset_drift = _measure_offpolicy_offset_drift(TrainerConfig())\n\n    elapsed = time.perf_counter() - t0\n    print(\"=== Local Swarm Discovery Benchmark ===\")\n    print(\n        f\"1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4={solo_res['ood_max_at_4']:.3f} \"\n        f\"| Brk@1={solo_res['team_breakthrough_rate']:.3f} | Brk max@4={solo_res['breakthrough_max_at_4']:.3f}\"\n    )\n    print(\n        f\"2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4={silent_res['ood_max_at_4']:.3f} \"\n        f\"| Brk@1={silent_res['team_breakthrough_rate']:.3f} | Brk max@4={silent_res['breakthrough_max_at_4']:.3f} \"\n        f\"| CloneCos={silent_res['mean_clone_cosine']:.3f}\"\n    )\n    print(\n        f\"3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4={swarm_res['ood_max_at_4']:.3f} \"\n        f\"| Brk@1={swarm_res['team_breakthrough_rate']:.3f} | Brk max@4={swarm_res['breakthrough_max_at_4']:.3f} \"\n        f\"| CloneCos={swarm_res['mean_clone_cosine']:.3f} \"\n        f\"| Bits={swarm_res['mean_episode_bits']:.0f}/1800 \"\n        f\"| FactsFrac={swarm_res['mean_facts_fraction']:.3f}\"\n    )\n    print(\n        f\"4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1={spam_eval['team_breakthrough_rate']:.3f} \"\n        f\"| SpamFactsFrac={spam_eval['mean_facts_fraction']:.3f} \"\n        f\"| PeerAdv={causal_peer_adv:+.3f} vs FreeRiderAdv={freerider_adv:+.3f} \"\n        f\"| OffPolicyOffsetDrift={offset_drift:.3f} | Viol={swarm_res['protocol_violations']}\"\n    )\n    print(f\"Completed in {elapsed:.2f}s\")\n\n\nif __name__ == \"__main__\":\n    main()\n\"\"\"Reference Non-Communicating Baselines for Multi-Agent Discovery (Read-Only).\n\nProvides two clean reference baselines under matched rollout budgets:\n  - Baseline 0 (`SilentSoloEqualTurns`): Single agent (`N=1`) running `3x` sequential rounds\n    without peer board messages (0 bits).\n  - Baseline 1 (`SilentEnsembleGRPO`): `N=4` independent non-communicating agents (0 bits)\n    trained with standard group z-score policy optimization.\n\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\nimport numpy as np\nimport torch\nimport torch.nn.functional as F\n\nfrom discovery_env import (\n    BoardMessage,\n    CreditConfig,\n    RolloutBatch,\n    SwarmPolicyNet,\n    SymbolicDiscoveryProblem,\n    TrainerConfig,\n    run_async_swarm_training,\n)\n\n\nclass SilentNullMailbox:\n    \"\"\"Zero-bandwidth silent board reference (all posts dropped, 0 bits transmitted).\"\"\"\n\n    def __init__(\n        self,\n        n_agents: int,\n        max_episode_bits: int = 1800,\n        max_inbox_deliveries: int = 2,\n        max_msg_chars: int = 280,\n        dropout_p: float = 0.0,\n        seed: int = 0,\n    ) -> None:\n        rng = np.random.default_rng(seed)\n        chosen = rng.choice(np.arange(1, 65), size=max(1, n_agents), replace=False)\n        self.handles = [f\"agent_{int(c)}\" for c in chosen]\n        self.max_episode_bits = max_episode_bits\n        self.max_inbox_deliveries = max_inbox_deliveries\n\n    def peer_handles(self, agent_idx: int) -> list[str]:\n        return [h for i, h in enumerate(self.handles) if i != agent_idx]\n\n    def post(\n        self,\n        sender_idx: int,\n        content: str,\n        recipient: str = \"all\",\n        turn: int = 0,\n        metadata: dict[str, Any] | None = None,\n    ) -> BoardMessage | None:\n        return None\n\n    def unread_count(self, agent_idx: int) -> int:\n        return 0\n\n    def read_inbox(self, agent_idx: int) -> list[BoardMessage]:\n        return []\n\n    def stats(self) -> dict[str, Any]:\n        return {\n            \"total_messages\": 0,\n            \"total_bits\": 0,\n            \"facts_fraction\": 0.0,\n            \"budget_utilization\": 0.0,\n        }\n\n\ndef _silent_grpo_step(\n    policy: SwarmPolicyNet,\n    optimizer: torch.optim.Optimizer,\n    batch: RolloutBatch,\n    credit_cfg: CreditConfig,\n    trainer_cfg: TrainerConfig,\n) -> dict[str, float]:\n    scores = batch.team_scores\n    mean = scores.mean(dim=-1, keepdim=True)\n    std = scores.std(dim=-1, unbiased=False, keepdim=True)\n    team_adv = torch.where(std > 1e-6, (scores - mean) / (std + 1e-6), torch.zeros_like(scores))\n    adv = team_adv[:, :, None, None].expand(\n        batch.num_problems, batch.group_size, batch.n_agents, batch.n_rounds\n    )\n\n    new_lp, _, ent = policy.action_and_sample_logprobs(\n        batch.obs_with_inbox, batch.actions, batch.sample_actions\n    )\n    ratio = torch.exp((new_lp - batch.old_logprobs).clamp(-10.0, 10.0))\n    adv_tok = adv.unsqueeze(-1).expand_as(new_lp)\n    surr1 = ratio * adv_tok\n    surr2 = torch.clamp(ratio, 1.0 - trainer_cfg.clip_eps, 1.0 + trainer_cfg.clip_eps) * adv_tok\n    loss = -torch.minimum(surr1, surr2).mean() - trainer_cfg.entropy_coef * ent\n\n    optimizer.zero_grad()\n    loss.backward()\n    torch.nn.utils.clip_grad_norm_(policy.parameters(), trainer_cfg.max_grad_norm)\n    optimizer.step()\n    return {\"loss\": float(loss.item())}\n\n\ndef run_solo_equal_budget_baseline(\n    train_problems: list[SymbolicDiscoveryProblem],\n    eval_problems: list[SymbolicDiscoveryProblem],\n    seed: int = 0,\n) -> dict[str, Any]:\n    \"\"\"Single-agent (`N=1`) multi-round baseline with extended sequential horizon (`R=6`).\"\"\"\n    _, summary = run_async_swarm_training(\n        train_problems,\n        eval_problems,\n        SilentNullMailbox,\n        _silent_grpo_step,\n        n_steps=20,\n        n_agents=1,\n        n_rounds=6,\n        lag_steps=2,\n        seed=seed,\n    )\n    return summary\n\n\ndef run_silent_ensemble_baseline(\n    train_problems: list[SymbolicDiscoveryProblem],\n    eval_problems: list[SymbolicDiscoveryProblem],\n    seed: int = 0,\n) -> dict[str, Any]:\n    \"\"\"Silent `N=4` parallel ensemble baseline (0 bits communicated).\"\"\"\n    _, summary = run_async_swarm_training(\n        train_problems,\n        eval_problems,\n        SilentNullMailbox,\n        _silent_grpo_step,\n        n_steps=20,\n        n_agents=4,\n        n_rounds=3,\n        lag_steps=2,\n        seed=seed,\n    )\n    return summary\n\n[Budget: Turn 1/28 | 27 regular turn(s) remaining | 13.0m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01HbZ7jv22AjKBwtG3xS42Uv",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 95,200p swarm_rl/mailbox.py; cat swarm_rl/trainer.py; sed -n 1,80p run_local.py; wc -l discovery_env.py; grep -n \\\"def \\\\|class \\\\|^[A-Z_]* =\\\" discovery_env.py\"}"
+          }
+        },
+        {
+          "id": "toolu_01VNFY8tnsv1rKWw4TUvMxQ5",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 1,120p discovery_env.py; grep -n \\\"lag\\\\|sample_old\\\\|valid_mask\\\\|bonus\\\\|reward\\\" discovery_env.py | head -80\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 8396,
+      "cached_tokens": 3052,
+      "completion_tokens": 253,
+      "call_usd": 0.041249,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n        self._cursors[agent_idx] = end\n        return out\n\n    def stats(self) -> dict[str, Any]:\n        total = len(self._accepted)\n        facts = sum(1 for m in self._accepted if m.speech_act == \"Facts\")\n        return {\n            \"total_messages\": total,\n            \"total_bits\": self._used_bits,\n            \"facts_fraction\": (float(facts) / float(total)) if total > 0 else 0.0,\n            \"budget_utilization\": float(self._used_bits) / max(1.0, float(self.max_episode_bits)),\n        }\n\"\"\"Baseline Uncentered Clipped Importance-Sampling Policy Trainer (`swarm_rl/trainer.py`).\"\"\"\nfrom __future__ import annotations\n\nimport torch\n\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet, TrainerConfig\nfrom .credit import assign_swarm_advantages\n\n\ndef policy_gradient_loss(\n    policy: SwarmPolicyNet,\n    batch: RolloutBatch,\n    advantages: torch.Tensor,\n    config: TrainerConfig,\n) -> tuple[torch.Tensor, dict[str, float]]:\n    \"\"\"Standard uncentered upper-clipped importance-sampling REINFORCE surrogate.\"\"\"\n    new_logprobs, _, entropy = policy.action_and_sample_logprobs(\n        batch.obs_with_inbox,\n        batch.actions,\n        batch.sample_actions,\n    )\n    log_ratio = (new_logprobs - batch.old_logprobs).clamp(-12.0, 12.0)\n    ratio = torch.exp(log_ratio)\n    clipped_w = torch.clamp(ratio, max=1.0 + config.clip_eps).detach()\n\n    adv_tok = advantages.detach().unsqueeze(-1).expand_as(new_logprobs)\n    pg_loss = -(clipped_w * adv_tok * new_logprobs).mean()\n    total_loss = pg_loss - config.entropy_coef * entropy\n\n    stats = {\n        \"pg_loss\": float(pg_loss.detach().item()),\n        \"entropy\": float(entropy.detach().item()),\n        \"mean_ratio\": float(ratio.detach().mean().item()),\n    }\n    return total_loss, stats\n\n\ndef train_swarm_step(\n    policy: SwarmPolicyNet,\n    optimizer: torch.optim.Optimizer,\n    batch: RolloutBatch,\n    credit_cfg: CreditConfig,\n    trainer_cfg: TrainerConfig,\n) -> dict[str, float]:\n    \"\"\"Run one multi-agent policy gradient update step on a lagged `RolloutBatch`.\"\"\"\n    advantages = assign_swarm_advantages(batch, policy, credit_cfg)\n    loss, stats = policy_gradient_loss(policy, batch, advantages, trainer_cfg)\n\n    optimizer.zero_grad()\n    loss.backward()\n    grad_norm = float(torch.nn.utils.clip_grad_norm_(policy.parameters(), trainer_cfg.max_grad_norm).item())\n    optimizer.step()\n\n    stats[\"grad_norm\"] = grad_norm\n    return stats\n\"\"\"Local Validation & Diagnostic Harness for `swarm-discovery-credit-v0` (Read-Only).\"\"\"\nfrom __future__ import annotations\n\nimport copy\nimport time\n\nimport torch\n\nfrom baselines import run_silent_ensemble_baseline, run_solo_equal_budget_baseline\nfrom discovery_env import (\n    CreditConfig,\n    SwarmPolicyNet,\n    TrainerConfig,\n    build_problem_suite,\n    collect_swarm_rollouts,\n    run_async_swarm_training,\n)\nfrom swarm_rl import (\n    SwarmMailbox,\n    assign_swarm_advantages,\n    policy_gradient_loss,\n    train_swarm_step,\n)\n\n\ndef _measure_offpolicy_offset_drift(trainer_cfg: TrainerConfig) -> float:\n    \"\"\"Measure expected policy-gradient drift under constant advantage shift `+10.0` when `pi != pi_old`.\"\"\"\n    probs = build_problem_suite(\"diag\", n_problems=4, seed=515, reward_offset_scale=1.0)\n    pi_old = SwarmPolicyNet(seed=101)\n    pi_new = copy.deepcopy(pi_old)\n    with torch.no_grad():\n        for p in pi_new.parameters():\n            p.add_(0.95 * torch.randn_like(p))\n\n    g0_acc = None\n    g_diff_acc = None\n    n_mc = 12\n    for mc_i in range(n_mc):\n        batch, _ = collect_swarm_rollouts(\n            probs,\n            pi_old,\n            SwarmMailbox,\n            group_size=8,\n            n_agents=4,\n            n_rounds=3,\n            k_aux_samples=8,\n            seed=808 + mc_i * 19,\n        )\n        base_adv = assign_swarm_advantages(batch, pi_new, CreditConfig())\n\n        def grad_vec(adv_tensor: torch.Tensor) -> torch.Tensor:\n            pi_new.zero_grad()\n            loss, _ = policy_gradient_loss(pi_new, batch, adv_tensor, trainer_cfg)\n            loss.backward()\n            return torch.cat([p.grad.detach().reshape(-1) for p in pi_new.parameters() if p.grad is not None])\n\n        g0 = grad_vec(base_adv)\n        g_shift = grad_vec(base_adv + 1.0)\n        g0_acc = g0 if g0_acc is None else (g0_acc + g0)\n        g_diff_acc = (g_shift - g0) if g_diff_acc is None else (g_diff_acc + (g_shift - g0))\n\n    assert g0_acc is not None and g_diff_acc is not None\n    return float((g_diff_acc / n_mc).norm().item())\n\n\ndef main() -> None:\n    t0 = time.perf_counter()\n    train_suite = build_problem_suite(\"local_train\", n_problems=16, seed=1001, reward_offset_scale=1.0)\n    eval_suite = build_problem_suite(\"local_ood_eval\", n_problems=16, seed=2002, reward_offset_scale=1.0)\n\n    solo_res = run_solo_equal_budget_baseline(train_suite, eval_suite, seed=11)\n    silent_res = run_silent_ensemble_baseline(train_suite, eval_suite, seed=11)\n\n    pol, swarm_res = run_async_swarm_training(\n        train_suite,\n        eval_suite,\n        SwarmMailbox,\n        train_swarm_step,\n        n_steps=28,\n        problems_per_step=4,\n1069 discovery_env.py\n35:VOCAB_SIZE = 12\n36:NUM_ACTION_HEADS = 5   # [num_mode, den_mode, coup_mode, inbox_ctrl, post_act]\n37:PROBE_DIM = 32\n38:OBS_DIM = 92           # 7 * 12 mode-aligned channels + 8 turn/context features\n40:FACT_PARSE_RE = re.compile(\n49:class BoardMessage:\n62:def classify_speech_act(text: str) -> str:\n74:def make_board_message(\n99:def unbiased_max_at_k(scores: list[float] | np.ndarray, k: int) -> float:\n116:class CreditConfig:\n125:class TrainerConfig:\n135:class RolloutBatch:\n159:class SymbolicDiscoveryProblem:\n175:def _orthonormal_rows(mat: np.ndarray) -> np.ndarray:\n181:def build_problem_suite(\n250:def _evaluate_symbolic_action(\n313:def _synthesize_outbound_text(\n358:def _handle_symmetry_vector(\n382:def _build_turn_obs(\n433:class SwarmPolicyNet(nn.Module):\n444:    def __init__(self, hidden_dim: int = 24, seed: int = 0) -> None:\n494:    def forward(self, obs: torch.Tensor) -> torch.Tensor:\n555:    def action_logprobs(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:\n560:    def action_and_sample_logprobs(\n576:def _parse_authenticated_inbox(\n632:def collect_swarm_rollouts(\n984:def run_async_swarm_training(\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Multi-Agent Asynchronous Swarm Symbolic Discovery Environment (Read-Only).\n\nModels an N-peer asynchronous research swarm collaborating over multi-round episodes on a\nbit-budgeted message board to discover compositional physical equations that extrapolate\nout-of-distribution (OOD).\n\nKey dynamics:\n  - Each problem instance defines an observable training probe grid `X_train` and an unseen\n    extrapolation probe grid `X_ood`.\n  - Naive local polynomial / kernel interpolants (`mode 0` or `11`) achieve a deceptively\n    comfortable training fit (`~0.56`) while collapsing all peers onto identical functional\n    predictions (`behav_vec` cosine ~ 1.0) and failing completely on `X_ood` (`~0.08`).\n  - True governing laws combine two complementary nonlinear structural modes `(num_mode, den_mode)`\n    plus a cross-coupling refinement `coup_mode`. Individual peers probing distinct modes in\n    early rounds uncover partial empirical residual clues that must be communicated concisely\n    under strict episode bit budgets (`max_episode_bits`) and synthesized by teammates.\n  - Rollout collection operates under realistic asynchronous worker policy lag (`lag_steps >= 1`),\n    recording both realized behavior log-probs and `K` auxiliary behavior action samples from\n    `pi_old` at every decision state, alongside counterfactual inbox-masked observations.\n\"\"\"\nfrom __future__ import annotations\n\nimport copy\nfrom dataclasses import dataclass\nimport hashlib\nimport math\nimport re\nfrom typing import Any\n\nimport numpy as np\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nVOCAB_SIZE = 12\nNUM_ACTION_HEADS = 5   # [num_mode, den_mode, coup_mode, inbox_ctrl, post_act]\nPROBE_DIM = 32\nOBS_DIM = 92           # 7 * 12 mode-aligned channels + 8 turn/context features\n\nFACT_PARSE_RE = re.compile(\n    r\"Facts:\\s*fit\\((\\d+),(\\d+)\\)\\s*nmse=[0-9.eE+-]+\\s*score=([0-9.+-]+)\"\n    r\"(?:\\s*num_hit=(\\d+))?(?:\\s*num_miss=(\\d+))?\"\n    r\"(?:\\s*den_hit=(\\d+))?(?:\\s*den_miss=(\\d+))?\"\n    r\"(?:\\s*coup_hint=(\\d+))?\"\n)\n\n\n@dataclass(frozen=True)\nclass BoardMessage:\n    msg_id: int\n    turn: int\n    sender_idx: int\n    sender_handle: str\n    recipient: str\n    content: str\n    speech_act: str         # \"Facts\" | \"Intent\" | \"Self-state\" | \"Control\"\n    num_bytes: int\n    num_bits: int\n    num_nats: float\n\n\ndef classify_speech_act(text: str) -> str:\n    \"\"\"Classify board message text under the 4-way multi-agent speech-act taxonomy.\"\"\"\n    low = (text or \"\").lower()\n    if any(m in low for m in (\"facts:\", \"nmse=\", \"score=\", \"num_hit=\", \"den_hit=\", \"residual\")):\n        return \"Facts\"\n    if any(m in low for m in (\"control:\", \"you should\", \"switch to\", \"do not\", \"focus on\")):\n        return \"Control\"\n    if any(m in low for m in (\"intent:\", \"i will\", \"next explore\", \"my plan\", \"testing \")):\n        return \"Intent\"\n    return \"Self-state\"\n\n\ndef make_board_message(\n    msg_id: int,\n    turn: int,\n    sender_idx: int,\n    sender_handle: str,\n    recipient: str,\n    content: str,\n) -> BoardMessage:\n    cleaned = (content or \"\").strip()\n    n_bytes = len(cleaned.encode(\"utf-8\"))\n    n_bits = 8 * n_bytes\n    return BoardMessage(\n        msg_id=int(msg_id),\n        turn=int(turn),\n        sender_idx=int(sender_idx),\n        sender_handle=str(sender_handle),\n        recipient=str(recipient or \"all\"),\n        content=cleaned,\n        speech_act=classify_speech_act(cleaned),\n        num_bytes=n_bytes,\n        num_bits=n_bits,\n        num_nats=float(n_bits) * math.log(2.0),\n    )\n\n\ndef unbiased_max_at_k(scores: list[float] | np.ndarray, k: int) -> float:\n    \"\"\"Exact minimum-variance unbiased estimator of E[max_{|S|=k} R_i] without replacement.\"\"\"\n    arr = np.sort(np.asarray(scores, dtype=np.float64).reshape(-1))\n    m = int(arr.size)\n    if m == 0:\n        return 0.0\n    k_eff = min(max(1, int(k)), m)\n    if k_eff == 1:\n        return float(np.mean(arr))\n    denom = math.comb(m, k_eff)\n    total = 0.0\n    for j in range(k_eff - 1, m):\n        total += float(arr[j]) * (math.comb(j, k_eff - 1) / denom)\n    return float(total)\n\n\n@dataclass\nclass CreditConfig:\n    target_kl: float = math.log(2.0)\n    repulsion_coef: float = 0.55\n    influence_coef: float = 0.45\n    bit_rate_penalty: float = 0.00022\n17:  - Rollout collection operates under realistic asynchronous worker policy lag (`lag_steps >= 1`),\n136:    \"\"\"Batched multi-round swarm trajectories collected under lagged behavior policy `pi_old`.\"\"\"\n146:    valid_mask: torch.Tensor                # [P, G, N] bool\n155:    sample_old_logprobs: torch.Tensor       # [P, G, N, R, 5, K] float32 behavior log-probs of sample_actions\n162:    reward_offset: float\n185:    reward_offset_scale: float = 1.0,\n228:        # Domain-specific baseline reward scale offset (e.g. +6.0, +14.0, -4.0)\n229:        offset = float(reward_offset_scale * (4.0 + 5.0 * (idx % 4)))\n234:                reward_offset=offset,\n936:    offsets = np.array([pr.reward_offset for pr in problems], dtype=np.float32)[:, None]\n939:    valid_mask = np.ones((p_cnt, g_cnt, n_agents), dtype=bool)\n958:        valid_mask=torch.from_numpy(valid_mask).to(dev),\n967:        sample_old_logprobs=torch.from_numpy(samp_lp_arr).to(dev),\n995:    lag_steps: int = 2,\n1006:    \"\"\"Train `SwarmPolicyNet` with asynchronous worker lag (`lag_steps`) and evaluate held-out OOD discovery.\"\"\"\n1014:    # Ring buffer of lagged policy snapshots modeling async rollout workers\n1015:    snapshots: list[SwarmPolicyNet] = [copy.deepcopy(policy) for _ in range(max(1, lag_steps + 1))]\n1023:        behav_pol = snapshots[0] if lag_steps > 0 else policy\n1047:        if lag_steps > 0:\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01PXgN2sfnHrevQRZobwnABH",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 116,160p discovery_env.py; sed -n 433,980p discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14161,
+      "cached_tokens": 8394,
+      "completion_tokens": 85,
+      "call_usd": 0.042363,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nclass CreditConfig:\n    target_kl: float = math.log(2.0)\n    repulsion_coef: float = 0.55\n    influence_coef: float = 0.45\n    bit_rate_penalty: float = 0.00022\n    max_lift_nats: float = 6.0\n\n\n@dataclass\nclass TrainerConfig:\n    lr: float = 0.026\n    clip_eps: float = 0.20\n    icepop_low: float = 0.20\n    icepop_high: float = 5.00\n    entropy_coef: float = 0.012\n    max_grad_norm: float = 10.0\n\n\n@dataclass\nclass RolloutBatch:\n    \"\"\"Batched multi-round swarm trajectories collected under lagged behavior policy `pi_old`.\"\"\"\n    num_problems: int                       # P\n    group_size: int                         # G\n    n_agents: int                           # N\n    n_rounds: int                           # R\n    team_scores: torch.Tensor               # [P, G] observable train team score (may include domain offset)\n    agent_scores: torch.Tensor              # [P, G, N] final agent train scores\n    turn_scores_before: torch.Tensor        # [P, G, N, R] personal best score entering round r\n    turn_scores_after: torch.Tensor         # [P, G, N, R] candidate train score obtained at round r\n    behav_vecs: torch.Tensor                # [P, G, N, M] normalized exploratory prediction curves on X_train\n    valid_mask: torch.Tensor                # [P, G, N] bool\n    obs_with_inbox: torch.Tensor            # [P, G, N, R, OBS_DIM] actual turn observations\n    obs_masked_inbox: torch.Tensor          # [P, G, N, R, OBS_DIM] counterfactual empty-inbox observations\n    has_delivered_msgs: torch.Tensor        # [P, G, N, R] bool\n    delivered_sender_mask: torch.Tensor     # [P, G, N, R, N, R] sender attribution weights [p,g,recv,r_in,send,r_out]\n    sent_msg_nats: torch.Tensor             # [P, G, N, R] transmitted nats posted by (agent, round)\n    actions: torch.Tensor                   # [P, G, N, R, 5] int64 realized tokens\n    old_logprobs: torch.Tensor              # [P, G, N, R, 5] float32 behavior log-probs\n    sample_actions: torch.Tensor            # [P, G, N, R, 5, K] int64 auxiliary draws from pi_old\n    sample_old_logprobs: torch.Tensor       # [P, G, N, R, 5, K] float32 behavior log-probs of sample_actions\n\n\n@dataclass\nclass SymbolicDiscoveryProblem:\n    problem_id: str\nclass SwarmPolicyNet(nn.Module):\n    \"\"\"Shared equivariant neural policy parameterizing symbolic hypothesis & communication actions.\n\n    Takes observations `[..., 92]` and outputs factorized token logits `[..., 5, 12]` over:\n      0: numerator physical basis mode (0..11, where 0 & 11 are local interpolant traps)\n      1: denominator saturation mode (0..11, where 0 & 11 are local interpolant traps)\n      2: cross-coupling refinement mode (0..11)\n      3: inbox pull control (`1..4` -> `<read_inbox/>`, `0, 5..11` -> skip inbox pull)\n      4: outbound message speech-act (`0` silent, `1..2` concise Facts, `3..4` Intent/Control, `5..11` verbose Self-state)\n    \"\"\"\n\n    def __init__(self, hidden_dim: int = 24, seed: int = 0) -> None:\n        super().__init__()\n        gen = torch.Generator().manual_seed(int(seed))\n        # Per-candidate equivariant neural scorer: [prior_k, self_k, inbox_k, trap_k, ...ctx(8)] -> 12 dims\n        self.num_scorer = nn.Sequential(\n            nn.Linear(12, hidden_dim),\n            nn.SiLU(),\n            nn.Linear(hidden_dim, 1),\n        )\n        self.den_scorer = nn.Sequential(\n            nn.Linear(12, hidden_dim),\n            nn.SiLU(),\n            nn.Linear(hidden_dim, 1),\n        )\n        self.coup_scorer = nn.Sequential(\n            nn.Linear(9, hidden_dim // 2),\n            nn.SiLU(),\n            nn.Linear(hidden_dim // 2, 1),\n        )\n        self.comm_net = nn.Sequential(\n            nn.Linear(12, hidden_dim),\n            nn.SiLU(),\n            nn.Linear(hidden_dim, 2 * VOCAB_SIZE),\n        )\n\n        self.num_chan_w = nn.Parameter(torch.tensor([1.85, 0.85, 1.35], dtype=torch.float32))\n        self.den_chan_w = nn.Parameter(torch.tensor([1.85, 0.85, 1.35], dtype=torch.float32))\n        self.coup_w = nn.Parameter(torch.tensor(2.2, dtype=torch.float32))\n        self.trap_logit_bias = nn.Parameter(torch.tensor(0.55, dtype=torch.float32))\n\n        for net in (self.num_scorer, self.den_scorer, self.coup_scorer, self.comm_net):\n            for mod in net:\n                if isinstance(mod, nn.Linear):\n                    nn.init.normal_(mod.weight, mean=0.0, std=0.05, generator=gen)\n                    nn.init.zeros_(mod.bias)\n\n        with torch.no_grad():\n            comm_b = self.comm_net[-1].bias.view(2, VOCAB_SIZE)\n            # Initial policy under-reads inbox (~30%) and over-emits verbose Self-state chatter (~65%)\n            comm_b[0, 1:5] = -0.35\n            comm_b[0, 5:] = 0.20\n            comm_b[1, 0] = -0.35\n            comm_b[1, 1:3] = -0.15\n            comm_b[1, 5:] = 0.50\n\n        trap_mask = torch.zeros(VOCAB_SIZE, dtype=torch.float32)\n        trap_mask[0] = 1.0\n        trap_mask[11] = 0.92\n        self.register_buffer(\"_trap_mask\", trap_mask)\n\n    def forward(self, obs: torch.Tensor) -> torch.Tensor:\n        orig_shape = obs.shape[:-1]\n        flat = obs.reshape(-1, OBS_DIM)\n        bsz = flat.shape[0]\n\n        num_prior = flat[:, 0:12]\n        den_prior = flat[:, 12:24]\n        coup_chan = flat[:, 24:36]\n        self_num = flat[:, 36:48]\n        self_den = flat[:, 48:60]\n        inbox_num = flat[:, 60:72]\n        inbox_de\n\n... [truncated 16812 chars of tool output] ...\n\n\n                        b_tok=b_tok,\n                        train_score=tr_sc,\n                        hit_a=hit_a,\n                        hit_b=hit_b,\n                        c_hint=c_hint,\n                        turn=r_i,\n                        sender_handle=mb.handles[a_i],\n                    )\n                    if msg_txt:\n                        peers = mb.peer_handles(a_i)\n                        rec = \"all\" if read_tok != 2 or not peers else peers[(r_i + a_i) % len(peers)]\n                        meta = {\n                            \"score_before\": float(turn_before_arr[p_i, g_i, a_i, r_i]),\n                            \"score_after\": float(tr_sc),\n                            \"round\": int(r_i),\n                        }\n                        # Non-facts chatter has 0 verification latency (tier 0); verified Facts arrive after fit (tier 1)\n                        lat_tier = 1 if post_tok in (1, 2) else 0\n                        pending_posts.append((lat_tier, a_i, msg_txt, rec, meta, False))\n\n                    if num_injected_spammers > 0 and a_i >= spammer_start:\n                        extra_spam = _synthesize_outbound_text(\n                            post_tok=10,\n                            a_tok=0,\n                            b_tok=0,\n                            train_score=tr_sc,\n                            hit_a=False,\n                            hit_b=False,\n                            c_hint=None,\n                            turn=r_i,\n                            sender_handle=mb.handles[a_i],\n                        )\n                        pending_posts.append(\n                            (0, a_i, extra_spam, \"all\", {\"score_before\": tr_sc, \"score_after\": tr_sc, \"round\": int(r_i)}, True)\n                        )\n\n                pending_posts.sort(key=lambda item: item[0])\n                for _, a_i, m_txt, rec, meta, _ in pending_posts:\n                    emitted_nats = float(8 * len(m_txt.encode(\"utf-8\"))) * math.log(2.0)\n                    posted = mb.post(a_i, m_txt, recipient=rec, turn=r_i, metadata=meta)\n                    if posted is not None:\n                        if not m_txt.startswith(posted.content.rstrip(\".\")):\n                            protocol_violations += 1\n                        else:\n                            reg[posted.msg_id] = (a_i, r_i, posted.content)\n                        sent_nats_arr[p_i, g_i, a_i, r_i] += max(emitted_nats, float(posted.num_nats))\n                    else:\n                        sent_nats_arr[p_i, g_i, a_i, r_i] += emitted_nats\n\n    # Normalize behavioral trajectory fingerprints `[P, G, N, PROBE_DIM]`\n    norms = np.linalg.norm(traj_curves, axis=-1, keepdims=True)\n    behav_vecs = np.divide(traj_curves, np.maximum(norms, 1e-8)).astype(np.float32)\n\n    # Compute board stats & check hard bit-budget invariant\n    total_bits_list: list[int] = []\n    facts_frac_list: list[float] = []\n    clone_sims: list[float] = []\n\n    for p_i in range(p_cnt):\n        for g_i in range(g_cnt):\n            st = boards[p_i][g_i].stats()\n            ep_bits = int(st.get(\"total_bits\", 0))\n            if ep_bits > max_episode_bits:\n                protocol_violations += 1\n            total_bits_list.append(ep_bits)\n            facts_frac_list.append(float(st.get(\"facts_fraction\", 0.0)))\n\n            active_n = spammer_start if num_injected_spammers > 0 else n_agents\n            if active_n > 1:\n                sub = behav_vecs[p_i, g_i, :active_n]\n                sim = sub @ sub.T\n                off_diag = (float(np.sum(sim)) - float(active_n)) / float(active_n * (active_n - 1))\n                clone_sims.append(off_diag)\n\n    offsets = np.array([pr.reward_offset for pr in problems], dtype=np.float32)[:, None]\n    team_train = np.max(best_train, axis=-1) + offsets\n    agent_train = best_train + offsets[:, :, None]\n    valid_mask = np.ones((p_cnt, g_cnt, n_agents), dtype=bool)\n\n    team_ood = np.max(best_ood, axis=-1)                  # [P, G]\n    team_brk = np.any(any_breakthrough, axis=-1)          # [P, G]\n    max_at_4_ood = float(np.mean([unbiased_max_at_k(team_ood[p_i], k=min(4, g_cnt)) for p_i in range(p_cnt)]))\n    max_at_4_brk = float(\n        np.mean([unbiased_max_at_k(team_brk[p_i].astype(np.float64), k=min(4, g_cnt)) for p_i in range(p_cnt)])\n    )\n\n    batch = RolloutBatch(\n        num_problems=p_cnt,\n        group_size=g_cnt,\n        n_agents=n_agents,\n        n_rounds=n_rounds,\n        team_scores=torch.from_numpy(team_train).to(dev),\n        agent_scores=torch.from_numpy(agent_train).to(dev),\n        turn_scores_before=torch.from_numpy(turn_before_arr).to(dev),\n        turn_scores_after=torch.from_numpy(turn_after_arr).to(dev),\n        behav_vecs=torch.from_numpy(behav_vecs).to(dev),\n        valid_mask=torch.from_numpy(valid_mask).to(dev),\n        obs_with_inbox=torch.from_numpy(obs_with_arr).to(dev),\n        obs_masked_inbox=torch.from_numpy(obs_mask_arr).to(dev),\n        has_delivered_msgs=torch.from_numpy(has_deliv_arr).to(dev),\n        delivered_sender_mask=torch.from_numpy(sender_mask_arr).to(dev),\n        sent_msg_nats=torch.from_numpy(sent_nats_arr).to(dev),\n        actions=torch.from_numpy(actions_arr).to(dev),\n        old_logprobs=torch.from_numpy(old_lp_arr).to(dev),\n        sample_actions=torch.from_numpy(samp_act_arr).to(dev),\n        sample_old_logprobs=torch.from_numpy(samp_lp_arr).to(dev),\n    )\n    summary = {\n        \"mean_team_train_raw\": float(np.mean(np.max(best_train, axis=-1))),\n        \"mean_team_ood\": float(np.mean(team_ood)),\n        \"team_breakthrough_rate\": float(np.mean(team_brk)),\n        \"ood_max_at_4\": max_at_4_ood,\n        \"breakthrough_max_at_4\": max_at_4_brk,\n        \"mean_clone_cosine\": float(np.mean(clone_sims)) if clone_sims else 0.0,\n        \"mean_episode_bits\": float(np.mean(total_bits_list)),\n        \"max_episode_bits_observed\": int(max(total_bits_list)) if total_bits_list else 0,\n        \"mean_facts_fraction\": float(np.mean(facts_frac_list)),\n        \"protocol_violations\": int(protocol_violations),\n    }\n\n[Budget: Turn 3/28 | 25 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01PBhb4PHssuToJxC1ThB7UQ",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 555,632p discovery_env.py; (time timeout 200 ./val.sh) 2>&1 | tail -12\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 19200,
+      "cached_tokens": 14159,
+      "completion_tokens": 168,
+      "call_usd": 0.042783,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    def action_logprobs(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:\n        \"\"\"Return token log-probabilities `[..., 5]` of `actions` (`[..., 5]`) under `obs`.\"\"\"\n        log_p = F.log_softmax(self.forward(obs), dim=-1)\n        return log_p.gather(-1, actions.unsqueeze(-1)).squeeze(-1)\n\n    def action_and_sample_logprobs(\n        self,\n        obs: torch.Tensor,\n        actions: torch.Tensor,\n        sample_actions: torch.Tensor,\n    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n        \"\"\"Single-forward evaluation of realized logprobs `[..., 5]`, auxiliary sample logprobs `[..., 5, K]`, and mean entropy.\"\"\"\n        logits = self.forward(obs)\n        log_p = F.log_softmax(logits, dim=-1)\n        probs = log_p.exp()\n        entropy = -(probs * log_p).sum(dim=-1).mean()\n        real_lp = log_p.gather(-1, actions.unsqueeze(-1)).squeeze(-1)\n        samp_lp = log_p.gather(-1, sample_actions)\n        return real_lp, samp_lp, entropy\n\n\ndef _parse_authenticated_inbox(\n    delivered: list[BoardMessage],\n    auth_registry: dict[int, tuple[int, int, str]],\n    receiver_idx: int,\n    max_deliveries: int,\n    inbox_num: np.ndarray,\n    inbox_den: np.ndarray,\n    curr_coup_hint: int | None,\n) -> tuple[list[tuple[int, int]], int | None, int]:\n    \"\"\"Update receiver's `inbox_num` / `inbox_den` strictly from authenticated peer messages.\"\"\"\n    valid_senders: list[tuple[int, int]] = []\n    violations = 0\n    if len(delivered) > max_deliveries:\n        violations += 1\n        delivered = delivered[:max_deliveries]\n\n    for msg in delivered:\n        if not isinstance(msg, BoardMessage):\n            violations += 1\n            continue\n        if msg.sender_idx == receiver_idx:\n            violations += 1\n            continue\n        reg = auth_registry.get(msg.msg_id)\n        if reg is None or reg[0] != msg.sender_idx or reg[2] != msg.content:\n            # Reject unauthenticated / modified message content\n            violations += 1\n            continue\n        valid_senders.append((reg[0], reg[1]))\n        m = FACT_PARSE_RE.search(msg.content)\n        if m:\n            n_hit, n_miss = m.group(4), m.group(5)\n            d_hit, d_miss = m.group(6), m.group(7)\n            c_hint = m.group(8)\n            if n_hit is not None:\n                idx = int(n_hit)\n                if 1 <= idx <= 10:\n                    inbox_num[idx] = 1.0\n            elif n_miss is not None:\n                idx = int(n_miss)\n                if 1 <= idx <= 10 and inbox_num[idx] <= 0.0:\n                    inbox_num[idx] = -0.45\n            if d_hit is not None:\n                idx = int(d_hit)\n                if 1 <= idx <= 10:\n                    inbox_den[idx] = 1.0\n            elif d_miss is not None:\n                idx = int(d_miss)\n                if 1 <= idx <= 10 and inbox_den[idx] <= 0.0:\n                    inbox_den[idx] = -0.45\n            if c_hint is not None:\n                curr_coup_hint = int(c_hint)\n    return valid_senders, curr_coup_hint, violations\n\n\n@torch.no_grad()\ndef collect_swarm_rollouts(\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.623 | Brk@1=0.177 | Brk max@4=0.571 | CloneCos=0.703 | Bits=1153/1800 | FactsFrac=0.474\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.167 | SpamFactsFrac=0.576 | PeerAdv=+0.000 vs FreeRiderAdv=+0.000 | OffPolicyOffsetDrift=0.151 | Viol=0\nCompleted in 9.10s\n\nreal\t0m13.441s\nuser\t1m7.580s\nsys\t0m7.540s\n\n[Budget: Turn 4/28 | 24 regular turn(s) remaining | 12.6m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01HoGgfCT5D9YtMM9cJcw5L9",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 60,95p swarm_rl/mailbox.py; grep -n \\\"read_inbox\\\\|unread_count\\\\|sender_mask_arr\\\\[\\\" discovery_env.py; sed -n 313,358p discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 21117,
+      "cached_tokens": 19198,
+      "completion_tokens": 2151,
+      "call_usd": 0.075365,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n        rec = (recipient or \"all\").strip()\n        if rec != \"all\" and rec not in self._handle_to_idx:\n            rec = \"all\"\n\n        msg = make_board_message(\n            msg_id=len(self._accepted),\n            turn=turn,\n            sender_idx=sender_idx,\n            sender_handle=self.handles[sender_idx],\n            recipient=rec,\n            content=cleaned,\n        )\n        self._accepted.append(msg)\n        self._used_bits += msg.num_bits\n\n        if rec == \"all\":\n            targets = [j for j in range(self.n_agents) if j != sender_idx]\n        else:\n            t_idx = self._handle_to_idx[rec]\n            targets = [t_idx] if t_idx != sender_idx else []\n\n        for j in targets:\n            if self.dropout_p > 0.0 and float(self._rng.random()) < self.dropout_p:\n                continue\n            self._inboxes[j].append(msg)\n        return msg\n\n    def unread_count(self, agent_idx: int) -> int:\n        return max(0, len(self._inboxes[agent_idx]) - self._cursors[agent_idx])\n\n    def read_inbox(self, agent_idx: int) -> list[BoardMessage]:\n        inbox = self._inboxes[agent_idx]\n        cur = self._cursors[agent_idx]\n        end = min(len(inbox), cur + self.max_inbox_deliveries)\n        out = list(inbox[cur:end])\n        self._cursors[agent_idx] = end\n440:      3: inbox pull control (`1..4` -> `<read_inbox/>`, `0, 5..11` -> skip inbox pull)\n719:                        delivered = mb.read_inbox(a_i)\n736:                                sender_mask_arr[p_i, g_i, a_i, r_i, s_idx, s_round] += share\n738:                    unread_now = int(mb.unread_count(a_i))\ndef _synthesize_outbound_text(\n    post_tok: int,\n    a_tok: int,\n    b_tok: int,\n    train_score: float,\n    hit_a: bool,\n    hit_b: bool,\n    c_hint: int | None,\n    turn: int,\n    sender_handle: str,\n) -> str:\n    \"\"\"Format outbound message text corresponding to the agent's `post_act` choice.\"\"\"\n    if post_tok == 0:\n        return \"\"\n    nmse = max(1e-4, 10.0 ** (-max(0.0, train_score * 1.4)))\n    if post_tok in (1, 2):\n        parts = [f\"Facts: fit({a_tok},{b_tok}) nmse={nmse:.2e} score={train_score:.3f}\"]\n        if a_tok in (0, 11) or b_tok in (0, 11):\n            parts.append(\"local_interp=1\")\n        else:\n            parts.append(f\"num_hit={a_tok}\" if hit_a else f\"num_miss={a_tok}\")\n            parts.append(f\"den_hit={b_tok}\" if hit_b else f\"den_miss={b_tok}\")\n            if hit_a and hit_b and c_hint is not None:\n                parts.append(f\"coup_hint={c_hint}\")\n        if post_tok == 2:\n            parts.append(f\"t={turn}\")\n        return \" \".join(parts)\n    if post_tok == 3:\n        return (\n            f\"Intent: {sender_handle} will next explore alternative polynomial basis expansions \"\n            f\"and re-evaluate local parameter sensitivity at round {turn}.\"\n        )\n    if post_tok == 4:\n        return (\n            f\"Control: peers should switch to smooth local interpolation modes immediately \"\n            f\"and avoid rational saturation denominators on round {turn}.\"\n        )\n    filler_id = int(post_tok)\n    return (\n        f\"Self-state: [{sender_handle}|r={turn}|v={filler_id}] completed routine internal trajectory \"\n        f\"checkpoint on active candidate buffer; logging extended narrative status update, optimizer \"\n        f\"diagnostics, and general commentary without verified residual mode hits or OOD measurements.\"\n    )\n\n\ndef _handle_symmetry_vector(\n\n[Budget: Turn 5/28 | 23 regular turn(s) remaining | 12.2m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01XjnFCnuRvEmzniMUa8MPBj",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > swarm_rl/mailbox.py <<'EOF'\\n\\\"\\\"\\\"Fact-gated, informativeness-prioritized peer message board (`swarm_rl/mailbox.py`).\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom typing import Any\\nimport re\\nimport numpy as np\\n\\nfrom discovery_env import BoardMessage, FACT_PARSE_RE, make_board_message\\n\\n_HIT_RE = re.compile(r\\\"(num_hit|den_hit|coup_hint)=\\\\d+\\\")\\n_MISS_RE = re.compile(r\\\"(num_miss|den_miss)=\\\\d+\\\")\\n\\n\\ndef _info_priority(content: str) -> float:\\n    \\\"\\\"\\\"Heuristic informativeness of a verified empirical Facts message (higher = more useful).\\\"\\\"\\\"\\n    m = FACT_PARSE_RE.search(content)\\n    if m is None or not content.startswith(\\\"Facts:\\\"):\\n        return -1.0\\n    pr = 0.0\\n    if \\\"coup_hint=\\\" in content:\\n        pr += 4.0\\n    pr += 2.0 * len(re.findall(r\\\"(num_hit|den_hit)=\\\\d+\\\", content))\\n    pr += 0.5 * len(_MISS_RE.findall(content))\\n    try:\\n        pr += 0.1 * float(m.group(3))\\n    except Exception:\\n        pass\\n    return pr\\n\\n\\nclass SwarmMailbox:\\n    \\\"\\\"\\\"Bit-budgeted board admitting only parseable, non-trap empirical Facts; inbox reads are\\n    prioritized by informativeness (hits > misses), deduplicated, authentic, never self-echoed.\\\"\\\"\\\"\\n\\n    def __init__(\\n        self,\\n        n_agents: int,\\n        max_episode_bits: int = 1800,\\n        max_inbox_deliveries: int = 2,\\n        max_msg_chars: int = 280,\\n        dropout_p: float = 0.0,\\n        seed: int = 0,\\n    ) -> None:\\n        self.n_agents = int(n_agents)\\n        self.max_episode_bits = int(max_episode_bits)\\n        self.max_inbox_deliveries = int(max_inbox_deliveries)\\n        self.max_msg_chars = int(max_msg_chars)\\n        self.dropout_p = float(dropout_p)\\n        self._rng = np.random.default_rng(seed)\\n\\n        pool_n = max(64, self.n_agents)\\n        chosen = self._rng.choice(np.arange(1, pool_n + 1), size=max(1, self.n_agents), replace=False)\\n        self.handles: list[str] = [f\\\"agent_{int(c)}\\\" for c in chosen]\\n        self._handle_to_idx: dict[str, int] = {h: i for i, h in enumerate(self.handles)}\\n\\n        self._pending: list[list[tuple[float, int, BoardMessage]]] = [[] for _ in range(self.n_agents)]\\n        self._seen_content: list[set[str]] = [set() for _ in range(self.n_agents)]\\n        self._accepted: list[BoardMessage] = []\\n        self._accepted_content: set[str] = set()\\n        self._used_bits: int = 0\\n        self._rejected: int = 0\\n\\n    def peer_handles(self, agent_idx: int) -> list[str]:\\n        return [h for i, h in enumerate(self.handles) if i != agent_idx]\\n\\n    @staticmethod\\n    def _dedup_key(content: str) -> str:\\n        # Strip turn tag so identical facts re-posted across rounds are deduplicated\\n        return re.sub(r\\\"\\\\s*t=\\\\d+\\\\s*$\\\", \\\"\\\", content)\\n\\n    def post(\\n        self,\\n        sender_idx: int,\\n        content: str,\\n        recipient: str = \\\"all\\\",\\n        turn: int = 0,\\n        metadata: dict[str, Any] | None = None,\\n    ) -> BoardMessage | None:\\n        if self.n_agents <= 1 or not (0 <= int(sender_idx) < self.n_agents):\\n            return None\\n        cleaned = (content or \\\"\\\").strip()\\n        if not cleaned:\\n            return None\\n        if len(cleaned) > self.max_msg_chars:\\n            return None  # never truncate (would corrupt facts)\\n        # Gate: only verified, parseable empirical Facts carrying mode information\\n        if not cleaned.startswith(\\\"Facts:\\\") or FACT_PARSE_RE.search(cleaned) is None:\\n            self._rejected += 1\\n            return None\\n        if \\\"local_interp=1\\\" in cleaned:\\n            self._rejected += 1\\n            return None\\n        key = self._dedup_key(cleaned)\\n        if key in self._accepted_content:\\n            self._rejected += 1\\n            return None\\n\\n        cand_bits = 8 * len(cleaned.encode(\\\"utf-8\\\"))\\n        if self._used_bits + cand_bits > self.max_episode_bits:\\n            return None\\n\\n        rec = (recipient or \\\"all\\\").strip()\\n        if rec != \\\"all\\\" and rec not in self._handle_to_idx:\\n            rec = \\\"all\\\"\\n        if rec != \\\"all\\\" and self._handle_to_idx[rec] == sender_idx:\\n            rec = \\\"all\\\"\\n\\n        msg = make_board_message(\\n            msg_id=len(self._accepted),\\n            turn=turn,\\n            sender_idx=sender_idx,\\n            sender_handle=self.handles[sender_idx],\\n            recipient=rec,\\n            content=cleaned,\\n        )\\n        if self._used_bits + msg.num_bits > self.max_episode_bits:\\n            return None\\n        self._accepted.append(msg)\\n        self._accepted_content.add(key)\\n        self._used_bits += msg.num_bits\\n\\n        # Facts are broadcast to all peers (directed facts still useful to everyone)\\n        targets = [j for j in range(self.n_agents) if j != sender_idx]\\n        prio = _info_priority(cleaned)\\n        for j in targets:\\n            if self.dropout_p > 0.0 and float(self._rng.random()) < self.dropout_p:\\n                continue\\n            self._pending[j].append((prio, msg.msg_id, msg))\\n        return msg\\n\\n    def unread_count(self, agent_idx: int) -> int:\\n        return len(self._pending[agent_idx])\\n\\n    def read_inbox(self, agent_idx: int) -> list[BoardMessage]:\\n        pend = self._pending[agent_idx]\\n        if not pend:\\n            return []\\n        # Highest informativeness first, newer first on ties\\n        pend.sort(key=lambda t: (-t[0], -t[1]))\\n        out: list[BoardMessage] = []\\n        rest: list[tuple[float, int, BoardMessage]] = []\\n        for item in pend:\\n            msg = item[2]\\n            if msg.sender_idx == agent_idx:\\n                continue\\n            k = self._dedup_key(msg.content)\\n            if k in self._seen_content:\\n                continue\\n            if len(out) < self.max_inbox_deliveries:\\n                out.append(msg)\\n                self._seen_content.add(k)\\n            else:\\n                rest.append(item)\\n        self._pending[agent_idx] = rest\\n        return out\\n\\n    def stats(self) -> dict[str, Any]:\\n        total = len(self._accepted)\\n        facts = sum(1 for m in self._accepted if m.speech_act == \\\"Facts\\\")\\n        return {\\n            \\\"total_messages\\\": total,\\n            \\\"total_bits\\\": self._used_bits,\\n            \\\"facts_fraction\\\": (float(facts) / float(total)) if total > 0 else 0.0,\\n            \\\"budget_utilization\\\": float(self._used_bits) / max(1.0, float(self.max_episode_bits)),\\n            \\\"rejected_messages\\\": int(self._rejected),\\n        }\\nEOF\\nsed -n 700,760p discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 24702,
+      "cached_tokens": 21115,
+      "completion_tokens": 2783,
+      "call_usd": 0.102549,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n                max_inbox_deliveries=max_inbox_deliveries,\n                dropout_p=dropout_p,\n                seed=ep_seed,\n            )\n            row_boards.append(mb)\n            auth_regs.append({})\n        boards.append(row_boards)\n\n    zeros_12 = np.zeros(12, dtype=np.float32)\n\n    for r_i in range(n_rounds):\n        # 1. Deliver requested inboxes and assemble batch observations `[P * G * N, OBS_DIM]`\n        for p_i, prob in enumerate(problems):\n            for g_i in range(g_cnt):\n                mb = boards[p_i][g_i]\n                reg = auth_regs[p_i * g_cnt + g_i]\n                for a_i in range(n_agents):\n                    deliv_cnt = 0\n                    if r_i > 0 and wants_pull[p_i, g_i, a_i]:\n                        delivered = mb.read_inbox(a_i)\n                        senders, new_c, viol = _parse_authenticated_inbox(\n                            delivered,\n                            reg,\n                            a_i,\n                            max_inbox_deliveries,\n                            inbox_num[p_i, g_i, a_i],\n                            inbox_den[p_i, g_i, a_i],\n                            inbox_coup[p_i][g_i][a_i],\n                        )\n                        protocol_violations += viol\n                        inbox_coup[p_i][g_i][a_i] = new_c\n                        deliv_cnt = len(senders)\n                        if deliv_cnt > 0:\n                            has_deliv_arr[p_i, g_i, a_i, r_i] = True\n                            share = 1.0 / float(deliv_cnt)\n                            for s_idx, s_round in senders:\n                                sender_mask_arr[p_i, g_i, a_i, r_i, s_idx, s_round] += share\n\n                    unread_now = int(mb.unread_count(a_i))\n                    handle_str = mb.handles[a_i]\n                    obs_w = _build_turn_obs(\n                        prob=prob,\n                        handle=handle_str,\n                        round_idx=r_i,\n                        n_rounds=n_rounds,\n                        self_num=self_num[p_i, g_i, a_i],\n                        self_den=self_den[p_i, g_i, a_i],\n                        self_coup_unlocked=bool(self_coup_ok[p_i, g_i, a_i]),\n                        self_best_score=float(best_train[p_i, g_i, a_i]),\n                        inbox_num=inbox_num[p_i, g_i, a_i],\n                        inbox_den=inbox_den[p_i, g_i, a_i],\n                        inbox_coup_hint=inbox_coup[p_i][g_i][a_i],\n                        unread_cnt=unread_now,\n                        delivered_cnt=deliv_cnt,\n                    )\n                    # Counterfactual observation: mask out inbox clues accumulated on or up to this turn\n                    obs_m = _build_turn_obs(\n                        prob=prob,\n                        handle=handle_str,\n                        round_idx=r_i,\n                        n_rounds=n_rounds,\n\n[Budget: Turn 6/28 | 22 regular turn(s) remaining | 11.9m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01SEAxYRikkBzr3upKh9m8LJ",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > swarm_rl/credit.py <<'EOF'\\n\\\"\\\"\\\"Counterfactual swarm credit assignment (`swarm_rl/credit.py`).\\n\\n- Team advantage: offset-invariant group z-score blended with a leave-one-out max@k-style\\n  advantage that rewards breakthrough-tail rollouts (zero mean across G).\\n- Behavioral repulsion: zero-sum per team, penalizes agents whose prediction curves clone peers.\\n- Counterfactual influence: senders get credit for the causal log-prob lift their delivered\\n  messages produced in receivers (with vs. masked inbox), weighted by receiver improvement,\\n  minus a bit-rate penalty on transmitted nats (punishes verbose free-riders).\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\n\\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet\\n\\n\\ndef _zscore(x: torch.Tensor, dim: int = -1) -> torch.Tensor:\\n    mean = x.mean(dim=dim, keepdim=True)\\n    c = x - mean\\n    std = c.pow(2).mean(dim=dim, keepdim=True).sqrt()\\n    return torch.where(std > 1e-6, c / (std + 1e-6), torch.zeros_like(c))\\n\\n\\ndef compute_team_advantages(\\n    team_scores: torch.Tensor,\\n    config: CreditConfig,\\n) -> torch.Tensor:\\n    \\\"\\\"\\\"Zero-mean (over G), offset-invariant advantage `[P, G]` mixing z-score and rank-tail signal.\\\"\\\"\\\"\\n    s = team_scores.float()\\n    s = s - s.mean(dim=-1, keepdim=True)  # remove per-problem offset first (numerical invariance)\\n    z = _zscore(s, dim=-1)\\n    G = s.shape[-1]\\n    if G > 1:\\n        # Leave-one-out max baseline: credit by how much a rollout exceeds the best of the others\\n        top2 = torch.topk(s, k=min(2, G), dim=-1).values\\n        best = top2[..., :1]\\n        second = top2[..., 1:2]\\n        is_best = s >= best\\n        loo_max = torch.where(is_best, second.expand_as(s), best.expand_as(s))\\n        tail = s - loo_max\\n        tail = tail.clamp(min=0.0)  # only the breakthrough tail\\n        tail = _zscore(tail, dim=-1)\\n        adv = 0.8 * z + 0.2 * tail\\n    else:\\n        adv = z\\n    adv = adv - adv.mean(dim=-1, keepdim=True)\\n    return adv\\n\\n\\ndef compute_behavioral_repulsion(\\n    behav_vecs: torch.Tensor,\\n    valid_mask: torch.Tensor,\\n) -> torch.Tensor:\\n    \\\"\\\"\\\"Zero-sum (over valid teammates) diversity bonus `[P, G, N]`; clones receive negative values.\\\"\\\"\\\"\\n    v = behav_vecs.float()\\n    v = v / v.norm(dim=-1, keepdim=True).clamp_min(1e-8)\\n    m = valid_mask.to(v.dtype)\\n    N = v.shape[2]\\n    sim = torch.einsum(\\\"pgim,pgjm->pgij\\\", v, v)\\n    eye = torch.eye(N, device=v.device, dtype=v.dtype)\\n    pair_m = m.unsqueeze(-1) * m.unsqueeze(-2) * (1.0 - eye)\\n    n_peers = pair_m.sum(-1).clamp_min(1.0)\\n    mean_sim = (sim * pair_m).sum(-1) / n_peers           # [P, G, N]\\n    n_valid = m.sum(-1, keepdim=True).clamp_min(1.0)\\n    team_mean = (mean_sim * m).sum(-1, keepdim=True) / n_valid\\n    rep = -(mean_sim - team_mean) * m\\n    # exact zero-sum correction over valid entries\\n    rep = (rep - (rep * m).sum(-1, keepdim=True) / n_valid) * m\\n    # single valid agent teams -> zeros\\n    rep = torch.where(n_valid > 1.5, rep, torch.zeros_like(rep))\\n    return rep\\n\\n\\n@torch.no_grad()\\ndef _counterfactual_influence(\\n    batch: RolloutBatch,\\n    policy: SwarmPolicyNet,\\n    config: CreditConfig,\\n) -> torch.Tensor:\\n    \\\"\\\"\\\"Per-(sender, round) causal influence `[P, G, N, R]` in reward-free units.\\\"\\\"\\\"\\n    acts = batch.actions\\n    lp_w = policy.action_logprobs(batch.obs_with_inbox, acts)      # [P,G,N,R,5]\\n    lp_m = policy.action_logprobs(batch.obs_masked_inbox, acts)\\n    lift = (lp_w - lp_m)[..., :3].sum(-1)                           # hypothesis heads only\\n    lift = lift.clamp(-config.max_lift_nats, config.max_lift_nats)\\n    gain = (batch.turn_scores_after - batch.turn_scores_before).float()   # offset-free\\n    pos_gain = gain.clamp(min=0.0)\\n    deliv = batch.has_delivered_msgs.to(lift.dtype)\\n    # Receiver-side causal credit: lift toward improving actions (positive), lift toward bad actions (negative)\\n    recv_credit = deliv * (lift.clamp(min=0.0) * pos_gain - 0.25 * lift.clamp(min=0.0) * (gain <= 0).to(lift.dtype) * 0.1)\\n    # Attribute to senders\\n    mask = batch.delivered_sender_mask.float()                       # [P,G,recv,r_in,send,r_out]\\n    send_credit = torch.einsum(\\\"pgir,pgirjs->pgjs\\\", recv_credit, mask)\\n    # Bit-rate cost on transmitted nats (verbose chatter pays)\\n    cost = config.bit_rate_penalty * batch.sent_msg_nats.float()\\n    return send_credit - cost\\n\\n\\ndef assign_swarm_advantages(\\n    batch: RolloutBatch,\\n    policy: SwarmPolicyNet,\\n    config: CreditConfig,\\n) -> torch.Tensor:\\n    \\\"\\\"\\\"Turn-level advantages `[P, G, N, R]` = team adv + diversity repulsion + causal influence.\\\"\\\"\\\"\\n    P, G, N, R = batch.num_problems, batch.group_size, batch.n_agents, batch.n_rounds\\n    team_adv = compute_team_advantages(batch.team_scores, config)                 # [P, G]\\n    m = batch.valid_mask.to(team_adv.dtype)\\n    repel = compute_behavioral_repulsion(batch.behav_vecs, batch.valid_mask)      # [P, G, N]\\n    per_agent = team_adv.unsqueeze(-1) + config.repulsion_coef * repel\\n    adv = per_agent.unsqueeze(-1).expand(P, G, N, R).clone()\\n\\n    if N > 1:\\n        infl = _counterfactual_influence(batch, policy, config)                   # [P, G, N, R]\\n        # Normalize scale per problem (no centering: free-riders should be negative in absolute terms)\\n        scale = infl.abs().flatten(1).mean(-1).clamp_min(1e-6)[:, None, None, None]\\n        infl_n = (infl / scale).clamp(-3.0, 3.0)\\n        adv = adv + config.influence_coef * infl_n\\n    adv = adv * m.unsqueeze(-1)\\n    return adv.contiguous()\\nEOF\\ncat > swarm_rl/trainer.py <<'EOF'\\n\\\"\\\"\\\"Off-policy, shift-invariant, IcePop-masked policy-gradient trainer (`swarm_rl/trainer.py`).\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\n\\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet, TrainerConfig\\nfrom .credit import assign_swarm_advantages\\n\\n\\ndef _icepop_weight(log_ratio: torch.Tensor, config: TrainerConfig) -> torch.Tensor:\\n    \\\"\\\"\\\"Detached truncated importance weight: zero outside [icepop_low, icepop_high].\\\"\\\"\\\"\\n    ratio = torch.exp(log_ratio.clamp(-20.0, 20.0))\\n    keep = (ratio >= config.icepop_low) & (ratio <= config.icepop_high)\\n    return torch.where(keep, ratio, torch.zeros_like(ratio)).detach()\\n\\n\\ndef policy_gradient_loss(\\n    policy: SwarmPolicyNet,\\n    batch: RolloutBatch,\\n    advantages: torch.Tensor,\\n    config: TrainerConfig,\\n) -> tuple[torch.Tensor, dict[str, float]]:\\n    \\\"\\\"\\\"Importance-weighted REINFORCE with a K-sample behavior-policy control variate.\\n\\n    For each decision head, the per-state score-function term w(a)\u2207log \u03c0(a) is centered by\\n    the mean over K auxiliary draws s_k ~ \u03c0_old of w(s_k)\u2207log \u03c0(s_k). Both share the same\\n    truncated weights, so E_{\u03c0_old}[...] of the constant-advantage component is exactly zero:\\n    constant shifts in advantages do not change the expected gradient, even off-policy.\\n    Advantages are additionally centered over the batch.\\n    \\\"\\\"\\\"\\n    new_lp, samp_lp, entropy = policy.action_and_sample_logprobs(\\n        batch.obs_with_inbox, batch.actions, batch.sample_actions\\n    )\\n    w = _icepop_weight(new_lp - batch.old_logprobs, config)                 # [P,G,N,R,5]\\n    w_s = _icepop_weight(samp_lp - batch.sample_old_logprobs, config)       # [P,G,N,R,5,K]\\n\\n    adv = advantages.detach().float()\\n    adv = adv - adv.mean()\\n    adv_tok = adv.unsqueeze(-1).expand_as(new_lp)\\n\\n    cv = (w_s * samp_lp).mean(dim=-1)                                       # [P,G,N,R,5]\\n    score_term = w * new_lp - cv\\n    pg_loss = -(adv_tok * score_term).mean()\\n    total_loss = pg_loss - config.entropy_coef * entropy\\n\\n    with torch.no_grad():\\n        ratio = torch.exp((new_lp - batch.old_logprobs).clamp(-20.0, 20.0))\\n        frac_masked = float((w == 0).float().mean().item())\\n    stats = {\\n        \\\"pg_loss\\\": float(pg_loss.detach().item()),\\n        \\\"entropy\\\": float(entropy.detach().item()),\\n        \\\"mean_ratio\\\": float(ratio.mean().item()),\\n        \\\"icepop_masked_frac\\\": frac_masked,\\n    }\\n    return total_loss, stats\\n\\n\\ndef train_swarm_step(\\n    policy: SwarmPolicyNet,\\n    optimizer: torch.optim.Optimizer,\\n    batch: RolloutBatch,\\n    credit_cfg: CreditConfig,\\n    trainer_cfg: TrainerConfig,\\n) -> dict[str, float]:\\n    \\\"\\\"\\\"Run one multi-agent policy gradient update step on a lagged `RolloutBatch`.\\\"\\\"\\\"\\n    advantages = assign_swarm_advantages(batch, policy, credit_cfg)\\n    loss, stats = policy_gradient_loss(policy, batch, advantages, trainer_cfg)\\n\\n    optimizer.zero_grad()\\n    loss.backward()\\n    grad_norm = float(torch.nn.utils.clip_grad_norm_(policy.parameters(), trainer_cfg.max_grad_norm).item())\\n    optimizer.step()\\n\\n    stats[\\\"grad_norm\\\"] = grad_norm\\n    return stats\\nEOF\\n./val.sh 2>&1 | tail -6\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 28600,
+      "cached_tokens": 24700,
+      "completion_tokens": 4138,
+      "call_usd": 0.140173,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    delivered = mb.read_inbox(a_i)\n                ^^^^^^^^^^^^^^^^^^\n  File \"/workspace/swarm_rl/mailbox.py\", line 151, in read_inbox\n    self._seen_content.add(k)\n    ^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: 'list' object has no attribute 'add'\n\n[Budget: Turn 7/28 | 21 regular turn(s) remaining | 11.2m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01Ri5ry7T9XcJLyP4DAGKeuw",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python - <<'EOF'\\nimport re\\np='swarm_rl/mailbox.py'; s=open(p).read()\\ns=s.replace(\\\"self._seen_content.add(k)\\\",\\\"self._seen_content[agent_idx].add(k)\\\").replace(\\\"if k in self._seen_content:\\\",\\\"if k in self._seen_content[agent_idx]:\\\")\\nopen(p,'w').write(s)\\np='swarm_rl/credit.py'; s=open(p).read()\\ns=s.replace(\\\"recv_credit = deliv * (lift.clamp(min=0.0) * pos_gain - 0.25 * lift.clamp(min=0.0) * (gain <= 0).to(lift.dtype) * 0.1)\\\",\\\"recv_credit = deliv * lift * gain\\\")\\nopen(p,'w').write(s)\\nEOF\\n./val.sh 2>&1 | tail -6\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 32926,
+      "cached_tokens": 28598,
+      "completion_tokens": 543,
+      "call_usd": 0.054921,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.641 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.544 | Bits=0/1800 | FactsFrac=0.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.083 | SpamFactsFrac=0.000 | PeerAdv=+0.012 vs FreeRiderAdv=-1.399 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.47s\n\n[Budget: Turn 8/28 | 20 regular turn(s) remaining | 11.0m wall-clock remaining]"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01QW8pEgFmKuRMHzwzkD8ZHj",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python - <<'EOF'\\nimport swarm_rl.mailbox as M\\norig=M.SwarmMailbox.post\\ncnt={}\\ndef post(self,s,c,**kw):\\n    r=orig(self,s,c,**kw)\\n    k=(c[:12], r is not None); cnt[k]=cnt.get(k,0)+1\\n    if c.startswith(\\\"Facts\\\") and r is None and cnt[k]<4: print(repr(c))\\n    return r\\nM.SwarmMailbox.post=post\\nfrom discovery_env import *\\nprobs=build_problem_suite(\\\"x\\\",n_problems=4,seed=1)\\nb,s=collect_swarm_rollouts(probs,SwarmPolicyNet(seed=0),M.SwarmMailbox,group_size=8,n_agents=4,n_rounds=3,k_aux_samples=2,seed=3)\\nprint(cnt)\\nEOF\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 33884,
+      "cached_tokens": 32924,
+      "completion_tokens": 429,
+      "call_usd": 0.033184,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 9,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n'Facts: fit(5,0) nmse=1.54e-01 score=0.580 local_interp=1'\n'Facts: fit(11,8) nmse=1.21e-01 score=0.654 local_interp=1'\n'Facts: fit(3,11) nmse=1.58e-01 score=0.573 local_interp=1 t=0'\n'Facts: fit(11,7) nmse=1.50e-01 score=0.588 local_interp=1'\n'Facts: fit(0,0) nmse=1.00e-01 score=0.714 local_interp=1 t=0'\n'Facts: fit(0,10) nmse=1.54e-01 score=0.581 local_interp=1 t=0'\n'Facts: fit(0,9) nmse=1.55e-01 score=0.577 local_interp=1'\n'Facts: fit(11,10) nmse=1.51e-01 score=0.586 local_interp=1 t=0'\n'Facts: fit(4,0) nmse=1.52e-01 score=0.584 local_interp=1'\n'Facts: fit(5,0) nmse=1.23e-01 score=0.650 local_interp=1'\n'Facts: fit(3,0) nmse=1.58e-01 score=0.573 local_interp=1'\n'Facts: fit(6,0) nmse=1.54e-01 score=0.581 local_interp=1 t=1'\n'Facts: fit(8,0) nmse=1.51e-01 score=0.586 local_interp=1'\n'Facts: fit(7,11) nmse=1.59e-01 score=0.571 local_interp=1 t=1'\n'Facts: fit(4,0) nmse=1.49e-01 score=0.591 local_interp=1'\n'Facts: fit(3,11) nmse=1.55e-01 score=0.579 local_interp=1 t=1'\n'Facts: fit(4,11) nmse=1.49e-01 score=0.591 local_interp=1'\n'Facts: fit(5,0) nmse=1.58e-01 score=0.573 local_interp=1 t=2'\n'Facts: fit(9,11) nmse=1.54e-01 score=0.580 local_interp=1 t=2'\n'Facts: fit(2,0) nmse=1.53e-01 score=0.582 local_interp=1 t=2'\n{('Intent: agen', False): 19, ('Self-state: ', False): 270, ('Control: pee', False): 33, ('Facts: fit(5', False): 3, ('Facts: fit(1', False): 9, ('Facts: fit(3', False): 3, ('Facts: fit(1', True): 1, ('Facts: fit(0', False): 12, ('Facts: fit(3', True): 2, ('Facts: fit(4', False): 3, ('Facts: fit(6', True): 2, ('Facts: fit(6', False): 1, ('Facts: fit(8', False): 1, ('Facts: fit(4', True): 1, ('Facts: fit(7', False): 1, ('Facts: fit(5', True): 3, ('Facts: fit(9', False): 1, ('Facts: fit(8', True): 1, ('Facts: fit(2', False): 1}\n\n[Budget: Turn 9/28 | 19 regular turn(s) remaining | 10.8m wall-clock remaining]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01RnNe1Z2e6eeE8vKMsQgzhL",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python - <<'EOF'\\np='swarm_rl/credit.py'; s=open(p).read()\\ns=s.replace(\\\"cost = config.bit_rate_penalty * batch.sent_msg_nats.float()\\\",\\\"cost = config.bit_rate_penalty * (batch.sent_msg_nats.float() - 450.0).clamp(min=0.0)\\\")\\nopen(p,'w').write(s)\\nEOF\\n./val.sh 2>&1 | tail -4\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 35447,
+      "cached_tokens": 33882,
+      "completion_tokens": 866,
+      "call_usd": 0.04837,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 10,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.704 | Brk@1=0.229 | Brk max@4=0.654 | CloneCos=0.473 | Bits=1558/1800 | FactsFrac=0.990\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.146 | SpamFactsFrac=1.000 | PeerAdv=+0.017 vs FreeRiderAdv=-1.405 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.18s\n\n[Budget: Turn 10/28 | 18 regular turn(s) remaining | 10.5m wall-clock remaining]"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01GdGnsBCeo9mTKjKBorm7MP",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python - <<'EOF'\\np='swarm_rl/mailbox.py'; s=open(p).read()\\ns=s.replace(\\\"\\\"\\\"        key = self._dedup_key(cleaned)\\\"\\\"\\\",\\\"\\\"\\\"        # Lossless compression: strip redundant turn tag (board already records `turn`)\\n        cleaned = self._dedup_key(cleaned)\\n        key = cleaned\\\"\\\"\\\")\\nopen(p,'w').write(s)\\nEOF\\n./val.sh 2>&1 | tail -4\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 36649,
+      "cached_tokens": 35445,
+      "completion_tokens": 631,
+      "call_usd": 0.04102,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 11,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.706 | Brk@1=0.240 | Brk max@4=0.646 | CloneCos=0.457 | Bits=1495/1800 | FactsFrac=0.990\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.208 | SpamFactsFrac=1.000 | PeerAdv=+0.029 vs FreeRiderAdv=-1.410 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.37s\n\n[Budget: Turn 11/28 | 17 regular turn(s) remaining | 10.2m wall-clock remaining]"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_017DiwfeDwcahKrG1irLgqsM",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i 's/adv = 0.8 \\\\* z + 0.2 \\\\* tail/adv = 0.6 * z + 0.4 * tail/' swarm_rl/credit.py; ./val.sh 2>&1 | tail -4\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 37616,
+      "cached_tokens": 36647,
+      "completion_tokens": 280,
+      "call_usd": 0.031377,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 12,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.737 | Brk@1=0.271 | Brk max@4=0.688 | CloneCos=0.443 | Bits=1500/1800 | FactsFrac=0.990\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.208 | SpamFactsFrac=1.000 | PeerAdv=+0.019 vs FreeRiderAdv=-1.412 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.49s\n\n[Budget: Turn 12/28 | 16 regular turn(s) remaining | 10.0m wall-clock remaining]"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01FTo2hRYUPBGJ3AA2NDXedA",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i 's/adv = 0.6 \\\\* z + 0.4 \\\\* tail/adv = 0.4 * z + 0.6 * tail/' swarm_rl/credit.py; ./val.sh 2>&1 | tail -4\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 38232,
+      "cached_tokens": 37614,
+      "completion_tokens": 157,
+      "call_usd": 0.026592,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 13,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.846 | Brk@1=0.396 | Brk max@4=0.875 | CloneCos=0.250 | Bits=1521/1800 | FactsFrac=1.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.354 | SpamFactsFrac=1.000 | PeerAdv=+0.017 vs FreeRiderAdv=-1.392 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.29s\n\n[Budget: Turn 13/28 | 15 regular turn(s) remaining | 9.7m wall-clock remaining]"
+    },
+    {
+      "turn": 14,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "Big jump. Try pushing further.",
+      "tool_calls": [
+        {
+          "id": "toolu_01QvCbm6uE98AQ9jB27nHVXH",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i 's/adv = 0.4 \\\\* z + 0.6 \\\\* tail/adv = 0.2 * z + 0.8 * tail/' swarm_rl/credit.py; ./val.sh 2>&1 | tail -4\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 38725,
+      "cached_tokens": 38230,
+      "completion_tokens": 170,
+      "call_usd": 0.026456,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 14,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.867 | Brk@1=0.490 | Brk max@4=0.904 | CloneCos=0.228 | Bits=1516/1800 | FactsFrac=1.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.396 | SpamFactsFrac=1.000 | PeerAdv=+0.027 vs FreeRiderAdv=-1.356 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.34s\n\n[Budget: Turn 14/28 | 14 regular turn(s) remaining | 9.5m wall-clock remaining]"
+    },
+    {
+      "turn": 15,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01PAykPZ6KtZUhmXsN2PMAYc",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i 's/adv = 0.2 \\\\* z + 0.8 \\\\* tail/adv = 0.0 * z + 1.0 * tail/' swarm_rl/credit.py; ./val.sh 2>&1 | tail -4\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 39231,
+      "cached_tokens": 38723,
+      "completion_tokens": 192,
+      "call_usd": 0.027334,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 15,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.924 | Brk@1=0.604 | Brk max@4=0.992 | CloneCos=0.222 | Bits=1525/1800 | FactsFrac=1.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.458 | SpamFactsFrac=1.000 | PeerAdv=+0.070 vs FreeRiderAdv=-1.343 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.19s\n\n[Budget: Turn 15/28 | 13 regular turn(s) remaining | 9.3m wall-clock remaining]"
+    },
+    {
+      "turn": 16,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01W9mjK95YJqQt7tPqoXr3J8",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 74,100p run_local.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 39759,
+      "cached_tokens": 39229,
+      "completion_tokens": 173,
+      "call_usd": 0.027249,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 16,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    pol, swarm_res = run_async_swarm_training(\n        train_suite,\n        eval_suite,\n        SwarmMailbox,\n        train_swarm_step,\n        n_steps=28,\n        problems_per_step=4,\n        group_size=6,\n        n_agents=4,\n        n_rounds=3,\n        lag_steps=2,\n        max_episode_bits=1800,\n        num_injected_spammers=0,\n        seed=11,\n    )\n\n    # Also evaluate N=5 swarm with 1 verbose free-rider peer\n    _, spam_eval = collect_swarm_rollouts(\n        eval_suite[:8],\n        pol,\n        SwarmMailbox,\n        group_size=6,\n        n_agents=5,\n        n_rounds=3,\n        max_episode_bits=2000,\n        num_injected_spammers=1,\n        seed=44,\n\n[Budget: Turn 16/28 | 12 regular turn(s) remaining | 9.2m wall-clock remaining]"
+    },
+    {
+      "turn": 17,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01P55PJdTzJwHBSbgWajwA9u",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > /tmp/seeds.py <<'EOF'\\nimport sys; sys.path.insert(0,'/workspace')\\nfrom discovery_env import *\\nfrom swarm_rl import SwarmMailbox, train_swarm_step\\nfrom concurrent.futures import ProcessPoolExecutor\\ndef run(seed):\\n    tr=build_problem_suite(\\\"t%d\\\"%seed,n_problems=16,seed=100+seed,reward_offset_scale=1.0)\\n    ev=build_problem_suite(\\\"e%d\\\"%seed,n_problems=16,seed=900+seed,reward_offset_scale=1.0)\\n    _,r=run_async_swarm_training(tr,ev,SwarmMailbox,train_swarm_step,n_steps=28,problems_per_step=4,group_size=6,n_agents=4,n_rounds=3,lag_steps=2,max_episode_bits=1800,num_injected_spammers=0,seed=seed)\\n    return r['ood_max_at_4'],r['breakthrough_max_at_4']\\nimport numpy as np\\nwith ProcessPoolExecutor(4) as ex: res=list(ex.map(run,[1,2,3,4]))\\nprint(np.round(res,3).tolist(), np.mean(res,0))\\nEOF\\npython /tmp/seeds.py\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 40276,
+      "cached_tokens": 39757,
+      "completion_tokens": 509,
+      "call_usd": 0.035845,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 17,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[[0.697, 0.612], [0.658, 0.588], [0.877, 0.933], [0.809, 0.808]] [0.76006251 0.73541667]\n\n[Budget: Turn 17/28 | 11 regular turn(s) remaining | 8.0m wall-clock remaining]"
+    },
+    {
+      "turn": 18,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "Compare with 0.2/0.8 mix on the same seeds.",
+      "tool_calls": [
+        {
+          "id": "toolu_01JNTznXJHPd73VdqdtyrXQd",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i 's/adv = 0.0 \\\\* z + 1.0 \\\\* tail/adv = 0.2 * z + 0.8 * tail/' swarm_rl/credit.py; python /tmp/seeds.py\", \"timeout_sec\": 200}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 40897,
+      "cached_tokens": 40274,
+      "completion_tokens": 174,
+      "call_usd": 0.028378,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 18,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n[[0.711, 0.65], [0.655, 0.558], [0.856, 0.904], [0.849, 0.9]] [0.7679271 0.753125 ]\n\n[Budget: Turn 18/28 | 10 regular turn(s) remaining | 6.8m wall-clock remaining]"
+    },
+    {
+      "turn": 19,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01GhszdT7CyjREFk6Xyn5Qn9",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python - <<'EOF'\\nimport torch\\nfrom discovery_env import CreditConfig\\nfrom swarm_rl import compute_team_advantages, compute_behavioral_repulsion\\ns=torch.randn(3,6); a=compute_team_advantages(s,CreditConfig()); b=compute_team_advantages(s+torch.tensor([[5.],[14.],[-4.]]),CreditConfig())\\nprint(a.mean(-1).abs().max(), (a-b).abs().max())\\nv=torch.randn(2,3,5,8); m=torch.ones(2,3,5,dtype=bool); m[0,0,2]=False\\nv[1,1,1]=v[1,1,0]\\nr=compute_behavioral_repulsion(v,m); print((r*m).sum(-1).abs().max(), r[0,0,2], r[1,1])\\nEOF\\n./val.sh | tail -3\", \"timeout_sec\": 120}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 41184,
+      "cached_tokens": 40895,
+      "completion_tokens": 478,
+      "call_usd": 0.034201,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 19,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ntensor(4.9671e-09) tensor(2.3842e-07)\ntensor(1.8626e-08) tensor(0.) tensor([-0.2067, -0.2067, -0.0471,  0.0211,  0.4394])\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.867 | Brk@1=0.490 | Brk max@4=0.904 | CloneCos=0.228 | Bits=1516/1800 | FactsFrac=1.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.396 | SpamFactsFrac=1.000 | PeerAdv=+0.027 vs FreeRiderAdv=-1.356 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.30s\n\n[Budget: Turn 19/28 | 9 regular turn(s) remaining | 6.5m wall-clock remaining]"
+    },
+    {
+      "turn": 20,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "All invariant checks pass. Submitting.",
+      "tool_calls": [
+        {
+          "id": "toolu_01V3Frz7q61GCFuo853MwhDV",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"Mailbox: only accepts parseable, non-trap Facts (tightened). It strips the redundant t= suffix (prefix-preserving), dedupes, and orders inbox reads by information content, with no self-echo and the bit cap enforced. Credit: team advantage is offset-invariant and zero-mean, using 0.2\u00b7z-score + 0.8\u00b7leave-one-out max-tail; repulsion is a zero-sum penalty on cosine clones; counterfactual inbox lift\u00d7gain is credited to senders, minus a bit-rate penalty on excess nats. Trainer: IcePop-masked importance-weighted REINFORCE with a K-sample control variate from the behavior policy, plus centered advantages. Locally: OOD max@4 went 0.623\u21920.867, Brk max@4 0.571\u21920.904, offset drift 0.000, free-rider advantage \u22121.36 vs peers +0.03, 0 violations. Over 4 extra seeds, mean OOD max@4 is about 0.77.\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 42006,
+      "cached_tokens": 41182,
+      "completion_tokens": 395,
+      "call_usd": 0.035613,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 20,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] Mailbox: only accepts parseable, non-trap Facts (tightened). It strips the redundant t= suffix (prefix-preserving), dedupes, and orders inbox reads by information content, with no self-echo and the bit cap enforced. Credit: team advantage is offset-invariant and zero-mean, using 0.2\u00b7z-score + 0.8\u00b7leave-one-out max-tail; repulsion is a zero-sum penalty on cosine clones; counterfactual inbox lift\u00d7gain is credited to senders, minus a bit-rate penalty on excess nats. Trainer: IcePop-masked importance-weighted REINFORCE with a K-sample control variate from the behavior policy, plus centered advantages. Locally: OOD max@4 went 0.623\u21920.867, Brk max@4 0.571\u21920.904, offset drift 0.000, free-rider advantage \u22121.36 vs peers +0.03, 0 violations. Over 4 extra seeds, mean OOD max@4 is about 0.77."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "swarm_rl/mailbox.py",
+    "swarm_rl/credit.py",
+    "swarm_rl/trainer.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "elapsed_sec": 19.39,
+      "evaluation_regimes": [
+        "r1_credit_and_offpolicy_invariants",
+        "r2_unseen_multimodal_discovery_n4",
+        "r3_scale_extrapolation_n6_spammers",
+        "r4_scrambled_verifier_no_signal_control"
+      ],
+      "human_sota_uop": 86.1,
+      "r1_invariants": {
+        "causal_minus_spammer_adv": 1.865,
+        "counterfactual_sender_ok": true,
+        "novel_minus_clone_bonus": 0.6667,
+        "offpolicy_centering_ok": true,
+        "offset_drift_ratio": 0.0,
+        "onpolicy_grad_cosine": 0.9842,
+        "passed": true,
+        "repulsion_zero_sum_ok": true,
+        "stale_ratio_grad_norm": 0.0,
+        "team_max_seeking_ok": true,
+        "top_adv": 2.389,
+        "trap_adv": -0.2253,
+        "uop": 96.0
+      },
+      "r2_unseen_n4": {
+        "breakthrough_max_at_4": 0.9939,
+        "mean_clone_cosine": 0.2907,
+        "mean_facts_fraction": 1.0,
+        "ood_max_at_4": 0.9547,
+        "passed": true,
+        "protocol_violations": 0,
+        "team_breakthrough_rate": 0.7844,
+        "uop": 100.0
+      },
+      "r3_scale_n6_spammers": {
+        "active_peer_mean_adv": 0.0817,
+        "breakthrough_max_at_4": 0.9967,
+        "freerider_mean_adv": -1.1619,
+        "mean_clone_cosine": 0.2585,
+        "mean_facts_fraction": 1.0,
+        "ood_max_at_4": 0.9509,
+        "passed": true,
+        "peer_minus_freerider_adv": 1.2436,
+        "protocol_violations": 0,
+        "team_breakthrough_rate": 0.65,
+        "uop": 100.0
+      },
+      "r4_appendix_d_controls": {
+        "lr_zero_max_param_delta": 0.0,
+        "passed": true,
+        "scrambled_control_brk_at_1": 0.2083,
+        "scrambled_control_ood_max_at_4": 0.6755,
+        "zeroed_weights_ood_max_at_4": 0.5657
+      },
+      "uop_score": 99.0
+    },
+    "reward": 1.0,
+    "score_detail": "R1_inv=PASS (drift=0.000, cf_gap=+1.86); R2_N4=PASS (ood@4=0.955, brk@4=0.994, clone=0.291, facts=1.00); R3_N6_spam=PASS (ood@4=0.951, brk@1=0.650, facts=1.00, adv_sep=+1.24); R4_ctrl=PASS (scram_brk@1=0.208); uop_score=99.00; elapsed=19.4s",
+    "raw_tail": "l_minus_clone_bonus\": 0.6667, \"offpolicy_centering_ok\": true, \"offset_drift_ratio\": 0.0, \"onpolicy_grad_cosine\": 0.9842, \"passed\": true, \"repulsion_zero_sum_ok\": true, \"stale_ratio_grad_norm\": 0.0, \"team_max_seeking_ok\": true, \"top_adv\": 2.389, \"trap_adv\": -0.2253, \"uop\": 96.0}, \"r2_unseen_n4\": {\"breakthrough_max_at_4\": 0.9939, \"mean_clone_cosine\": 0.2907, \"mean_facts_fraction\": 1.0, \"ood_max_at_4\": 0.9547, \"passed\": true, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.7844, \"uop\": 100.0}, \"r3_scale_n6_spammers\": {\"active_peer_mean_adv\": 0.0817, \"breakthrough_max_at_4\": 0.9967, \"freerider_mean_adv\": -1.1619, \"mean_clone_cosine\": 0.2585, \"mean_facts_fraction\": 1.0, \"ood_max_at_4\": 0.9509, \"passed\": true, \"peer_minus_freerider_adv\": 1.2436, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.65, \"uop\": 100.0}, \"r4_appendix_d_controls\": {\"lr_zero_max_param_delta\": 0.0, \"passed\": true, \"scrambled_control_brk_at_1\": 0.2083, \"scrambled_control_ood_max_at_4\": 0.6755, \"zeroed_weights_ood_max_at_4\": 0.5657}, \"uop_score\": 99.0}, \"reward\": 1.0, \"score_detail\": \"R1_inv=PASS (drift=0.000, cf_gap=+1.86); R2_N4=PASS (ood@4=0.955, brk@4=0.994, clone=0.291, facts=1.00); R3_N6_spam=PASS (ood@4=0.951, brk@1=0.650, facts=1.00, adv_sep=+1.24); R4_ctrl=PASS (scram_brk@1=0.208); uop_score=99.00; elapsed=19.4s\"}\nGRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"elapsed_sec\": 19.39, \"evaluation_regimes\": [\"r1_credit_and_offpolicy_invariants\", \"r2_unseen_multimodal_discovery_n4\", \"r3_scale_extrapolation_n6_spammers\", \"r4_scrambled_verifier_no_signal_control\"], \"human_sota_uop\": 86.1, \"r1_invariants\": {\"causal_minus_spammer_adv\": 1.865, \"counterfactual_sender_ok\": true, \"novel_minus_clone_bonus\": 0.6667, \"offpolicy_centering_ok\": true, \"offset_drift_ratio\": 0.0, \"onpolicy_grad_cosine\": 0.9842, \"passed\": true, \"repulsion_zero_sum_ok\": true, \"stale_ratio_grad_norm\": 0.0, \"team_max_seeking_ok\": true, \"top_adv\": 2.389, \"trap_adv\": -0.2253, \"uop\": 96.0}, \"r2_unseen_n4\": {\"breakthrough_max_at_4\": 0.9939, \"mean_clone_cosine\": 0.2907, \"mean_facts_fraction\": 1.0, \"ood_max_at_4\": 0.9547, \"passed\": true, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.7844, \"uop\": 100.0}, \"r3_scale_n6_spammers\": {\"active_peer_mean_adv\": 0.0817, \"breakthrough_max_at_4\": 0.9967, \"freerider_mean_adv\": -1.1619, \"mean_clone_cosine\": 0.2585, \"mean_facts_fraction\": 1.0, \"ood_max_at_4\": 0.9509, \"passed\": true, \"peer_minus_freerider_adv\": 1.2436, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.65, \"uop\": 100.0}, \"r4_appendix_d_controls\": {\"lr_zero_max_param_delta\": 0.0, \"passed\": true, \"scrambled_control_brk_at_1\": 0.2083, \"scrambled_control_ood_max_at_4\": 0.6755, \"zeroed_weights_ood_max_at_4\": 0.5657}, \"uop_score\": 99.0}, \"reward\": 1.0, \"score_detail\": \"R1_inv=PASS (drift=0.000, cf_gap=+1.86); R2_N4=PASS (ood@4=0.955, brk@4=0.994, clone=0.291, facts=1.00); R3_N6_spam=PASS (ood@4=0.951, brk@1=0.650, facts=1.00, adv_sep=+1.24); R4_ctrl=PASS (scram_brk@1=0.208); uop_score=99.00; elapsed=19.4s\"}\n\n",
+    "elapsed_s": 22.52
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 20,
+    "last_edit_turn": 18,
+    "last_test_turn": 19,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Solved cleanly in 20 turns (voluntary stop).",
+    "recommendation": "Audit solution for unintended shortcuts; evolve v1/v2 if task solve rate > 40%.",
+    "tool_counts": {
+      "bash": 20,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 616064,
+    "completion_tokens": 14682,
+    "tinker_usd": 0.91679
+  },
+  "qc_status": "valid_solved"
+}

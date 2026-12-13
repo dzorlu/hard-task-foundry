@@ -1,0 +1,22 @@
+version = "1.0"
+
+[metadata]
+id = "baby-inkling-surgery-distill-v0"
+track = "looped-and-hybrid-cores"
+difficulty = "hard"
+editable_files = ["baby_surgery/compress.py", "baby_surgery/distill.py", "baby_surgery/student_io.py"]
+
+[verifier]
+timeout_sec = 720.0
+
+[agent]
+timeout_sec = 1800.0
+
+[environment]
+build_timeout_sec = 900.0
+cpus = 4
+memory_mb = 24576
+storage_mb = 20480
+gpus = 1
+gpu_types = ["L4", "A10G", "A100", "H100"]
+allow_internet = false

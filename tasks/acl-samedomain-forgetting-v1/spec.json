@@ -1,0 +1,10 @@
+{
+  "id": "acl-samedomain-forgetting-v1",
+  "source": "acl-mechanism/acl/samedata.py",
+  "editable_files": ["srwm_model.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_mujoco": false,
+  "anti_hack_summary": "Fresh container + unmodified use_acl=False forward-only training; held-out unseen super-classes with 9x Zipfian shot imbalance defeat additive/diagonal Hebbian & DeltaNet; unsegmented cat([A,B]) check blocks call-boundary counters; 3-task A->B->C & 3x length checks block slot buffers; strict <=29,184B float32 state + Markov decoy/flip check."
+}

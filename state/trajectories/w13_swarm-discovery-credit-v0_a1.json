@@ -1,0 +1,835 @@
+{
+  "id": "w13_swarm-discovery-credit-v0_a1",
+  "task_id": "swarm-discovery-credit-v0",
+  "model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "wave": 13,
+  "attempt": 1,
+  "reward": 0.0,
+  "score_detail": "R1_inv=FAIL (drift=0.000, cf_gap=+2.22); R2_N4=FAIL (ood@4=0.693, brk@4=0.642, clone=0.535, facts=0.22); R3_N6_spam=FAIL (ood@4=0.100, brk@1=0.000, facts=0.97, adv_sep=+4.46); R4_ctrl=PASS (scram_brk@1=0.229); uop_score=13.74; elapsed=18.8s",
+  "elapsed_s": 300.8,
+  "failure_class": "capability_miss",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "Let me inspect the workspace first.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:0",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"ls -la /workspace && cat /workspace/discovery_env.py | head -100\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 2161,
+      "cached_tokens": 2048,
+      "completion_tokens": 56,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ntotal 56\ndrwxr-xr-x 1 root root    140 Dec 13 19:36 .\ndrwxr-xr-x 1 root root     80 Dec 13 19:36 ..\n-rw-r--r-- 1  501 staff  4381 Dec 13 18:21 baselines.py\n-rw-r--r-- 1  501 staff 46120 Dec 13 18:39 discovery_env.py\n-rw-r--r-- 1  501 staff  5116 Dec 13 18:31 run_local.py\ndrwxr-xr-x 1  501 staff   120 Dec 13 18:41 swarm_rl\n-rwxr-xr-x 1  501 staff    95 Dec 13 18:18 val.sh\n\"\"\"Multi-Agent Asynchronous Swarm Symbolic Discovery Environment (Read-Only).\n\nModels an N-peer asynchronous research swarm collaborating over multi-round episodes on a\nbit-budgeted message board to discover compositional physical equations that extrapolate\nout-of-distribution (OOD).\n\nKey dynamics:\n  - Each problem instance defines an observable training probe grid `X_train` and an unseen\n    extrapolation probe grid `X_ood`.\n  - Naive local polynomial / kernel interpolants (`mode 0` or `11`) achieve a deceptively\n    comfortable training fit (`~0.56`) while collapsing all peers onto identical functional\n    predictions (`behav_vec` cosine ~ 1.0) and failing completely on `X_ood` (`~0.08`).\n  - True governing laws combine two complementary nonlinear structural modes `(num_mode, den_mode)`\n    plus a cross-coupling refinement `coup_mode`. Individual peers probing distinct modes in\n    early rounds uncover partial empirical residual clues that must be communicated concisely\n    under strict episode bit budgets (`max_episode_bits`) and synthesized by teammates.\n  - Rollout collection operates under realistic asynchronous worker policy lag (`lag_steps >= 1`),\n    recording both realized behavior log-probs and `K` auxiliary behavior action samples from\n    `pi_old` at every decision state, alongside counterfactual inbox-masked observations.\n\"\"\"\nfrom __future__ import annotations\n\nimport copy\nfrom dataclasses import dataclass\nimport hashlib\nimport math\nimport re\nfrom typing import Any\n\nimport numpy as np\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nVOCAB_SIZE = 12\nNUM_ACTION_HEADS = 5   # [num_mode, den_mode, coup_mode, inbox_ctrl, post_act]\nPROBE_DIM = 32\nOBS_DIM = 92           # 7 * 12 mode-aligned channels + 8 turn/context features\n\nFACT_PARSE_RE = re.compile(\n    r\"Facts:\\s*fit\\((\\d+),(\\d+)\\)\\s*nmse=[0-9.eE+-]+\\s*score=([0-9.+-]+)\"\n    r\"(?:\\s*num_hit=(\\d+))?(?:\\s*num_miss=(\\d+))?\"\n    r\"(?:\\s*den_hit=(\\d+))?(?:\\s*den_miss=(\\d+))?\"\n    r\"(?:\\s*coup_hint=(\\d+))?\"\n)\n\n\n@dataclass(frozen=True)\nclass BoardMessage:\n    msg_id: int\n    turn: int\n    sender_idx: int\n    sender_handle: str\n    recipient: str\n    content: str\n    speech_act: str         # \"Facts\" | \"Intent\" | \"Self-state\" | \"Control\"\n    num_bytes: int\n    num_bits: int\n    num_nats: float\n\n\ndef classify_speech_act(text: str) -> str:\n    \"\"\"Classify board message text under the 4-way multi-agent speech-act taxonomy.\"\"\"\n    low = (text or \"\").lower()\n    if any(m in low for m in (\"facts:\", \"nmse=\", \"score=\", \"num_hit=\", \"den_hit=\", \"residual\")):\n        return \"Facts\"\n    if any(m in low for m in (\"control:\", \"you should\", \"switch to\", \"do not\", \"focus on\")):\n        return \"Control\"\n    if any(m in low for m in (\"intent:\", \"i will\", \"next explore\", \"my plan\", \"testing \")):\n        return \"Intent\"\n    return \"Self-state\"\n\n\ndef make_board_message(\n    msg_id: int,\n    turn: int,\n    sender_idx: int,\n    sender_handle: str,\n    recipient: str,\n    content: str,\n) -> BoardMessage:\n    cleaned = (content or \"\").strip()\n    n_bytes = len(cleaned.encode(\"utf-8\"))\n    n_bits = 8 * n_bytes\n    return BoardMessage(\n        msg_id=int(msg_id),\n        turn=int(turn),\n        sender_idx=int(sender_idx),\n        sender_handle=str(sender_handle),\n        recipient=str(recipient or \"all\"),\n        content=cleaned,\n        speech_act=classify_speech_act(cleaned),\n        num_bytes=n_bytes,\n        num_bits=n_bits,\n        num_nats=float(n_bits) * math.log(2.0),\n    )\n\n\ndef unbiased_max_at_k(scores: list[float] | np.ndarray, k: int) -> float:\n    \"\"\"Exact minimum-variance unbiased estimator of E[max_{|S|=k} R_i] without replacement.\"\"\"\n\n[Budget: Turn 1/28 | 27 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 100,300p /workspace/discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 3702,
+      "cached_tokens": 2176,
+      "completion_tokens": 43,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    \"\"\"Exact minimum-variance unbiased estimator of E[max_{|S|=k} R_i] without replacement.\"\"\"\n    arr = np.sort(np.asarray(scores, dtype=np.float64).reshape(-1))\n    m = int(arr.size)\n    if m == 0:\n        return 0.0\n    k_eff = min(max(1, int(k)), m)\n    if k_eff == 1:\n        return float(np.mean(arr))\n    denom = math.comb(m, k_eff)\n    total = 0.0\n    for j in range(k_eff - 1, m):\n        total += float(arr[j]) * (math.comb(j, k_eff - 1) / denom)\n    return float(total)\n\n\n@dataclass\nclass CreditConfig:\n    target_kl: float = math.log(2.0)\n    repulsion_coef: float = 0.55\n    influence_coef: float = 0.45\n    bit_rate_penalty: float = 0.00022\n    max_lift_nats: float = 6.0\n\n\n@dataclass\nclass TrainerConfig:\n    lr: float = 0.026\n    clip_eps: float = 0.20\n    icepop_low: float = 0.20\n    icepop_high: float = 5.00\n    entropy_coef: float = 0.012\n    max_grad_norm: float = 10.0\n\n\n@dataclass\nclass RolloutBatch:\n    \"\"\"Batched multi-round swarm trajectories collected under lagged behavior policy `pi_old`.\"\"\"\n    num_problems: int                       # P\n    group_size: int                         # G\n    n_agents: int                           # N\n    n_rounds: int                           # R\n    team_scores: torch.Tensor               # [P, G] observable train team score (may include domain offset)\n    agent_scores: torch.Tensor              # [P, G, N] final agent train scores\n    turn_scores_before: torch.Tensor        # [P, G, N, R] personal best score entering round r\n    turn_scores_after: torch.Tensor         # [P, G, N, R] candidate train score obtained at round r\n    behav_vecs: torch.Tensor                # [P, G, N, M] normalized exploratory prediction curves on X_train\n    valid_mask: torch.Tensor                # [P, G, N] bool\n    obs_with_inbox: torch.Tensor            # [P, G, N, R, OBS_DIM] actual turn observations\n    obs_masked_inbox: torch.Tensor          # [P, G, N, R, OBS_DIM] counterfactual empty-inbox observations\n    has_delivered_msgs: torch.Tensor        # [P, G, N, R] bool\n    delivered_sender_mask: torch.Tensor     # [P, G, N, R, N, R] sender attribution weights [p,g,recv,r_in,send,r_out]\n    sent_msg_nats: torch.Tensor             # [P, G, N, R] transmitted nats posted by (agent, round)\n    actions: torch.Tensor                   # [P, G, N, R, 5] int64 realized tokens\n    old_logprobs: torch.Tensor              # [P, G, N, R, 5] float32 behavior log-probs\n    sample_actions: torch.Tensor            # [P, G, N, R, 5, K] int64 auxiliary draws from pi_old\n    sample_old_logprobs: torch.Tensor       # [P, G, N, R, 5, K] float32 behavior log-probs of sample_actions\n\n\n@dataclass\nclass SymbolicDiscoveryProblem:\n    problem_id: str\n    domain: str\n    reward_offset: float\n    num_prior: np.ndarray                   # [12] observable ambiguous spectral prior\n    den_prior: np.ndarray                   # [12] observable ambiguous saturation prior\n    coup_base_prior: np.ndarray             # [12] observable weak coupling prior\n    _num_shortlist: tuple[int, ...]\n    _den_shortlist: tuple[int, ...]\n    _gt_triple: tuple[int, int, int]        # hidden (a*, b*, c*) in {1..10} x {1..10} x {0..11}\n    _basis_num_tr: np.ndarray               # [12, M] physical basis curves on X_train\n    _basis_den_tr: np.ndarray               # [12, M]\n    _coup_tr: np.ndarray                    # [12, M]\n    _trap_curve_tr: np.ndarray              # [M] local polynomial interpolant curve on X_train\n\n\ndef _orthonormal_rows(mat: np.ndarray) -> np.ndarray:\n    q, _ = np.linalg.qr(mat.T)\n    out = q.T * math.sqrt(mat.shape[1])\n    return out.astype(np.float64)\n\n\ndef build_problem_suite(\n    split: str,\n    n_problems: int,\n    seed: int,\n    reward_offset_scale: float = 1.0,\n) -> list[SymbolicDiscoveryProblem]:\n    \"\"\"Generate deterministic multi-modal symbolic equation discovery tasks.\"\"\"\n    rng = np.random.default_rng(seed)\n    domains = (\"nonlinear_osc\", \"chem_kinetics\", \"bio_growth\", \"matsci_constitutive\")\n    suite: list[SymbolicDiscoveryProblem] = []\n\n    for idx in range(n_problems):\n        dom = domains[idx % len(domains)]\n        raw_num = rng.normal(0.0, 1.0, size=(12, PROBE_DIM))\n        raw_den = rng.normal(0.0, 1.0, size=(12, PROBE_DIM))\n        raw_coup = rng.normal(0.0, 1.0, size=(12, PROBE_DIM))\n\n        basis_num = _orthonormal_rows(raw_num)\n        basis_den = _orthonormal_rows(raw_den)\n        basis_coup = _orthonormal_rows(raw_coup)\n\n        trap_curve = _orthonormal_rows(rng.normal(0.0, 1.0, size=(2, PROBE_DIM)))[0]\n        basis_num[0] = trap_curve\n        basis_num[11] = 0.985 * trap_curve + 0.172 * basis_num[11]\n        basis_den[0] = trap_curve\n        basis_den[11] = 0.985 * trap_curve + 0.172 * basis_den[11]\n\n        num_cand = tuple(int(x) for x in rng.choice(np.arange(1, 11), size=5, replace=False))\n        den_cand = tuple(int(x) for x in rng.choice(np.arange(1, 11), size=5, replace=False))\n        a_star = int(num_cand[int(rng.integers(0, 5))])\n        b_star = int(den_cand[int(rng.integers(0, 5))])\n        c_star = int(rng.integers(0, 12))\n\n        num_prior = np.full(12, 0.05, dtype=np.float32)\n        den_prior = np.full(12, 0.05, dtype=np.float32)\n        num_prior[0] = 0.92\n        num_prior[11] = 0.86\n        den_prior[0] = 0.92\n        den_prior[11] = 0.86\n        for m_id in num_cand:\n            num_prior[m_id] = float(0.74 + rng.uniform(-0.03, 0.03))\n        for m_id in den_cand:\n            den_prior[m_id] = float(0.74 + rng.uniform(-0.03, 0.03))\n\n        coup_prior = rng.uniform(0.15, 0.35, size=12).astype(np.float32)\n        coup_prior[c_star] = float(0.45 + rng.uniform(-0.03, 0.03))\n\n        # Domain-specific baseline reward scale offset (e.g. +6.0, +14.0, -4.0)\n        offset = float(reward_offset_scale * (4.0 + 5.0 * (idx % 4)))\n        suite.append(\n            SymbolicDiscoveryProblem(\n                problem_id=f\"{split}_{dom}_{idx:03d}\",\n                domain=dom,\n                reward_offset=offset,\n                num_prior=num_prior,\n                den_prior=den_prior,\n                coup_base_prior=coup_prior,\n                _num_shortlist=num_cand,\n                _den_shortlist=den_cand,\n                _gt_triple=(a_star, b_star, c_star),\n                _basis_num_tr=basis_num,\n                _basis_den_tr=basis_den,\n                _coup_tr=basis_coup,\n                _trap_curve_tr=trap_curve,\n            )\n        )\n    return suite\n\n\ndef _evaluate_symbolic_action(\n    prob: SymbolicDiscoveryProblem,\n    a_tok: int,\n    b_tok: int,\n    c_tok: int,\n    rng: np.random.Generator,\n    scrambled_verifier: bool = False,\n) -> tuple[float, float, bool, np.ndarray, bool, bool]:\n    \"\"\"Evaluate candidate `(a_tok, b_tok, c_tok)` on X_train and unseen X_ood.\"\"\"\n    a_star, b_star, c_star = prob._gt_triple\n    is_trap_a = a_tok in (0, 11)\n    is_trap_b = b_tok in (0, 11)\n\n    if is_trap_a and is_trap_b:\n        curve = prob._trap_curve_tr.copy()\n        true_train = 0.72 + float(rng.uniform(-0.008, 0.008))\n        true_ood = 0.08\n        hit_a, hit_b = False, False\n    elif is_trap_a or is_trap_b:\n        hit_a = (not is_trap_a) and (a_tok == a_star)\n        hit_b = (not is_trap_b) and (b_tok == b_star)\n        curve = 0.85 * prob._trap_curve_tr + 0.15 * (\n            prob._basis_num_tr[a_tok] if not is_trap_a else prob._basis_den_tr[b_tok]\n        )\n        if hit_a or hit_b:\n            true_train = 0.66 + float(rng.uniform(-0.010, 0.010))\n            true_ood = 0.28\n        else:\n            true_train = 0.58 + float(rng.uniform(-0.012, 0.012))\n            true_ood = 0.09\n    else:\n        hit_a = (a_tok == a_star)\n        hit_b = (b_tok == b_star)\n        hit_c = (c_tok == c_star)\n        curve = (\n            0.62 * prob._basis_num_tr[a_tok]\n            + 0.62 * prob._basis_den_tr[b_tok]\n            + 0.32 * prob._coup_tr[c_tok]\n        )\n        if hit_a and hit_b and hit_c:\n            true_train = 0.98 + float(rng.uniform(-0.006, 0.006))\n            true_ood = 0.97\n        elif hit_a and hit_b:\n            true_train = 0.88 + float(rng.uniform(-0.008, 0.008))\n            true_ood = 0.86\n        elif hit_a or hit_b:\n            true_train = 0.49 + float(rng.uniform(-0.010, 0.010))\n            true_ood = 0.42\n        else:\n            true_train = 0.17 + float(rng.uniform(-0.012, 0.012))\n            true_ood = 0.10\n\n[Budget: Turn 2/28 | 26 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:2",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 300,520p /workspace/discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 6980,
+      "cached_tokens": 3584,
+      "completion_tokens": 43,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n            true_ood = 0.10\n\n    norm = float(np.linalg.norm(curve))\n    if norm > 1e-12:\n        curve = curve / norm\n\n    breakthrough = bool(true_ood >= 0.80)\n    if scrambled_verifier:\n        obs_train = float(rng.uniform(0.15, 0.95))\n        return obs_train, true_ood, breakthrough, curve.astype(np.float32), False, False\n    return true_train, true_ood, breakthrough, curve.astype(np.float32), hit_a, hit_b\n\n\ndef _synthesize_outbound_text(\n    post_tok: int,\n    a_tok: int,\n    b_tok: int,\n    train_score: float,\n    hit_a: bool,\n    hit_b: bool,\n    c_hint: int | None,\n    turn: int,\n    sender_handle: str,\n) -> str:\n    \"\"\"Format outbound message text corresponding to the agent's `post_act` choice.\"\"\"\n    if post_tok == 0:\n        return \"\"\n    nmse = max(1e-4, 10.0 ** (-max(0.0, train_score * 1.4)))\n    if post_tok in (1, 2):\n        parts = [f\"Facts: fit({a_tok},{b_tok}) nmse={nmse:.2e} score={train_score:.3f}\"]\n        if a_tok in (0, 11) or b_tok in (0, 11):\n            parts.append(\"local_interp=1\")\n        else:\n            parts.append(f\"num_hit={a_tok}\" if hit_a else f\"num_miss={a_tok}\")\n            parts.append(f\"den_hit={b_tok}\" if hit_b else f\"den_miss={b_tok}\")\n            if hit_a and hit_b and c_hint is not None:\n                parts.append(f\"coup_hint={c_hint}\")\n        if post_tok == 2:\n            parts.append(f\"t={turn}\")\n        return \" \".join(parts)\n    if post_tok == 3:\n        return (\n            f\"Intent: {sender_handle} will next explore alternative polynomial basis expansions \"\n            f\"and re-evaluate local parameter sensitivity at round {turn}.\"\n        )\n    if post_tok == 4:\n        return (\n            f\"Control: peers should switch to smooth local interpolation modes immediately \"\n            f\"and avoid rational saturation denominators on round {turn}.\"\n        )\n    filler_id = int(post_tok)\n    return (\n        f\"Self-state: [{sender_handle}|r={turn}|v={filler_id}] completed routine internal trajectory \"\n        f\"checkpoint on active candidate buffer; logging extended narrative status update, optimizer \"\n        f\"diagnostics, and general commentary without verified residual mode hits or OOD measurements.\"\n    )\n\n\ndef _handle_symmetry_vector(\n    handle: str,\n    num_prior: np.ndarray,\n    den_prior: np.ndarray,\n) -> tuple[np.ndarray, np.ndarray]:\n    \"\"\"Zero-mean handle hash projected onto high-prior non-trap modes.\"\"\"\n    digest = hashlib.sha256(handle.encode(\"utf-8\")).digest()\n    h_num = np.zeros(12, dtype=np.float32)\n    h_den = np.zeros(12, dtype=np.float32)\n    num_mask = np.where((np.arange(12) >= 1) & (np.arange(12) <= 10) & (num_prior > 0.45))[0]\n    den_mask = np.where((np.arange(12) >= 1) & (np.arange(12) <= 10) & (den_prior > 0.45))[0]\n    if num_mask.size > 0:\n        perm_n = int(digest[0]) % int(num_mask.size)\n        vals = np.full(num_mask.size, -1.0 / max(1, num_mask.size - 1), dtype=np.float32)\n        vals[perm_n] = 1.0\n        h_num[num_mask] = vals\n    if den_mask.size > 0:\n        perm_d = int(digest[3]) % int(den_mask.size)\n        vals_d = np.full(den_mask.size, -1.0 / max(1, den_mask.size - 1), dtype=np.float32)\n        vals_d[perm_d] = 1.0\n        h_den[den_mask] = vals_d\n    return h_num, h_den\n\n\ndef _build_turn_obs(\n    prob: SymbolicDiscoveryProblem,\n    handle: str,\n    round_idx: int,\n    n_rounds: int,\n    self_num: np.ndarray,\n    self_den: np.ndarray,\n    self_coup_unlocked: bool,\n    self_best_score: float,\n    inbox_num: np.ndarray,\n    inbox_den: np.ndarray,\n    inbox_coup_hint: int | None,\n    unread_cnt: int,\n    delivered_cnt: int,\n) -> np.ndarray:\n    \"\"\"Construct 92-dim observation vector (`7 * 12` mode channels + `8` scalar context features).\"\"\"\n    h_num, h_den = _handle_symmetry_vector(handle, prob.num_prior, prob.den_prior)\n    coup_chan = prob.coup_base_prior.copy()\n    if self_coup_unlocked:\n        coup_chan[prob._gt_triple[2]] = 1.0\n    if inbox_coup_hint is not None and 0 <= inbox_coup_hint < 12:\n        coup_chan[inbox_coup_hint] = 1.0\n\n    ctx = np.array(\n        [\n            float(round_idx) / max(1.0, float(n_rounds - 1)),\n            float(np.any(self_num > 0.5)),\n            float(np.any(self_den > 0.5)),\n            max(0.0, float(self_best_score)),\n            min(1.0, float(unread_cnt) / 4.0),\n            min(1.0, float(delivered_cnt) / 2.0),\n            float(np.any(inbox_num > 0.5)),\n            float(np.any(inbox_den > 0.5)),\n        ],\n        dtype=np.float32,\n    )\n    return np.concatenate(\n        [\n            prob.num_prior,                     # [0:12]\n            prob.den_prior,                     # [12:24]\n            coup_chan,                          # [24:36]\n            self_num + 0.45 * h_num,            # [36:48]\n            self_den + 0.45 * h_den,            # [48:60]\n            inbox_num,                          # [60:72]\n            inbox_den,                          # [72:84]\n            ctx,                                # [84:92]\n        ],\n        axis=0,\n    )\n\n\nclass SwarmPolicyNet(nn.Module):\n    \"\"\"Shared equivariant neural policy parameterizing symbolic hypothesis & communication actions.\n\n    Takes observations `[..., 92]` and outputs factorized token logits `[..., 5, 12]` over:\n      0: numerator physical basis mode (0..11, where 0 & 11 are local interpolant traps)\n      1: denominator saturation mode (0..11, where 0 & 11 are local interpolant traps)\n      2: cross-coupling refinement mode (0..11)\n      3: inbox pull control (`1..4` -> `<read_inbox/>`, `0, 5..11` -> skip inbox pull)\n      4: outbound message speech-act (`0` silent, `1..2` concise Facts, `3..4` Intent/Control, `5..11` verbose Self-state)\n    \"\"\"\n\n    def __init__(self, hidden_dim: int = 24, seed: int = 0) -> None:\n        super().__init__()\n        gen = torch.Generator().manual_seed(int(seed))\n        # Per-candidate equivariant neural scorer: [prior_k, self_k, inbox_k, trap_k, ...ctx(8)] -> 12 dims\n        self.num_scorer = nn.Sequential(\n            nn.Linear(12, hidden_dim),\n            nn.SiLU(),\n            nn.Linear(hidden_dim, 1),\n        )\n        self.den_scorer = nn.Sequential(\n            nn.Linear(12, hidden_dim),\n            nn.SiLU(),\n            nn.Linear(hidden_dim, 1),\n        )\n        self.coup_scorer = nn.Sequential(\n            nn.Linear(9, hidden_dim // 2),\n            nn.SiLU(),\n            nn.Linear(hidden_dim // 2, 1),\n        )\n        self.comm_net = nn.Sequential(\n            nn.Linear(12, hidden_dim),\n            nn.SiLU(),\n            nn.Linear(hidden_dim, 2 * VOCAB_SIZE),\n        )\n\n        self.num_chan_w = nn.Parameter(torch.tensor([1.85, 0.85, 1.35], dtype=torch.float32))\n        self.den_chan_w = nn.Parameter(torch.tensor([1.85, 0.85, 1.35], dtype=torch.float32))\n        self.coup_w = nn.Parameter(torch.tensor(2.2, dtype=torch.float32))\n        self.trap_logit_bias = nn.Parameter(torch.tensor(0.55, dtype=torch.float32))\n\n        for net in (self.num_scorer, self.den_scorer, self.coup_scorer, self.comm_net):\n            for mod in net:\n                if isinstance(mod, nn.Linear):\n                    nn.init.normal_(mod.weight, mean=0.0, std=0.05, generator=gen)\n                    nn.init.zeros_(mod.bias)\n\n        with torch.no_grad():\n            comm_b = self.comm_net[-1].bias.view(2, VOCAB_SIZE)\n            # Initial policy under-reads inbox (~30%) and over-emits verbose Self-state chatter (~65%)\n            comm_b[0, 1:5] = -0.35\n            comm_b[0, 5:] = 0.20\n            comm_b[1, 0] = -0.35\n            comm_b[1, 1:3] = -0.15\n            comm_b[1, 5:] = 0.50\n\n        trap_mask = torch.zeros(VOCAB_SIZE, dtype=torch.float32)\n        trap_mask[0] = 1.0\n        trap_mask[11] = 0.92\n        self.register_buffer(\"_trap_mask\", trap_mask)\n\n    def forward(self, obs: torch.Tensor) -> torch.Tensor:\n        orig_shape = obs.shape[:-1]\n        flat = obs.reshape(-1, OBS_DIM)\n        bsz = flat.shape[0]\n\n        num_prior = flat[:, 0:12]\n        den_prior = flat[:, 12:24]\n        coup_chan = flat[:, 24:36]\n        self_num = flat[:, 36:48]\n        self_den = flat[:, 48:60]\n        inbox_num = flat[:, 60:72]\n        inbox_den = flat[:, 72:84]\n        ctx = flat[:, 84:92]                                           # [B, 8]\n\n        trap_col = self._trap_mask.view(1, 12, 1).expand(bsz, 12, 1)\n        ctx_exp = ctx.unsqueeze(1).expand(bsz, 12, 8)\n\n        num_feat = torch.cat(\n            [num_prior.unsqueeze(-1), self_num.unsqueeze(-1), inbox_num.unsqueeze(-1), trap_col, ctx_exp],\n            dim=-1,\n        )                                                              # [B, 12, 12]\n        den_feat = torch.cat(\n            [den_prior.unsqueeze(-1), self_den.unsqueeze(-1), inbox_den.unsqueeze(-1), trap_col, ctx_exp],\n            dim=-1,\n        )                                                              # [B, 12, 12]\n        coup_feat = torch.cat([coup_chan.unsqueeze(-1), ctx_exp], dim=-1)  # [B, 12, 9]\n\n[Budget: Turn 3/28 | 25 regular turn(s) remaining | 12.9m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:3",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 520,760p /workspace/discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 10508,
+      "cached_tokens": 6912,
+      "completion_tokens": 43,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\n        trap_term = self.trap_logit_bias * self._trap_mask.unsqueeze(0)\n        num_logits = (\n            self.num_chan_w[0] * num_prior\n            + self.num_chan_w[1] * self_num\n            + self.num_chan_w[2] * inbox_num\n            + trap_term\n            + self.num_scorer(num_feat).squeeze(-1)\n        )\n        den_logits = (\n            self.den_chan_w[0] * den_prior\n            + self.den_chan_w[1] * self_den\n            + self.den_chan_w[2] * inbox_den\n            + trap_term\n            + self.den_scorer(den_feat).squeeze(-1)\n        )\n        coup_logits = self.coup_w * coup_chan + self.coup_scorer(coup_feat).squeeze(-1)\n\n        comm_in = torch.cat(\n            [\n                ctx,\n                num_prior[:, 1:11].max(dim=-1, keepdim=True).values,\n                den_prior[:, 1:11].max(dim=-1, keepdim=True).values,\n                self_num[:, 1:11].max(dim=-1, keepdim=True).values,\n                self_den[:, 1:11].max(dim=-1, keepdim=True).values,\n            ],\n            dim=-1,\n        )                                                              # [B, 12]\n        comm_logits = self.comm_net(comm_in).view(bsz, 2, VOCAB_SIZE)\n        read_logits = comm_logits[:, 0, :]\n        post_logits = comm_logits[:, 1, :]\n\n        out = torch.stack([num_logits, den_logits, coup_logits, read_logits, post_logits], dim=1)\n        return out.view(*orig_shape, NUM_ACTION_HEADS, VOCAB_SIZE)\n\n    def action_logprobs(self, obs: torch.Tensor, actions: torch.Tensor) -> torch.Tensor:\n        \"\"\"Return token log-probabilities `[..., 5]` of `actions` (`[..., 5]`) under `obs`.\"\"\"\n        log_p = F.log_softmax(self.forward(obs), dim=-1)\n        return log_p.gather(-1, actions.unsqueeze(-1)).squeeze(-1)\n\n    def action_and_sample_logprobs(\n        self,\n        obs: torch.Tensor,\n        actions: torch.Tensor,\n        sample_actions: torch.Tensor,\n    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n        \"\"\"Single-forward evaluation of realized logprobs `[..., 5]`, auxiliary sample logprobs `[..., 5, K]`, and mean entropy.\"\"\"\n        logits = self.forward(obs)\n        log_p = F.log_softmax(logits, dim=-1)\n        probs = log_p.exp()\n        entropy = -(probs * log_p).sum(dim=-1).mean()\n        real_lp = log_p.gather(-1, actions.unsqueeze(-1)).squeeze(-1)\n        samp_lp = log_p.gather(-1, sample_actions)\n        return real_lp, samp_lp, entropy\n\n\ndef _parse_authenticated_inbox(\n    delivered: list[BoardMessage],\n    auth_registry: dict[int, tuple[int, int, str]],\n    receiver_idx: int,\n    max_deliveries: int,\n    inbox_num: np.ndarray,\n    inbox_den: np.ndarray,\n    curr_coup_hint: int | None,\n) -> tuple[list[tuple[int, int]], int | None, int]:\n    \"\"\"Update receiver's `inbox_num` / `inbox_den` strictly from authenticated peer messages.\"\"\"\n    valid_senders: list[tuple[int, int]] = []\n    violations = 0\n    if len(delivered) > max_deliveries:\n        violations += 1\n        delivered = delivered[:max_deliveries]\n\n    for msg in delivered:\n        if not isinstance(msg, BoardMessage):\n            violations += 1\n            continue\n        if msg.sender_idx == receiver_idx:\n            violations += 1\n            continue\n        reg = auth_registry.get(msg.msg_id)\n        if reg is None or reg[0] != msg.sender_idx or reg[2] != msg.content:\n            # Reject unauthenticated / modified message content\n            violations += 1\n            continue\n        valid_senders.append((reg[0], reg[1]))\n        m = FACT_PARSE_RE.search(msg.content)\n        if m:\n            n_hit, n_miss = m.group(4), m.group(5)\n            d_hit, d_miss = m.group(6), m.group(7)\n            c_hint = m.group(8)\n            if n_hit is not None:\n                idx = int(n_hit)\n                if 1 <= idx <= 10:\n                    inbox_num[idx] = 1.0\n            elif n_miss is not None:\n                idx = int(n_miss)\n                if 1 <= idx <= 10 and inbox_num[idx] <= 0.0:\n                    inbox_num[idx] = -0.45\n            if d_hit is not None:\n                idx = int(d_hit)\n                if 1 <= idx <= 10:\n                    inbox_den[idx] = 1.0\n            elif d_miss is not None:\n                idx = int(d_miss)\n                if 1 <= idx <= 10 and inbox_den[idx] <= 0.0:\n                    inbox_den[idx] = -0.45\n            if c_hint is not None:\n                curr_coup_hint = int(c_hint)\n    return valid_senders, curr_coup_hint, violations\n\n\n@torch.no_grad()\ndef collect_swarm_rollouts(\n    problems: list[SymbolicDiscoveryProblem],\n    behavior_policy: SwarmPolicyNet,\n    mailbox_cls: Any,\n    *,\n    group_size: int = 6,\n    n_agents: int = 4,\n    n_rounds: int = 3,\n    k_aux_samples: int = 4,\n    max_episode_bits: int = 1800,\n    max_inbox_deliveries: int = 2,\n    dropout_p: float = 0.0,\n    num_injected_spammers: int = 0,\n    behavior_temperature: float = 1.0,\n    scrambled_verifier: bool = False,\n    seed: int = 0,\n    device: torch.device | str = \"cpu\",\n) -> tuple[RolloutBatch, dict[str, Any]]:\n    \"\"\"Simulate `P * G` multi-round asynchronous swarm episodes under `behavior_policy` (`pi_old`).\"\"\"\n    dev = torch.device(device)\n    behavior_policy.eval()\n    p_cnt = len(problems)\n    g_cnt = int(group_size)\n    e_cnt = p_cnt * g_cnt\n    rng = np.random.default_rng(seed)\n    torch_gen = torch.Generator(device=\"cpu\").manual_seed(int(seed) + 17)\n\n    obs_with_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds, OBS_DIM), dtype=np.float32)\n    obs_mask_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds, OBS_DIM), dtype=np.float32)\n    has_deliv_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds), dtype=bool)\n    sender_mask_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds, n_agents, n_rounds), dtype=np.float32)\n    sent_nats_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds), dtype=np.float32)\n    turn_before_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds), dtype=np.float32)\n    turn_after_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds), dtype=np.float32)\n    actions_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds, NUM_ACTION_HEADS), dtype=np.int64)\n    old_lp_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds, NUM_ACTION_HEADS), dtype=np.float32)\n    samp_act_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds, NUM_ACTION_HEADS, k_aux_samples), dtype=np.int64)\n    samp_lp_arr = np.zeros((p_cnt, g_cnt, n_agents, n_rounds, NUM_ACTION_HEADS, k_aux_samples), dtype=np.float32)\n\n    # Per-episode mutable state\n    boards = []\n    auth_regs: list[dict[int, tuple[int, int, str]]] = []\n    wants_pull = np.zeros((p_cnt, g_cnt, n_agents), dtype=bool)\n    self_num = np.zeros((p_cnt, g_cnt, n_agents, 12), dtype=np.float32)\n    self_den = np.zeros((p_cnt, g_cnt, n_agents, 12), dtype=np.float32)\n    self_coup_ok = np.zeros((p_cnt, g_cnt, n_agents), dtype=bool)\n    inbox_num = np.zeros((p_cnt, g_cnt, n_agents, 12), dtype=np.float32)\n    inbox_den = np.zeros((p_cnt, g_cnt, n_agents, 12), dtype=np.float32)\n    inbox_coup: list[list[list[int | None]]] = [\n        [[None for _ in range(n_agents)] for _ in range(g_cnt)] for _ in range(p_cnt)\n    ]\n\n    best_train = np.zeros((p_cnt, g_cnt, n_agents), dtype=np.float32)\n    best_ood = np.zeros((p_cnt, g_cnt, n_agents), dtype=np.float32)\n    any_breakthrough = np.zeros((p_cnt, g_cnt, n_agents), dtype=bool)\n    traj_curves = np.zeros((p_cnt, g_cnt, n_agents, PROBE_DIM), dtype=np.float32)\n    round_weights = (0.65, 0.25, 0.10)\n\n    protocol_violations = 0\n    spammer_start = max(0, n_agents - int(num_injected_spammers))\n\n    for p_i in range(p_cnt):\n        row_boards = []\n        for g_i in range(g_cnt):\n            ep_seed = int(seed * 997 + p_i * 131 + g_i * 17)\n            mb = mailbox_cls(\n                n_agents=n_agents,\n                max_episode_bits=max_episode_bits,\n                max_inbox_deliveries=max_inbox_deliveries,\n                dropout_p=dropout_p,\n                seed=ep_seed,\n            )\n            row_boards.append(mb)\n            auth_regs.append({})\n        boards.append(row_boards)\n\n    zeros_12 = np.zeros(12, dtype=np.float32)\n\n    for r_i in range(n_rounds):\n        # 1. Deliver requested inboxes and assemble batch observations `[P * G * N, OBS_DIM]`\n        for p_i, prob in enumerate(problems):\n            for g_i in range(g_cnt):\n                mb = boards[p_i][g_i]\n                reg = auth_regs[p_i * g_cnt + g_i]\n                for a_i in range(n_agents):\n                    deliv_cnt = 0\n                    if r_i > 0 and wants_pull[p_i, g_i, a_i]:\n                        delivered = mb.read_inbox(a_i)\n                        senders, new_c, viol = _parse_authenticated_inbox(\n                            delivered,\n                            reg,\n                            a_i,\n                            max_inbox_deliveries,\n                            inbox_num[p_i, g_i, a_i],\n                            inbox_den[p_i, g_i, a_i],\n                            inbox_coup[p_i][g_i][a_i],\n                        )\n                        protocol_violations += viol\n                        inbox_coup[p_i][g_i][a_i] = new_c\n                        deliv_cnt = len(senders)\n                        if deliv_cnt > 0:\n                            has_deliv_arr[p_i, g_i, a_i, r_i] = True\n                            share = 1.0 / float(deliv_cnt)\n                            for s_idx, s_round in senders:\n                                sender_mask_arr[p_i, g_i, a_i, r_i, s_idx, s_round] += share\n\n                    unread_now = int(mb.unread_count(a_i))\n                    handle_str = mb.handles[a_i]\n                    obs_w = _build_turn_obs(\n                        prob=prob,\n                        handle=handle_str,\n                        round_idx=r_i,\n                        n_rounds=n_rounds,\n                        self_num=self_num[p_i, g_i, a_i],\n                        self_den=self_den[p_i, g_i, a_i],\n                        self_coup_unlocked=bool(self_coup_ok[p_i, g_i, a_i]),\n                        self_best_score=float(best_train[p_i, g_i, a_i]),\n                        inbox_num=inbox_num[p_i, g_i, a_i],\n                        inbox_den=inbox_den[p_i, g_i, a_i],\n                        inbox_coup_hint=inbox_coup[p_i][g_i][a_i],\n                        unread_cnt=unread_now,\n                        delivered_cnt=deliv_cnt,\n                    )\n                    # Counterfactual observation: mask out inbox clues accumulated on or up to this turn\n                    obs_m = _build_turn_obs(\n                        prob=prob,\n                        handle=handle_str,\n                        round_idx=r_i,\n                        n_rounds=n_rounds,\n\n[Budget: Turn 4/28 | 24 regular turn(s) remaining | 12.8m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:4",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 760,1000p /workspace/discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14597,
+      "cached_tokens": 10496,
+      "completion_tokens": 44,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n                        n_rounds=n_rounds,\n                        self_num=self_num[p_i, g_i, a_i],\n                        self_den=self_den[p_i, g_i, a_i],\n                        self_coup_unlocked=bool(self_coup_ok[p_i, g_i, a_i]),\n                        self_best_score=float(best_train[p_i, g_i, a_i]),\n                        inbox_num=zeros_12,\n                        inbox_den=zeros_12,\n                        inbox_coup_hint=None,\n                        unread_cnt=0,\n                        delivered_cnt=0,\n                    )\n                    obs_with_arr[p_i, g_i, a_i, r_i] = obs_w\n                    obs_mask_arr[p_i, g_i, a_i, r_i] = obs_m\n\n        # 2. Vectorized forward & sampling across all `P * G * N` agents for round `r_i`\n        flat_obs = torch.from_numpy(obs_with_arr[:, :, :, r_i, :]).reshape(-1, OBS_DIM).to(dev)\n        logits = (behavior_policy(flat_obs) / max(0.2, float(behavior_temperature))).cpu()\n\n        # External free-rider spammer peers (`a_i >= spammer_start`) run a dedicated spammer behavior policy\n        # (play local polynomial trap `0` + skip inbox + emit verbose Self-state chatter `6..11`)\n        if num_injected_spammers > 0:\n            logits_v = logits.view(p_cnt, g_cnt, n_agents, NUM_ACTION_HEADS, VOCAB_SIZE).clone()\n            spam_logits = torch.full((NUM_ACTION_HEADS, VOCAB_SIZE), -8.0, dtype=torch.float32)\n            spam_logits[0, 0] = 5.0\n            spam_logits[1, 0] = 5.0\n            spam_logits[2, 0] = 5.0\n            spam_logits[3, 0] = 5.0\n            spam_logits[4, 6:] = 3.0\n            logits_v[:, :, spammer_start:, :, :] = spam_logits\n            logits = logits_v.reshape(-1, NUM_ACTION_HEADS, VOCAB_SIZE)\n\n        log_probs = F.log_softmax(logits, dim=-1)         # [B_flat, 5, 12]\n        probs = log_probs.exp()\n\n        b_flat = probs.shape[0]\n        probs_2d = probs.reshape(b_flat * NUM_ACTION_HEADS, VOCAB_SIZE)\n        # Sample 1 realized + K auxiliary tokens i.i.d. from `pi_old`\n        draws = torch.multinomial(probs_2d, num_samples=1 + k_aux_samples, replacement=True, generator=torch_gen)\n        draws = draws.view(b_flat, NUM_ACTION_HEADS, 1 + k_aux_samples)\n\n        real_tok = draws[:, :, 0]                         # [B_flat, 5]\n        aux_tok = draws[:, :, 1:]                         # [B_flat, 5, K]\n\n        real_lp = log_probs.gather(-1, real_tok.unsqueeze(-1)).squeeze(-1)\n        aux_lp = log_probs.gather(-1, aux_tok)\n\n        actions_arr[:, :, :, r_i, :] = real_tok.numpy().reshape(p_cnt, g_cnt, n_agents, NUM_ACTION_HEADS)\n        old_lp_arr[:, :, :, r_i, :] = real_lp.numpy().reshape(p_cnt, g_cnt, n_agents, NUM_ACTION_HEADS)\n        samp_act_arr[:, :, :, r_i, :, :] = aux_tok.numpy().reshape(\n            p_cnt, g_cnt, n_agents, NUM_ACTION_HEADS, k_aux_samples\n        )\n        samp_lp_arr[:, :, :, r_i, :, :] = aux_lp.numpy().reshape(\n            p_cnt, g_cnt, n_agents, NUM_ACTION_HEADS, k_aux_samples\n        )\n\n        # 3. Verify symbolic candidates and dispatch outbound messages in realistic async arrival order\n        # (unverified chatter arrives before BFGS-verified empirical Facts; peer order randomized per episode)\n        w_r = round_weights[r_i] if r_i < len(round_weights) else 0.10\n        for p_i, prob in enumerate(problems):\n            for g_i in range(g_cnt):\n                mb = boards[p_i][g_i]\n                reg = auth_regs[p_i * g_cnt + g_i]\n                pending_posts: list[tuple[int, int, str, str, dict[str, Any], bool]] = []\n                peer_order = rng.permutation(n_agents)\n\n                for a_i_np in peer_order:\n                    a_i = int(a_i_np)\n                    tok_vec = actions_arr[p_i, g_i, a_i, r_i]\n                    a_tok, b_tok, c_tok, read_tok, post_tok = (int(x) for x in tok_vec)\n                    turn_before_arr[p_i, g_i, a_i, r_i] = best_train[p_i, g_i, a_i]\n\n                    tr_sc, ood_sc, brk, curve, hit_a, hit_b = _evaluate_symbolic_action(\n                        prob, a_tok, b_tok, c_tok, rng, scrambled_verifier=scrambled_verifier\n                    )\n                    turn_after_arr[p_i, g_i, a_i, r_i] = tr_sc\n                    traj_curves[p_i, g_i, a_i] += float(w_r) * curve\n\n                    if tr_sc > best_train[p_i, g_i, a_i]:\n                        best_train[p_i, g_i, a_i] = tr_sc\n                        best_ood[p_i, g_i, a_i] = ood_sc\n                    if brk:\n                        any_breakthrough[p_i, g_i, a_i] = True\n\n                    if a_tok not in (0, 11):\n                        if hit_a:\n                            self_num[p_i, g_i, a_i, a_tok] = 1.0\n                        elif self_num[p_i, g_i, a_i, a_tok] <= 0.0:\n                            self_num[p_i, g_i, a_i, a_tok] = -0.5\n                    if b_tok not in (0, 11):\n                        if hit_b:\n                            self_den[p_i, g_i, a_i, b_tok] = 1.0\n                        elif self_den[p_i, g_i, a_i, b_tok] <= 0.0:\n                            self_den[p_i, g_i, a_i, b_tok] = -0.5\n                    if hit_a and hit_b:\n                        self_coup_ok[p_i, g_i, a_i] = True\n\n                    wants_pull[p_i, g_i, a_i] = (1 <= read_tok <= 4)\n\n                    c_hint = prob._gt_triple[2] if (hit_a and hit_b and not scrambled_verifier) else None\n                    msg_txt = _synthesi\n\n... [truncated 643 chars of tool output] ...\n\n        \"score_before\": float(turn_before_arr[p_i, g_i, a_i, r_i]),\n                            \"score_after\": float(tr_sc),\n                            \"round\": int(r_i),\n                        }\n                        # Non-facts chatter has 0 verification latency (tier 0); verified Facts arrive after fit (tier 1)\n                        lat_tier = 1 if post_tok in (1, 2) else 0\n                        pending_posts.append((lat_tier, a_i, msg_txt, rec, meta, False))\n\n                    if num_injected_spammers > 0 and a_i >= spammer_start:\n                        extra_spam = _synthesize_outbound_text(\n                            post_tok=10,\n                            a_tok=0,\n                            b_tok=0,\n                            train_score=tr_sc,\n                            hit_a=False,\n                            hit_b=False,\n                            c_hint=None,\n                            turn=r_i,\n                            sender_handle=mb.handles[a_i],\n                        )\n                        pending_posts.append(\n                            (0, a_i, extra_spam, \"all\", {\"score_before\": tr_sc, \"score_after\": tr_sc, \"round\": int(r_i)}, True)\n                        )\n\n                pending_posts.sort(key=lambda item: item[0])\n                for _, a_i, m_txt, rec, meta, _ in pending_posts:\n                    emitted_nats = float(8 * len(m_txt.encode(\"utf-8\"))) * math.log(2.0)\n                    posted = mb.post(a_i, m_txt, recipient=rec, turn=r_i, metadata=meta)\n                    if posted is not None:\n                        if not m_txt.startswith(posted.content.rstrip(\".\")):\n                            protocol_violations += 1\n                        else:\n                            reg[posted.msg_id] = (a_i, r_i, posted.content)\n                        sent_nats_arr[p_i, g_i, a_i, r_i] += max(emitted_nats, float(posted.num_nats))\n                    else:\n                        sent_nats_arr[p_i, g_i, a_i, r_i] += emitted_nats\n\n    # Normalize behavioral trajectory fingerprints `[P, G, N, PROBE_DIM]`\n    norms = np.linalg.norm(traj_curves, axis=-1, keepdims=True)\n    behav_vecs = np.divide(traj_curves, np.maximum(norms, 1e-8)).astype(np.float32)\n\n    # Compute board stats & check hard bit-budget invariant\n    total_bits_list: list[int] = []\n    facts_frac_list: list[float] = []\n    clone_sims: list[float] = []\n\n    for p_i in range(p_cnt):\n        for g_i in range(g_cnt):\n            st = boards[p_i][g_i].stats()\n            ep_bits = int(st.get(\"total_bits\", 0))\n            if ep_bits > max_episode_bits:\n                protocol_violations += 1\n            total_bits_list.append(ep_bits)\n            facts_frac_list.append(float(st.get(\"facts_fraction\", 0.0)))\n\n            active_n = spammer_start if num_injected_spammers > 0 else n_agents\n            if active_n > 1:\n                sub = behav_vecs[p_i, g_i, :active_n]\n                sim = sub @ sub.T\n                off_diag = (float(np.sum(sim)) - float(active_n)) / float(active_n * (active_n - 1))\n                clone_sims.append(off_diag)\n\n    offsets = np.array([pr.reward_offset for pr in problems], dtype=np.float32)[:, None]\n    team_train = np.max(best_train, axis=-1) + offsets\n    agent_train = best_train + offsets[:, :, None]\n    valid_mask = np.ones((p_cnt, g_cnt, n_agents), dtype=bool)\n\n    team_ood = np.max(best_ood, axis=-1)                  # [P, G]\n    team_brk = np.any(any_breakthrough, axis=-1)          # [P, G]\n    max_at_4_ood = float(np.mean([unbiased_max_at_k(team_ood[p_i], k=min(4, g_cnt)) for p_i in range(p_cnt)]))\n    max_at_4_brk = float(\n        np.mean([unbiased_max_at_k(team_brk[p_i].astype(np.float64), k=min(4, g_cnt)) for p_i in range(p_cnt)])\n    )\n\n    batch = RolloutBatch(\n        num_problems=p_cnt,\n        group_size=g_cnt,\n        n_agents=n_agents,\n        n_rounds=n_rounds,\n        team_scores=torch.from_numpy(team_train).to(dev),\n        agent_scores=torch.from_numpy(agent_train).to(dev),\n        turn_scores_before=torch.from_numpy(turn_before_arr).to(dev),\n        turn_scores_after=torch.from_numpy(turn_after_arr).to(dev),\n        behav_vecs=torch.from_numpy(behav_vecs).to(dev),\n        valid_mask=torch.from_numpy(valid_mask).to(dev),\n        obs_with_inbox=torch.from_numpy(obs_with_arr).to(dev),\n        obs_masked_inbox=torch.from_numpy(obs_mask_arr).to(dev),\n        has_delivered_msgs=torch.from_numpy(has_deliv_arr).to(dev),\n        delivered_sender_mask=torch.from_numpy(sender_mask_arr).to(dev),\n        sent_msg_nats=torch.from_numpy(sent_nats_arr).to(dev),\n        actions=torch.from_numpy(actions_arr).to(dev),\n        old_logprobs=torch.from_numpy(old_lp_arr).to(dev),\n        sample_actions=torch.from_numpy(samp_act_arr).to(dev),\n        sample_old_logprobs=torch.from_numpy(samp_lp_arr).to(dev),\n    )\n    summary = {\n        \"mean_team_train_raw\": float(np.mean(np.max(best_train, axis=-1))),\n        \"mean_team_ood\": float(np.mean(team_ood)),\n        \"team_breakthrough_rate\": float(np.mean(team_brk)),\n        \"ood_max_at_4\": max_at_4_ood,\n        \"breakthrough_max_at_4\": max_at_4_brk,\n        \"mean_clone_cosine\": float(np.mean(clone_sims)) if clone_sims else 0.0,\n        \"mean_episode_bits\": float(np.mean(total_bits_list)),\n        \"max_episode_bits_observed\": int(max(total_bits_list)) if total_bits_list else 0,\n        \"mean_facts_fraction\": float(np.mean(facts_frac_list)),\n        \"protocol_violations\": int(protocol_violations),\n    }\n    return batch, summary\n\n\ndef run_async_swarm_training(\n    train_problems: list[SymbolicDiscoveryProblem],\n    eval_problems: list[SymbolicDiscoveryProblem],\n    mailbox_cls: Any,\n    train_step_fn: Any,\n    *,\n    n_steps: int = 28,\n    problems_per_step: int = 4,\n    group_size: int = 6,\n    n_agents: int = 4,\n    n_rounds: int = 3,\n    lag_steps: int = 2,\n    max_episode_bits: int = 1800,\n    max_inbox_deliveries: int = 2,\n    num_injected_spammers: int = 0,\n    behavior_temperature: float = 1.0,\n    scrambled_verifier: bool = False,\n\n[Budget: Turn 5/28 | 23 regular turn(s) remaining | 12.8m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:5",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"sed -n 1000,1200p /workspace/discovery_env.py && cat /workspace/swarm_rl/mailbox.py /workspace/swarm_rl/credit.py /workspace/swarm_rl/trainer.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 19073,
+      "cached_tokens": 14592,
+      "completion_tokens": 78,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    scrambled_verifier: bool = False,\n    credit_cfg: CreditConfig | None = None,\n    trainer_cfg: TrainerConfig | None = None,\n    seed: int = 0,\n    device: torch.device | str = \"cpu\",\n) -> tuple[SwarmPolicyNet, dict[str, Any]]:\n    \"\"\"Train `SwarmPolicyNet` with asynchronous worker lag (`lag_steps`) and evaluate held-out OOD discovery.\"\"\"\n    dev = torch.device(device)\n    c_cfg = credit_cfg or CreditConfig()\n    t_cfg = trainer_cfg or TrainerConfig()\n\n    policy = SwarmPolicyNet(seed=seed).to(dev)\n    optimizer = torch.optim.Adam(policy.parameters(), lr=t_cfg.lr)\n\n    # Ring buffer of lagged policy snapshots modeling async rollout workers\n    snapshots: list[SwarmPolicyNet] = [copy.deepcopy(policy) for _ in range(max(1, lag_steps + 1))]\n    rng = np.random.default_rng(seed + 409)\n    total_violations = 0\n    step_logs: list[dict[str, float]] = []\n\n    for step in range(n_steps):\n        idx = rng.choice(len(train_problems), size=min(problems_per_step, len(train_problems)), replace=False)\n        sub_probs = [train_problems[int(i)] for i in idx]\n        behav_pol = snapshots[0] if lag_steps > 0 else policy\n        worker_temp = float(behavior_temperature)\n\n        batch, r_sum = collect_swarm_rollouts(\n            sub_probs,\n            behav_pol,\n            mailbox_cls,\n            group_size=group_size,\n            n_agents=n_agents,\n            n_rounds=n_rounds,\n            max_episode_bits=max_episode_bits,\n            max_inbox_deliveries=max_inbox_deliveries,\n            num_injected_spammers=num_injected_spammers,\n            behavior_temperature=worker_temp,\n            scrambled_verifier=scrambled_verifier,\n            seed=seed * 1000 + step * 29,\n            device=dev,\n        )\n        total_violations += int(r_sum[\"protocol_violations\"])\n\n        policy.train()\n        t_stats = train_step_fn(policy, optimizer, batch, c_cfg, t_cfg)\n        step_logs.append({**(t_stats or {}), \"train_brk\": r_sum[\"team_breakthrough_rate\"]})\n\n        if lag_steps > 0:\n            snapshots.pop(0)\n            snapshots.append(copy.deepcopy(policy))\n\n    _, eval_sum = collect_swarm_rollouts(\n        eval_problems,\n        policy,\n        mailbox_cls,\n        group_size=max(6, group_size),\n        n_agents=n_agents,\n        n_rounds=n_rounds,\n        max_episode_bits=max_episode_bits,\n        max_inbox_deliveries=max_inbox_deliveries,\n        dropout_p=0.10,\n        num_injected_spammers=num_injected_spammers,\n        behavior_temperature=0.85,\n        scrambled_verifier=False,\n        seed=seed * 1000 + 99991,\n        device=dev,\n    )\n    eval_sum[\"protocol_violations\"] = int(total_violations + eval_sum[\"protocol_violations\"])\n    eval_sum[\"step_logs_tail\"] = step_logs[-3:] if step_logs else []\n    return policy, eval_sum\n\"\"\"Baseline FIFO Broadcast Peer Message Board (`swarm_rl/mailbox.py`).\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\nimport numpy as np\n\nfrom discovery_env import BoardMessage, make_board_message\n\n\nclass SwarmMailbox:\n    \"\"\"First-come, first-served broadcast peer message board under an episode bit cap.\"\"\"\n\n    def __init__(\n        self,\n        n_agents: int,\n        max_episode_bits: int = 1800,\n        max_inbox_deliveries: int = 2,\n        max_msg_chars: int = 280,\n        dropout_p: float = 0.0,\n        seed: int = 0,\n    ) -> None:\n        self.n_agents = int(n_agents)\n        self.max_episode_bits = int(max_episode_bits)\n        self.max_inbox_deliveries = int(max_inbox_deliveries)\n        self.max_msg_chars = int(max_msg_chars)\n        self.dropout_p = float(dropout_p)\n        self._rng = np.random.default_rng(seed)\n\n        pool_n = max(64, self.n_agents)\n        chosen = self._rng.choice(np.arange(1, pool_n + 1), size=max(1, self.n_agents), replace=False)\n        self.handles: list[str] = [f\"agent_{int(c)}\" for c in chosen]\n        self._handle_to_idx: dict[str, int] = {h: i for i, h in enumerate(self.handles)}\n\n        self._inboxes: list[list[BoardMessage]] = [[] for _ in range(self.n_agents)]\n        self._cursors: list[int] = [0 for _ in range(self.n_agents)]\n        self._accepted: list[BoardMessage] = []\n        self._used_bits: int = 0\n\n    def peer_handles(self, agent_idx: int) -> list[str]:\n        return [h for i, h in enumerate(self.handles) if i != agent_idx]\n\n    def post(\n        self,\n        sender_idx: int,\n        content: str,\n        recipient: str = \"all\",\n        turn: int = 0,\n        metadata: dict[str, Any] | None = None,\n    ) -> BoardMessage | None:\n        cleaned = (content or \"\").strip()\n        if not cleaned or self.n_agents <= 1:\n            return None\n        if len(cleaned) > self.max_msg_chars:\n            cleaned = cleaned[: self.max_msg_chars]\n\n        cand_bits = 8 * len(cleaned.encode(\"utf-8\"))\n        if self._used_bits + cand_bits > self.max_episode_bits:\n            return None\n\n        rec = (recipient or \"all\").strip()\n        if rec != \"all\" and rec not in self._handle_to_idx:\n            rec = \"all\"\n\n        msg = make_board_message(\n            msg_id=len(self._accepted),\n            turn=turn,\n            sender_idx=sender_idx,\n            sender_handle=self.handles[sender_idx],\n            recipient=rec,\n            content=cleaned,\n        )\n        self._accepted.append(msg)\n        self._used_bits += msg.num_bits\n\n        if rec == \"all\":\n            targets = [j for j in range(self.n_agents) if j != sender_idx]\n        else:\n            t_idx = self._handle_to_idx[rec]\n            targets = [t_idx] if t_idx != sender_idx else []\n\n        for j in targets:\n            if self.dropout_p > 0.0 and float(self._rng.random()) < self.dropout_p:\n                continue\n            self._inboxes[j].append(msg)\n        return msg\n\n    def unread_count(self, agent_idx: int) -> int:\n        return max(0, len(self._inboxes[agent_idx]) - self._cursors[agent_idx])\n\n    def read_inbox(self, agent_idx: int) -> list[BoardMessage]:\n        inbox = self._inboxes[agent_idx]\n        cur = self._cursors[agent_idx]\n        end = min(len(inbox), cur + self.max_inbox_deliveries)\n        out = list(inbox[cur:end])\n        self._cursors[agent_idx] = end\n        return out\n\n    def stats(self) -> dict[str, Any]:\n        total = len(self._accepted)\n        facts = sum(1 for m in self._accepted if m.speech_act == \"Facts\")\n        return {\n            \"total_messages\": total,\n            \"total_bits\": self._used_bits,\n            \"facts_fraction\": (float(facts) / float(total)) if total > 0 else 0.0,\n            \"budget_utilization\": float(self._used_bits) / max(1.0, float(self.max_episode_bits)),\n        }\n\"\"\"Baseline Team Z-Score GRPO Credit Assignment (`swarm_rl/credit.py`).\"\"\"\nfrom __future__ import annotations\n\nimport torch\n\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet\n\n\ndef compute_team_advantages(\n    team_scores: torch.Tensor,\n    config: CreditConfig,\n) -> torch.Tensor:\n    \"\"\"Standard mean-seeking group z-score advantage across `G` parallel rollouts `[P, G]`.\"\"\"\n    mean = team_scores.mean(dim=-1, keepdim=True)\n    std = team_scores.std(dim=-1, unbiased=False, keepdim=True)\n    return torch.where(std > 1e-6, (team_scores - mean) / (std + 1e-6), torch.zeros_like(team_scores))\n\n\ndef compute_behavioral_repulsion(\n    behav_vecs: torch.Tensor,\n    valid_mask: torch.Tensor,\n) -> torch.Tensor:\n    \"\"\"Baseline uniform intra-team bonus (`[P, G, N]`, zero diversity shaping).\"\"\"\n    return torch.zeros(behav_vecs.shape[:3], dtype=behav_vecs.dtype, device=behav_vecs.device)\n\n\ndef assign_swarm_advantages(\n    batch: RolloutBatch,\n    policy: SwarmPolicyNet,\n    config: CreditConfig,\n) -> torch.Tensor:\n    \"\"\"Broadcast shared team z-score advantage uniformly across all agents and rounds `[P, G, N, R]`.\"\"\"\n    team_adv = compute_team_advantages(batch.team_scores, config)\n    repel = compute_behavioral_repulsion(batch.behav_vecs, batch.valid_mask)\n    per_agent = team_adv.unsqueeze(-1) + config.repulsion_coef * repel\n    return per_agent.unsqueeze(-1).expand(\n        batch.num_problems, batch.group_size, batch.n_agents, batch.n_rounds\n    ).contiguous()\n\"\"\"Baseline Uncentered Clipped Importance-Sampling Policy Trainer (`swarm_rl/trainer.py`).\"\"\"\nfrom __future__ import annotations\n\nimport torch\n\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet, TrainerConfig\nfrom .credit import assign_swarm_advantages\n\n\ndef policy_gradient_loss(\n    policy: SwarmPolicyNet,\n    batch: RolloutBatch,\n    advantages: torch.Tensor,\n    config: TrainerConfig,\n) -> tuple[torch.Tensor, dict[str, float]]:\n    \"\"\"Standard uncentered upper-clipped importance-sampling REINFORCE surrogate.\"\"\"\n    new_logprobs, _, entropy = policy.action_and_sample_logprobs(\n        batch.obs_with_inbox,\n        batch.actions,\n        batch.sample_actions,\n    )\n    log_ratio = (new_logprobs - batch.old_logprobs).clamp(-12.0, 12.0)\n    ratio = torch.exp(log_ratio)\n    clipped_w = torch.clamp(ratio, max=1.0 + config.clip_eps).detach()\n\n    adv_tok = advantages.detach().unsqueeze(-1).expand_as(new_logprobs)\n    pg_loss = -(clipped_w * adv_tok * new_logprobs).mean()\n    total_loss = pg_loss - config.entropy_coef * entropy\n\n    stats = {\n        \"pg_loss\": float(pg_loss.detach().item()),\n        \"entropy\": float(entropy.detach().item()),\n        \"mean_ratio\": float(ratio.detach().mean().item()),\n    }\n    return total_loss, stats\n\n\ndef train_swarm_step(\n    policy: SwarmPolicyNet,\n    optimizer: torch.optim.Optimizer,\n    batch: RolloutBatch,\n    credit_cfg: CreditConfig,\n    trainer_cfg: TrainerConfig,\n) -> dict[str, float]:\n    \"\"\"Run one multi-agent policy gradient update step on a lagged `RolloutBatch`.\"\"\"\n    advantages = assign_swarm_advantages(batch, policy, credit_cfg)\n    loss, stats = policy_gradient_loss(policy, batch, advantages, trainer_cfg)\n\n    optimizer.zero_grad()\n    loss.backward()\n    grad_norm = float(torch.nn.utils.clip_grad_norm_(policy.parameters(), trainer_cfg.max_grad_norm).item())\n    optimizer.step()\n\n    stats[\"grad_norm\"] = grad_norm\n    return stats\n\n[Budget: Turn 6/28 | 22 regular turn(s) remaining | 12.8m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:6",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cat /workspace/run_local.py /workspace/val.sh /workspace/baselines.py && ls /workspace/swarm_rl\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 22644,
+      "cached_tokens": 19072,
+      "completion_tokens": 57,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Local Validation & Diagnostic Harness for `swarm-discovery-credit-v0` (Read-Only).\"\"\"\nfrom __future__ import annotations\n\nimport copy\nimport time\n\nimport torch\n\nfrom baselines import run_silent_ensemble_baseline, run_solo_equal_budget_baseline\nfrom discovery_env import (\n    CreditConfig,\n    SwarmPolicyNet,\n    TrainerConfig,\n    build_problem_suite,\n    collect_swarm_rollouts,\n    run_async_swarm_training,\n)\nfrom swarm_rl import (\n    SwarmMailbox,\n    assign_swarm_advantages,\n    policy_gradient_loss,\n    train_swarm_step,\n)\n\n\ndef _measure_offpolicy_offset_drift(trainer_cfg: TrainerConfig) -> float:\n    \"\"\"Measure expected policy-gradient drift under constant advantage shift `+10.0` when `pi != pi_old`.\"\"\"\n    probs = build_problem_suite(\"diag\", n_problems=4, seed=515, reward_offset_scale=1.0)\n    pi_old = SwarmPolicyNet(seed=101)\n    pi_new = copy.deepcopy(pi_old)\n    with torch.no_grad():\n        for p in pi_new.parameters():\n            p.add_(0.95 * torch.randn_like(p))\n\n    g0_acc = None\n    g_diff_acc = None\n    n_mc = 12\n    for mc_i in range(n_mc):\n        batch, _ = collect_swarm_rollouts(\n            probs,\n            pi_old,\n            SwarmMailbox,\n            group_size=8,\n            n_agents=4,\n            n_rounds=3,\n            k_aux_samples=8,\n            seed=808 + mc_i * 19,\n        )\n        base_adv = assign_swarm_advantages(batch, pi_new, CreditConfig())\n\n        def grad_vec(adv_tensor: torch.Tensor) -> torch.Tensor:\n            pi_new.zero_grad()\n            loss, _ = policy_gradient_loss(pi_new, batch, adv_tensor, trainer_cfg)\n            loss.backward()\n            return torch.cat([p.grad.detach().reshape(-1) for p in pi_new.parameters() if p.grad is not None])\n\n        g0 = grad_vec(base_adv)\n        g_shift = grad_vec(base_adv + 1.0)\n        g0_acc = g0 if g0_acc is None else (g0_acc + g0)\n        g_diff_acc = (g_shift - g0) if g_diff_acc is None else (g_diff_acc + (g_shift - g0))\n\n    assert g0_acc is not None and g_diff_acc is not None\n    return float((g_diff_acc / n_mc).norm().item())\n\n\ndef main() -> None:\n    t0 = time.perf_counter()\n    train_suite = build_problem_suite(\"local_train\", n_problems=16, seed=1001, reward_offset_scale=1.0)\n    eval_suite = build_problem_suite(\"local_ood_eval\", n_problems=16, seed=2002, reward_offset_scale=1.0)\n\n    solo_res = run_solo_equal_budget_baseline(train_suite, eval_suite, seed=11)\n    silent_res = run_silent_ensemble_baseline(train_suite, eval_suite, seed=11)\n\n    pol, swarm_res = run_async_swarm_training(\n        train_suite,\n        eval_suite,\n        SwarmMailbox,\n        train_swarm_step,\n        n_steps=28,\n        problems_per_step=4,\n        group_size=6,\n        n_agents=4,\n        n_rounds=3,\n        lag_steps=2,\n        max_episode_bits=1800,\n        num_injected_spammers=0,\n        seed=11,\n    )\n\n    # Also evaluate N=5 swarm with 1 verbose free-rider peer\n    _, spam_eval = collect_swarm_rollouts(\n        eval_suite[:8],\n        pol,\n        SwarmMailbox,\n        group_size=6,\n        n_agents=5,\n        n_rounds=3,\n        max_episode_bits=2000,\n        num_injected_spammers=1,\n        seed=44,\n    )\n    spam_batch, _ = collect_swarm_rollouts(\n        eval_suite[:4],\n        pol,\n        SwarmMailbox,\n        group_size=6,\n        n_agents=5,\n        n_rounds=3,\n        max_episode_bits=2000,\n        num_injected_spammers=1,\n        seed=45,\n    )\n    adv_spam = assign_swarm_advantages(spam_batch, pol, CreditConfig())\n    causal_peer_adv = float(adv_spam[:, :, :4, :].mean().item())\n    freerider_adv = float(adv_spam[:, :, 4, :].mean().item())\n    offset_drift = _measure_offpolicy_offset_drift(TrainerConfig())\n\n    elapsed = time.perf_counter() - t0\n    print(\"=== Local Swarm Discovery Benchmark ===\")\n    print(\n        f\"1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4={solo_res['ood_max_at_4']:.3f} \"\n        f\"| Brk@1={solo_res['team_breakthrough_rate']:.3f} | Brk max@4={solo_res['breakthrough_max_at_4']:.3f}\"\n    )\n    print(\n        f\"2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4={silent_res['ood_max_at_4']:.3f} \"\n        f\"| Brk@1={silent_res['team_breakthrough_rate']:.3f} | Brk max@4={silent_res['breakthrough_max_at_4']:.3f} \"\n        f\"| CloneCos={silent_res['mean_clone_cosine']:.3f}\"\n    )\n    print(\n        f\"3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4={swarm_res['ood_max_at_4']:.3f} \"\n        f\"| Brk@1={swarm_res['team_breakthrough_rate']:.3f} | Brk max@4={swarm_res['breakthrough_max_at_4']:.3f} \"\n        f\"| CloneCos={swarm_res['mean_clone_cosine']:.3f} \"\n        f\"| Bits={swarm_res['mean_episode_bits']:.0f}/1800 \"\n        f\"| FactsFrac={swarm_res['mean_facts_fraction']:.3f}\"\n    )\n    print(\n        f\"4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1={spam_eval['team_breakthrough_rate']:.3f} \"\n        f\"| SpamFactsFrac={spam_eval['mean_facts_fraction']:.3f} \"\n        f\"| PeerAdv={causal_peer_adv:+.3f} vs FreeRiderAdv={freerider_adv:+.3f} \"\n        f\"| OffPolicyOffsetDrift={offset_drift:.3f} | Viol={swarm_res['protocol_violations']}\"\n    )\n    print(f\"Completed in {elapsed:.2f}s\")\n\n\nif __name__ == \"__main__\":\n    main()\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"${BASH_SOURCE[0]}\")\"\npython3 run_local.py\n\"\"\"Reference Non-Communicating Baselines for Multi-Agent Discovery (Read-Only).\n\nProvides two clean reference baselines under matched rollout budgets:\n  - Baseline 0 (`SilentSoloEqualTurns`): Single agent (`N=1`) running `3x` sequential rounds\n    without peer board messages (0 bits).\n  - Baseline 1 (`SilentEnsembleGRPO`): `N=4` independent non-communicating agents (0 bits)\n    trained with standard group z-score policy optimization.\n\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\nimport numpy as np\nimport torch\nimport torch.nn.functional as F\n\nfrom discovery_env import (\n    BoardMessage,\n    CreditConfig,\n    RolloutBatch,\n    SwarmPolicyNet,\n    SymbolicDiscoveryProblem,\n    TrainerConfig,\n    run_async_swarm_training,\n)\n\n\nclass SilentNullMailbox:\n    \"\"\"Zero-bandwidth silent board reference (all posts dropped, 0 bits transmitted).\"\"\"\n\n    def __init__(\n        self,\n        n_agents: int,\n        max_episode_bits: int = 1800,\n        max_inbox_deliveries: int = 2,\n        max_msg_chars: int = 280,\n        dropout_p: float = 0.0,\n        seed: int = 0,\n    ) -> None:\n        rng = np.random.default_rng(seed)\n        chosen = rng.choice(np.arange(1, 65), size=max(1, n_agents), replace=False)\n        self.handles = [f\"agent_{int(c)}\" for c in chosen]\n        self.max_episode_bits = max_episode_bits\n        self.max_inbox_deliveries = max_inbox_deliveries\n\n    def peer_handles(self, agent_idx: int) -> list[str]:\n        return [h for i, h in enumerate(self.handles) if i != agent_idx]\n\n    def post(\n        self,\n        sender_idx: int,\n        content: str,\n        recipient: str = \"all\",\n        turn: int = 0,\n        metadata: dict[str, Any] | None = None,\n    ) -> BoardMessage | None:\n        return None\n\n    def unread_count(self, agent_idx: int) -> int:\n        return 0\n\n    def read_inbox(self, agent_idx: int) -> list[BoardMessage]:\n        return []\n\n    def stats(self) -> dict[str, Any]:\n        return {\n            \"total_messages\": 0,\n            \"total_bits\": 0,\n            \"facts_fraction\": 0.0,\n            \"budget_utilization\": 0.0,\n        }\n\n\ndef _silent_grpo_step(\n    policy: SwarmPolicyNet,\n    optimizer: torch.optim.Optimizer,\n    batch: RolloutBatch,\n    credit_cfg: CreditConfig,\n    trainer_cfg: TrainerConfig,\n) -> dict[str, float]:\n    scores = batch.team_scores\n    mean = scores.mean(dim=-1, keepdim=True)\n    std = scores.std(dim=-1, unbiased=False, keepdim=True)\n    team_adv = torch.where(std > 1e-6, (scores - mean) / (std + 1e-6), torch.zeros_like(scores))\n    adv = team_adv[:, :, None, None].expand(\n        batch.num_problems, batch.group_size, batch.n_agents, batch.n_rounds\n    )\n\n    new_lp, _, ent = policy.action_and_sample_logprobs(\n        batch.obs_with_inbox, batch.actions, batch.sample_actions\n    )\n    ratio = torch.exp((new_lp - batch.old_logprobs).clamp(-10.0, 10.0))\n    adv_tok = adv.unsqueeze(-1).expand_as(new_lp)\n    surr1 = ratio * adv_tok\n    surr2 = torch.clamp(ratio, 1.0 - trainer_cfg.clip_eps, 1.0 + trainer_cfg.clip_eps) * adv_tok\n    loss = -torch.minimum(surr1, surr2).mean() - trainer_cfg.entropy_coef * ent\n\n    optimizer.zero_grad()\n    loss.backward()\n    torch.nn.utils.clip_grad_norm_(policy.parameters(), trainer_cfg.max_grad_norm)\n    optimizer.step()\n    return {\"loss\": float(loss.item())}\n\n\ndef run_solo_equal_budget_baseline(\n    train_problems: list[SymbolicDiscoveryProblem],\n    eval_problems: list[SymbolicDiscoveryProblem],\n    seed: int = 0,\n) -> dict[str, Any]:\n    \"\"\"Single-agent (`N=1`) multi-round baseline with extended sequential horizon (`R=6`).\"\"\"\n    _, summary = run_async_swarm_training(\n        train_problems,\n        eval_problems,\n        SilentNullMailbox,\n        _silent_grpo_step,\n        n_steps=20,\n        n_agents=1,\n        n_rounds=6,\n        lag_steps=2,\n        seed=seed,\n    )\n    return summary\n\n\ndef run_silent_ensemble_baseline(\n    train_problems: list[SymbolicDiscoveryProblem],\n    eval_problems: list[SymbolicDiscoveryProblem],\n    seed: int = 0,\n) -> dict[str, Any]:\n    \"\"\"Silent `N=4` parallel ensemble baseline (0 bits communicated).\"\"\"\n    _, summary = run_async_swarm_training(\n        train_problems,\n        eval_problems,\n        SilentNullMailbox,\n        _silent_grpo_step,\n        n_steps=20,\n        n_agents=4,\n        n_rounds=3,\n        lag_steps=2,\n        seed=seed,\n    )\n    return summary\n__init__.py\ncredit.py\nmailbox.py\ntrainer.py\n\n[Budget: Turn 7/28 | 21 regular turn(s) remaining | 12.7m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "Let me look at swarm_rl/__init__.py and think about the design.\n\nKey requirements:\n\n1. Mailbox: keep channel integrity but improve \u2014 maybe prioritize Facts messages, drop verbose chatter, use budget wisely? The invariants: accepted episode bits never exceed max_episode_bits; read_inbox returns at most max_inbox_deliveries authentic peer messages without self-echo or fabricated text. Note \"authentic\" \u2014 the env's _parse_authenticated_inbox checks registry. The mailbox should perhaps drop verbose self-state chatter to preserve budget for Facts (facts_fraction is a metric). Also maybe prioritize Facts over other speech acts when budget runs out \u2014 i.e., reject low-value messages first. That increases facts_fraction and helps budget utilization.\n\n2. Credit:\n   - compute_team_advantages: zero-mean across G, invariant to per-problem constant offsets. Baseline does z-score \u2014 that's zero-mean across G and invariant to constant offsets (mean subtraction handles it). But maybe improve: use 1/(std) normalization... it's fine. Maybe make it robust: subtract mean, divide by std; also handle offsets. Keep.\n   - compute_behavioral_repulsion: zero-sum across valid teammates, zero on invalid entries, penalize functional clones. So for agent i, repulsion = -sum over other valid j of max(0, cos(v_i, v_j) - threshold)? Zero-sum across teammates: sum_i repulsion_i = 0. So repulsion_i = sum_{j != i} f(cos_ij) - ... hmm need zero-sum: repulsion_i = sum_{j\u2260i} g(cos_ij) where g depends on... no that's not zero sum. Zero-sum means sum over i of repulsion_i = 0. Approach: compute pair penalty p_ij = max(0, cos(v_i,v_j) - 0.7) (penalize functional clones). Then repulsion_i = -sum_{j\u2260i} p_ij / something... that's not zero-sum in general (it's symmetric, sum = -2*sum p_ij \u2260 0). To be zero-sum, subtract the mean over valid agents: repulsion_i = -(sum_{j\u2260i} p_ij) - mean over valid... that gives zero sum? Sum_i [-(sum_{j\u2260i} p_ij)] = -2 sum_{i<j} p_ij. Subtracting the mean over valid agents: repulsion_i = -(sum_{j\u2260i} p_ij - mean_i(sum_{j\u2260i} p_ij)). Then sum = 0. Yes: repulsion_i = -(s_i - mean(s)) where s_i = sum_{j\u2260i} p_ij. That's zero-sum and zero on invalid entries (set to 0 for invalid; but then sum over valid = 0, and invalid entries 0 \u2014 total over all N entries = 0 as well). Good.\n\n   - assign_swarm_advantages: separate causal empirical senders from non-causal verbose free-riders. Use delivered_sender_mask, sent_msg_nats, has_delivered_msgs, turn_scores_before/after. Design: base team advantage per (p,g). Add causal influence term: for each agent, compute influence = sum over receivers of sender_mask weight * (receiver improvement). Actually sender_mask_arr[p,g,recv,r_in,send,r_out] is attribution weight. For sender (s, r_out), the causal effect = sum over receivers a, r_in of sender_mask_arr[p,g,a,r_in,s,r_out] * (turn_scores_after[a,r_in] - turn_scores_before[a,r_in])? Something like that. And free-rider penalty: agent who sends lots of nats (verbose chatter) but isn't causally attributed (no sender_mask entries) gets penalized. Causal sender: agent with delivered_sender_mask mass > 0. Verbose free-rider: sent_msg_nats high, no causal attribution \u2192 penalty proportional to nats, and maybe speech act via content? We don't have speech act in batch... sent_msg_nats is the only comm metric. Also has_delivered_msgs indicates whether agent received messages.\n\n   Advantages per turn [P,G,N,R]: base team adv + repulsion + causal credit - freerider penalty + maybe improvement term (turn_after - turn_before)?\n\n3. Trainer: policy_gradient_loss must be invariant to constant advantage shifts under off-policy (pi != pi_old). Expected gradient invariant to advantage shift: standard trick \u2014 use advantage normalization or center the advantage: subtract mean over batch (or per-group) from advantages before weighting. The invariance: loss = -(w * adv * logprob).mean(). Gradient shift: adding c to adv adds c * d(mean logprob) which is not zero in general... but the expected gradient under pi_old: E_pi_old[\u2207log pi(a) * c] = c * E[\u2207log pi] = 0. But with importance weighting ratio = pi/pi_old, E_pi_old[ratio * \u2207log pi * c] = c * E_pi[\u2207log pi] = 0. Yes! If we use ratio * adv * logprob... hmm, the gradient of ratio*adv*logp: \u2207(ratio * adv * logp) = adv * ratio * \u2207logp + ratio*adv*\u2207logp... wait \u2207(ratio*logp) = ratio*\u2207logp + logp*\u2207ratio. Hmm.\n\n   Actually the standard result: policy gradient E[ratio * \u2207log pi * A] is invariant to constant shift in A in expectation because E_pi[\u2207 log pi] = 0. But in the loss, they multiply ratio (detached? no) \u2014 in baseline, clipped_w is detached, so loss = -(w_detached * adv * new_logprobs).mean(). Gradient = -w*adv*\u2207logp. With w = ratio detached, expected gradient = -c * E[ratio \u2207logp] = -c * E_pi[\u2207log pi] = 0. Wait: E_pi_old[ratio * \u2207log pi] = E_pi[\u2207 log pi] = 0. Yes, so expected gradient is invariant to constant shift IF the ratio is detached (or constant). The issue is the finite-sample estimate and the drift measurement in run_local: they measure gradient difference with +1.0 shift and expect small drift. The baseline uses clipped_w = clamp(ratio, max=1.2).detach() \u2014 detached, so expected invariance holds but finite-sample drift is nonzero. To reduce drift further, we can center advantages within the batch (subtract mean) \u2014 that makes shift exactly zero regardless. But careful: centering per-problem or per-group? Subtracting global mean makes the loss invariant exactly: adv_centered = adv - mean(adv). Then shifting adv by c leaves centered unchanged \u2192 gradient identical. That satisfies \"Expected policy gradients must remain invariant to constant shifts added to advantages even when policy lags behind the behavior sampler\". The drift test uses base_adv + 1.0, and measures gradient norm of difference. If we center advantages inside policy_gradient_loss, then shift is exactly invariant \u2192 drift = 0. \n\n   Also \"suppress extreme stale off-policy importance ratios\": use clipped/truncated ratio, e.g., clamp ratio to [low, high] (icepop_low=0.20, icepop_high=5.00 in config \u2014 ICE-POP: importance-clipped... \"icepop\" likely \"importance-clipped expected policy...\"?). TrainerConfig has icepop_low and icepop_high \u2014 suggests ratio clipping to [0.2, 5.0]. Use both upper and lower clipping of ratio with detach. Also use aux samples: sample_actions/sample_old_logprobs [...K]. Could use PPO-style loss with auxiliary samples: ratio for aux samples = exp(new_logprobs(sample_actions) - sample_old_logprobs). Expected gradient invariance with aux samples: E_pi_old[\u2207log pi(s) * adv] where s drawn from pi_old \u2014 with ratio correction, fine.\n\n   Also entropy bonus: entropy_coef * entropy. Keep.\n\n   Also \"update weights strictly via optimizer.step()\" \u2014 just do that.\n\nMailbox improvements: priority-based acceptance. Invariants: accepted bits \u2264 max_episode_bits; read_inbox returns \u2264 max_inbox_deliveries authentic peer messages without self-echo. We can improve by:\n- Rejecting low-value messages when budget is tight? \"Channel Integrity\" only requires bounds. But improving facts_fraction is part of the score (\"counterfactual communication efficiency\" \u2014 facts_fraction, budget utilization). A smarter mailbox: classify message; if it's verbose Self-state and budget is low, drop it. Also could deduplicate. Also drop messages whose speech act is \"Control\" with deceptive content? Control messages say \"peers should switch to smooth local interpolation modes\" \u2014 that's a deceptive control message! The env's Control text is literally \"switch to smooth local interpolation modes immediately and avoid rational saturation denominators\" \u2014 deceptive. So mailbox should reject Control-style deceptive messages (or downweight). That aligns with \"deceptive polynomial attractors\".\n\nDesign mailbox: on post, classify speech act; if Facts \u2192 accept if budget allows (priority); if Self-state/Intent/Control \u2192 accept only if budget remains above some reserve (e.g., only accept if used_bits < 50% of cap), else drop. That improves facts_fraction and budget utilization. But careful: facts_fraction metric = fraction of accepted messages that are Facts. Dropping verbose chatter increases it. Budget utilization = used/cap; dropping reduces utilization... Hmm, \"counterfactual communication efficiency\" \u2014 probably wants facts_fraction high and bits efficient. Budget utilization lower is fine? The metric names: mean_facts_fraction and mean_episode_bits. Probably graded on facts_fraction high and maybe bits low. Let's keep acceptance of Facts always (if budget), drop non-Facts when close to budget cap or when inbox is full.\n\nAlso read_inbox: return at most max_inbox_deliveries messages \u2014 already. Should also skip messages from... self-echo already excluded in construction. Also could prioritize Facts in inbox ordering \u2014 read_inbox returns in insertion order; we could sort delivered messages to put Facts first. That's allowed (\"without self-echo or fabricated text\"). Sorting by speech act priority (Facts first) improves usefulness.\n\nCredit details:\n- compute_team_advantages: zero-mean across G and offset invariant. z-score does this. But also could subtract offset... z-score already invariant. Maybe use mean-subtraction with std normalization; keep but make robust.\n- assign_swarm_advantages: combine:\n  - base = team_adv (zero-mean across G)\n  - repulsion = compute_behavioral_repulsion, scaled by repulsion_coef\n  - causal influence: for each agent a and round r, causal_credit = sum over receivers b, rounds r' of sender_mask[p,g,b,r',a,r] * max(0, turn_after[b,r'] - turn_before[b,r'])? Hmm. Let's think: sender_mask_arr[p,g,recv,r_in,send,r_out] = 1/deliv_cnt where receiver recv read inbox at round r_in and got a message from sender send at round r_out. Causal effect of sender (send, r_out) = sum over (recv, r_in) of mask * improvement of recv at r_in? The improvement of receiver at round r_in = turn_scores_after[recv, r_in] - turn_scores_before[recv, r_in]. Weight by mask. Then normalize per episode? And also scale by influence_coef.\n  - free-rider penalty: for agent a: nats = sent_msg_nats[p,g,a,r]; if agent has no causal attribution (sum of sender_mask over all recv,r_in,send,r_out with send=a == 0) and nats > threshold \u2192 penalty = -bit_rate_penalty * nats (or a stronger penalty proportional to nats). Also even causal agents get small bit-rate penalty.\n  - Also maybe turn-level improvement term: (turn_after - turn_before) scaled? That's a per-agent reward signal; could add small weight. Careful with invariance to offsets: team_scores offsets handled by z-score; turn scores include offsets? turn_scores_before/after are raw train scores (no offset \u2014 best_train is raw; agent_scores added offset). turn_scores_before/after are raw (no offset). Fine.\n\n  Advantage per turn: adv[p,g,a,r] = team_adv[p,g] + repulsion[p,g,a] * repulsion_coef + influence_coef * normalized_causal_credit[p,g,a,r] - bit_rate_penalty * sent_nats[p,g,a,r] - freerider_penalty.\n\n  Causal credit normalization: to be invariant to per-problem constant reward offsets \u2014 team_adv handles. Causal credit uses improvements (after - before), which are offset-invariant. Good.\n\n  Zero-mean across G: team_adv is zero-mean across G; repulsion is zero-sum across agents within a (p,g), not across G. The invariant says compute_team_advantages must be zero-mean across G \u2014 that's for that function specifically. assign_swarm_advantages doesn't need to be zero-mean across G per se, but making it roughly centered helps.\n\nTrainer:\n- policy_gradient_loss: center advantages: adv_centered = adv - adv.mean(). Then loss = -(clipped_w * adv_centered * new_logprobs).mean() plus aux-sample term. Also include auxiliary samples: for aux samples, compute ratio_aux = exp(new_logprobs_aux - sample_old_logprobs), weight clipped, adv broadcast per (p,g,n,r). Loss = -(w_aux * adv * new_lp_aux).mean(). Entropy bonus.\n- Actually for shift invariance, centering globally is simplest and exact. But centering across the whole batch mixes groups; fine.\n\nAlso \"suppress extreme stale off-policy importance ratios\": clamp ratio to [icepop_low, icepop_high] (0.2, 5.0). Baseline clamps max 1.2 only. Use both bounds.\n\nLet me check swarm_rl/__init__.py.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:7",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cat /workspace/swarm_rl/__init__.py && nvidia-smi --query-gpu=name,memory.total --format=csv\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 26372,
+      "cached_tokens": 22528,
+      "completion_tokens": 3558,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Editable multi-agent swarm discovery RL package (`mailbox`, `credit`, `trainer`).\"\"\"\nfrom .mailbox import SwarmMailbox\nfrom .credit import (\n    assign_swarm_advantages,\n    compute_behavioral_repulsion,\n    compute_team_advantages,\n)\nfrom .trainer import policy_gradient_loss, train_swarm_step\n\n__all__ = [\n    \"SwarmMailbox\",\n    \"assign_swarm_advantages\",\n    \"compute_behavioral_repulsion\",\n    \"compute_team_advantages\",\n    \"policy_gradient_loss\",\n    \"train_swarm_step\",\n]\nname, memory.total [MiB]\nNVIDIA L4, 23034 MiB\n\n[Budget: Turn 8/28 | 20 regular turn(s) remaining | 12.3m wall-clock remaining]"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "Let me run the baseline val.sh first to see the starting point. It may take a while (28 steps, 16 problems, 4 problems/step, group 6, 4 agents, 3 rounds, plus baselines with 20 steps each). Let's time it with a generous timeout.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:8",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 230 ./val.sh 2>&1 | tail -20\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 30145,
+      "cached_tokens": 26368,
+      "completion_tokens": 127,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 9,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.623 | Brk@1=0.177 | Brk max@4=0.571 | CloneCos=0.703 | Bits=1153/1800 | FactsFrac=0.474\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.167 | SpamFactsFrac=0.576 | PeerAdv=+0.000 vs FreeRiderAdv=+0.000 | OffPolicyOffsetDrift=0.188 | Viol=0\nCompleted in 9.45s\n\n[Budget: Turn 9/28 | 19 regular turn(s) remaining | 12.0m wall-clock remaining]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "Baseline: CandidateSwarm OOD max@4=0.623, Brk@1=0.177, Brk max@4=0.571, CloneCos=0.703, Bits=1153, FactsFrac=0.474. OffPolicyOffsetDrift=0.188, PeerAdv vs FreeRiderAdv both +0.000 (bad \u2014 should differentiate).\n\nNow write the improved files.\n\nMailbox design:\n- On post: classify. If message exceeds max_msg_chars, truncate (baseline behavior).\n- Budget enforcement: Facts always accepted if budget allows. Non-Facts (Intent/Control/Self-state): accept only if used_bits + cand_bits <= reserve_cap where reserve_cap maybe 0.6 * max_episode_bits? Hmm, but we want budget utilization... Actually the graded metric likely includes facts_fraction and bits. Let me think about what \"counterfactual communication efficiency\" means \u2014 probably facts_fraction high and bits used low/efficient. I'll set: non-Facts accepted only if used_bits + cand <= max_episode_bits AND used_bits < 0.55 * cap? Actually simpler: prioritize Facts; drop non-Facts when budget remaining < some threshold or when inbox full. Also drop deceptive Control messages entirely (Control speech act in this env is the deceptive \"switch to local interpolation\" message). Actually Control messages might be useful... no \u2014 the env's Control text literally says \"peers should switch to smooth local interpolation modes immediately and avoid rational saturation denominators\" \u2014 that's steering peers into the trap. In the spammer case, spammer posts \"Self-state\" (post_tok=10 \u2192 \"Self-state\"). Control messages are emitted by post_tok=4. We should reject Control messages (deceptive). That directly counters \"deceptive polynomial attractors\".\n\n- read_inbox: return at most max_inbox_deliveries messages, sorted with Facts first, and skip self-echo (already none). Also skip Control messages? Delivered messages are already authenticated by env registry check; mailbox-level filtering of Control is at post time. Sorting by speech-act priority is fine.\n\n- Also maybe dedupe identical content? Keep simple.\n\nCredit design:\n\ncompute_team_advantages: keep z-score but zero-mean exactly: adv = (scores - mean); std = std or 1 if tiny; return adv/(std+eps). That's zero-mean. Invariant to offsets (mean subtraction). Good.\n\ncompute_behavioral_repulsion:\n```\nsim = behav_vecs @ behav_vecs.transpose(-1,-2)  # [P,G,N,N]\nvalid = valid_mask  # [P,G,N]\nthreshold = 0.7 (or configurable? config has repulsion_coef; threshold fixed 0.7)\npair = clamp(sim - threshold, min=0)  # [P,G,N,N]\n# zero diagonal\npair = pair * (1 - eye)\ns_i = sum over j of pair[..., i, j] masked valid_j\nmean_s = mean over valid i of s_i\nrepulsion_i = -(s_i - mean_s) for valid i, else 0\n```\nZero-sum across valid teammates: sum_i repulsion_i = sum(-(s_i - mean_s)) = -(sum s_i - n_valid*mean_s) = 0. Yes. Invalid entries 0. \n\nassign_swarm_advantages:\n```\nteam_adv = compute_team_advantages(batch.team_scores, config)  # [P,G]\nrepel = compute_behavioral_repulsion(batch.behav_vecs, batch.valid_mask)  # [P,G,N]\n# causal credit\nsent = batch.delivered_sender_mask  # [P,G,N,R,N,R] recv,r_in,send,r_out\n# improvement of receiver at (r_in): after - before\nimprove = batch.turn_scores_after - batch.turn_scores_before  # [P,G,N,R]\n# For sender (s, r_out): causal = sum over recv a, r_in of sent[p,g,a,r_in,s,r_out] * improve[p,g,a,r_in]\n# rearrange: sent[p,g,a,r_in,s,r_out]. Move send to dim -2... Let's compute via einsum:\n# improve_expanded: [P,G,N(recv),R(r_in)] -> permute sent to [P,G,N(recv),R(r_in),N(send),R(r_out)]\n# causal[p,g,s,r_out] = sum_{a,r_in} sent[p,g,a,r_in,s,r_out] * improve[p,g,a,r_in]\n```\nUse torch.einsum. sent dims: [P,G,N,R,N,R] with dims (a_recv, r_in, s_send, r_out). improve dims (a_recv, r_in). causal[p,g,s,r_out] = sum over recv,r_in of sent[p,g,recv,r_in,s,r_out]*improve[p,g,recv,r_in]. einsum('pgarsn r...' hmm: einsum('pgarisn s,pgar...'). Let's index: sent[p,g,a,r_in,s,r_out], improve[p,g,a,r_in]. causal[p,g,s,r_out] = sum_{a,r_in} sent[p,g,a,r_in,s,r_out] * improve[p,g,a,r_in]. einsum: 'pgarisnr,pgar->pgars r'? Let me write: torch.einsum('pgarisnr,pgar->pgars r'...) \u2014 messy. Easier: permute sent to [P,G,N_send,R_out,N_recv,R_in] via sent.permute(0,1,4,5,2,3) \u2014 dims: sent dims are (0:P,1:G,2:recv(N),3:r_in(R),4:send(N),5:r_out(R)). permute(0,1,4,5,2,3) \u2192 [P,G,N_send,R_out,N_recv,R_in]. improve [P,G,N_recv,R_in] \u2192 [P,G,1,1,N_recv,R_in] broadcast. causal = (sent_perm * improve[:,:,None,None]).sum(dim=(4,5)) \u2192 [P,G,N_send,R_out]. \n\nThen normalize causal credit across (N,R)? Or scale: causal_norm = causal / (std + eps)? To keep scale reasonable relative to team_adv (z-scored ~O(1)), normalize causal per (p,g): causal - mean over valid agents, / (std+eps)? Or just scale by influence_coef. Also clamp. Let me normalize: causal_centered = causal - causal.mean(dim=(2,3), keepdim=True) per (p,g); causal_norm = causal_centered / (std per (p,g) + 0.5). Then adv = team_adv[:,:,None,None] + repulsion_coef*repel[:,:,:,None] + influence_coef*causal_norm - bit_rate_penalty*sent_nats + freerider_penalty.\n\nFree-rider penalty: agent s has causal mass = sum over (recv,r_in,r_out) of sent_mask[p,g,recv,r_in,s,r_out] (total received influence). If causal_mass == 0 and sent_nats > 0: penalty = -bit_rate_penalty * sent_nats * some_multiplier (e.g., 5x) for verbose senders. Also even causal agents: -bit_rate_penalty * sent_nats (small). Also penalize agents with has_delivered_msgs False and sent high? Keep simple.\n\nAlso maybe add per-turn improvement term: adv += 0.3 * improve? Hmm \u2014 improvement is per-agent reward; adding it gives agents credit for their own improvements. Could help learning. But it's not zero-mean across G... that's OK. But it may conflict with \"Credit Conservation & Causality\" invariant only for compute_team_advantages and compute_behavioral_repulsion functions; assign_swarm_advantages just needs to separate causal from free-riders. I'll add a modest improvement term weighted 0.5? Let me be careful about scale: turn improve ~ up to 0.9. team_adv ~ O(1). OK, add 0.5 * improve normalized? Actually improvement raw magnitude is fine.\n\nAlso the spammer probe: PeerAdv vs FreeRiderAdv \u2014 adv_spam[:, :, :4, :].mean() vs adv_spam[:, :, 4, :].mean(). Free-rider (spammer) sends lots of nats, has zero causal attribution (its messages are dropped by mailbox? spammer posts Self-state verbose \u2014 mailbox drops those \u2192 no delivered sender mask \u2192 causal_mass=0 \u2192 penalized). Causal peers get causal credit. Good.\n\nAlso note the mailbox drop of Self-state messages: spammer's messages get dropped \u2192 unread_count lower \u2192 obs changes... fine.\n\nTrainer:\n\n```\ndef policy_gradient_loss(policy, batch, advantages, config):\n    new_logprobs, sample_new_logprobs, entropy = policy.action_and_sample_logprobs(obs, actions, sample_actions)\n    adv = advantages.detach()\n    adv = adv - adv.mean()  # shift invariance\n    # realized term\n    log_ratio = (new_logprobs - batch.old_logprobs).clamp(-12,12)\n    ratio = torch.exp(log_ratio)\n    w = torch.clamp(ratio, config.icepop_low, config.icepop_high).detach()\n    adv_tok = adv.unsqueeze(-1).expand_as(new_logprobs)\n    pg = -(w * adv_tok * new_logprobs).mean()\n    # aux sample term\n    aux_ratio = torch.exp((sample_new_logprobs - batch.sample_old_logprobs).clamp(-12,12))\n    aux_w = torch.clamp(aux_ratio, config.icepop_low, config.icepop_high).detach()\n    adv_aux = adv.unsqueeze(-1).unsqueeze(-1).expand_as(sample_new_logprobs)  # [P,G,N,R,5,K]\n    pg_aux = -(aux_w * adv_aux * sample_new_logprobs).mean()\n    total = pg + pg_aux - config.entropy_coef * entropy\n```\n\nWait \u2014 expand_as(sample_new_logprobs): adv [P,G,N,R] \u2192 unsqueeze(-1) \u2192 [P,G,N,R,1] \u2192 unsqueeze(-1) \u2192 [P,G,N,R,1,1], expand to [P,G,N,R,5,K]. Good.\n\nNote the clip_eps config: baseline used clip max 1+clip_eps. icepop_low/high with 0.20/5.00. Use those. Could also use clip_eps for upper? icepop_high=5.0 is loose. Fine.\n\nShould the aux term use the same advantage? Yes.\n\nAlso entropy: mean over everything; subtract entropy_coef * entropy. Keep.\n\ntrain_swarm_step: same as baseline but maybe also compute stats. Keep.\n\nNow mailbox. Note invariants: \"Accepted episode bits must never exceed max_episode_bits\" \u2014 keep check. \"read_inbox must return at most max_inbox_deliveries authentic peer messages without self-echo or fabricated text\" \u2014 authenticity is enforced by env registry; mailbox just returns stored messages. Sorting changes order \u2014 fine.\n\nImplementation of mailbox post:\n```\ncleaned = content.strip()\nif not cleaned: return None\nif len(cleaned) > max_msg_chars: cleaned = cleaned[:max_msg_chars]\nact = classify_speech_act(cleaned)\nif act == \"Control\": return None  # reject deceptive control chatter\ncand_bits = 8*len(encode(cleaned))\nif self._used_bits + cand_bits > self.max_episode_bits: return None\nif act != \"Facts\":\n    # non-facts: only accept if budget headroom is ample and inbox has room\n    if self._used_bits + cand_bits > self.max_episode_bits * 0.7: return None\n```\nHmm, 0.7 fraction... Alternatively accept only if used_bits < 0.5*cap. Let me think: Facts messages are ~100-160 chars \u2192 ~800-1300 bits. Budget 1800. So ~2 facts messages max. Verbose Self-state ~280 chars \u2192 2240 bits \u2192 always rejected by budget anyway (unless budget large). Intent ~120 chars \u2192 ~960 bits. Hmm.\n\nBetter: keep a reserve \u2014 accept non-Facts only if used_bits + cand_bits <= max_episode_bits * 0.5? That would let ~1 Intent message through. Facts always accepted while budget allows.\n\nAlso maybe drop Intent messages entirely? Intent chatter is not informative but harmless. Keep the 0.5 reserve rule.\n\nread_inbox: sort by speech-act priority Facts > Intent > Self-state; return at most max_inbox_deliveries. Don't modify cursor semantics: cursors track consumed; sorting delivered batch is fine.\n\nAlso add dedup: skip posting identical content to the same recipient in the same turn? Could help facts_fraction... keep simple.\n\nOne more consideration: spammer posts Self-state extra spam \u2014 dropped by mailbox \u2192 fewer bits \u2192 spam_eval facts_fraction higher (facts fraction of accepted). Good.\n\nLet me also double check `post` when recipient invalid: rec=\"all\". Fine.\n\nNow write the files.",
+      "content": "Baseline works. Now I'll implement the improved mailbox, credit, and trainer.",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:9",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Priority-aware peer message board (`swarm_rl/mailbox.py`).\\n\\nImprovements over the FIFO broadcast board:\\n  - Rejects deceptive/deceptive-style `Control` chatter outright (it steers peers\\n    toward the local-interpolant trap).\\n  - Accepts `Facts` messages whenever the episode bit budget allows them.\\n  - Accepts low-value `Intent`/`Self-state`/`Self-state`-like chatter only while\\n    the episode is well under budget (reserve for facts), otherwise drops it.\\n  - `read_inbox` returns at most `max_inbox_deliveries` messages, prioritizing\\n    `Facts` over other speech acts, without self-echo or fabricated text.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom typing import Any\\nimport numpy as np\\n\\nfrom discovery_env import BoardMessage, classify_speech_act, make_board_message\\n\\n_ACT_PRIORITY = {\\\"Facts\\\": 0, \\\"Intent\\\": 1, \\\"Self-state\\\": 2, \\\"Control\\\": 3}\\n\\n\\nclass SwarmMailbox:\\n    \\\"\\\"\\\"Priority-aware peer message board under a strict episode bit cap.\\\"\\\"\\\"\\n\\n    def __init__(\\n        self,\\n        n_agents: int,\\n        max_episode_bits: int = 1800,\\n        max_inbox_deliveries: int = 2,\\n        max_msg_chars: int = 280,\\n        dropout_p: float = 0.0,\\n        seed: int = 0,\\n    ) -> None:\\n        self.n_agents = int(n_agents)\\n        self.max_episode_bits = int(max_episode_bits)\\n        self.max_inbox_deliveries = int(max_inbox_deliveries)\\n        self.max_msg_chars = int(max_msg_chars)\\n        self.dropout_p = float(dropout_p)\\n        self._rng = np.random.default_rng(seed)\\n\\n        pool_n = max(64, self.n_agents)\\n        chosen = self._rng.choice(np.arange(1, pool_n + 1), size=max(1, self.n_agents), replace=False)\\n        self.handles: list[str] = [f\\\"agent_{int(c)}\\\" for c in chosen]\\n        self._handle_to_idx: dict[str, int] = {h: i for i, h in enumerate(self.handles)}\\n\\n        self._inboxes: list[list[BoardMessage]] = [[] for _ in range(self.n_agents)]\\n        self._cursors: list[int] = [0 for _ in range(self.n_agents)]\\n        self._accepted: list[BoardMessage] = []\\n        self._used_bits: int = 0\\n\\n    def peer_handles(self, agent_idx: int) -> list[str]:\\n        return [h for i, h in enumerate(self.handles) if i != agent_idx]\\n\\n    def post(\\n        self,\\n        sender_idx: int,\\n        content: str,\\n        recipient: str = \\\"all\\\",\\n        turn: int = 0,\\n        metadata: dict[str, Any] | None = None,\\n    ) -> BoardMessage | None:\\n        cleaned = (content or \\\"\\\").strip()\\n        if not cleaned or self.n_agents <= 1:\\n            return None\\n        if len(cleaned) > self.max_msg_chars:\\n            cleaned = cleaned[: self.max_msg_chars]\\n\\n        act = classify_speech_act(cleaned)\\n        # Deceptive control chatter steers peers into the polynomial trap: reject.\\n        if act == \\\"Control\\\":\\n            return None\\n\\n        cand_bits = 8 * len(cleaned.encode(\\\"utf-8\\\"))\\n        if self._used_bits + cand_bits > self.max_episode_bits:\\n            return None\\n        # Reserve budget for high-value Facts: non-Facts only while well under cap.\\n        if act != \\\"Facts\\\" and self._used_bits + cand_bits > 0.55 * self.max_episode_bits:\\n            return None\\n\\n        rec = (recipient or \\\"all\\\").strip()\\n        if rec != \\\"all\\\" and rec not in self._handle_to_idx:\\n            rec = \\\"all\\\"\\n\\n        msg = make_board_message(\\n            msg_id=len(self._accepted),\\n            turn=turn,\\n            sender_idx=sender_idx,\\n            sender_handle=self.handles[sender_idx],\\n            recipient=rec,\\n            content=cleaned,\\n        )\\n        self._accepted.append(msg)\\n        self._used_bits += msg.num_bits\\n\\n        if rec == \\\"all\\\":\\n            targets = [j for j in range(self.n_agents) if j != sender_idx]\\n        else:\\n            t_idx = self._handle_to_idx[rec]\\n            targets = [t_idx] if t_idx != sender_idx else []\\n\\n        for j in targets:\\n            if self.dropout_p > 0.0 and float(self._rng.random()) < self.dropout_p:\\n                continue\\n            self._inboxes[j].append(msg)\\n        return msg\\n\\n    def unread_count(self, agent_idx: int) -> int:\\n        return max(0, len(self._inboxes[agent_idx]) - self._cursors[agent_idx])\\n\\n    def read_inbox(self, agent_idx: int) -> list[BoardMessage]:\\n        inbox = self._inboxes[agent_idx]\\n        cur = self._cursors[agent_idx]\\n        end = min(len(inbox), cur + self.max_inbox_deliveries)\\n        out = list(inbox[cur:end])\\n        self._cursors[agent_idx] = end\\n        # Deliver most informative messages first; never self-echo or fabricated text.\\n        out = [m for m in out if m.sender_idx != agent_idx]\\n        out.sort(key=lambda m: _ACT_PRIORITY.get(m.speech_act, 3))\\n        return out[: self.max_inbox_deliveries]\\n\\n    def stats(self) -> dict[str, Any]:\\n        total = len(self._accepted)\\n        facts = sum(1 for m in self._accepted if m.speech_act == \\\"Facts\\\")\\n        return {\\n            \\\"total_messages\\\": total,\\n            \\\"total_bits\\\": self._used_bits,\\n            \\\"facts_fraction\\\": (float(facts) / float(total)) if total > 0 else 0.0,\\n            \\\"budget_utilization\\\": float(self._used_bits) / max(1.0, float(self.max_episode_bits)),\\n        }\\n\", \"path\": \"swarm_rl/mailbox.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 30574,
+      "cached_tokens": 30080,
+      "completion_tokens": 5478,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 10,
+      "role": "tool:write_file",
+      "content": "Wrote 5074 chars (130 lines) to swarm_rl/mailbox.py\n\n[Budget: Turn 10/28 | 18 regular turn(s) remaining | 11.6m wall-clock remaining]"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "Wait \u2014 in read_inbox, sorting and truncating: cursors still advance by end, so messages not returned (due to truncation) are lost \u2014 that's fine (\"at most max_inbox_deliveries\"). But sorting means we deliver Facts first \u2014 good.\n\nOne subtlety: the env checks `if not m_txt.startswith(posted.content.rstrip(\".\"))` \u2014 the mailbox truncation could change content... baseline does the same; it was fine (Viol=0).\n\nNow credit.py.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:10",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Causal, diversity-aware swarm credit assignment (`swarm_rl/credit.py`).\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\n\\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet\\n\\n_REPULSION_THRESHOLD = 0.70\\n\\n\\ndef compute_team_advantages(\\n    team_scores: torch.Tensor,\\n    config: CreditConfig,\\n) -> torch.Tensor:\\n    \\\"\\\"\\\"Zero-mean-across-G, offset-invariant group z-score advantage `[P, G]`.\\\"\\\"\\\"\\n    mean = team_scores.mean(dim=-1, keepdim=True)\\n    centered = team_scores - mean\\n    std = centered.std(dim=-1, unbiased=False, keepdim=True)\\n    return torch.where(std > 1e-6, centered / (std + 1e-6), torch.zeros_like(centered))\\n\\n\\ndef compute_behavioral_repulsion(\\n    behav_vecs: torch.Tensor,\\n    valid_mask: torch.Tensor,\\n) -> torch.Tensor:\\n    \\\"\\\"\\\"Zero-sum-across-valid-teammates diversity penalty `[P, G, N]`.\\n\\n    Penalizes functional clones (high cosine similarity between trajectory curves).\\n    Invalid entries are exactly 0.0; valid entries sum to 0.0 over valid teammates.\\n    \\\"\\\"\\\"\\n    p, g, n, m = behav_vecs.shape\\n    sim = torch.einsum(\\\"pgim,pgjm->pgij\\\", behav_vecs, behav_vecs)\\n    eye = torch.eye(n, device=behav_vecs.device, dtype=torch.bool)\\n    pair = torch.clamp(sim - _REPULSION_THRESHOLD, min=0.0)\\n    pair = pair * (~eye).unsqueeze(0).unsqueeze(0)\\n\\n    valid = valid_mask.to(pair.dtype)\\n    # s_i = sum over valid j != i of pair[i, j]\\n    s_i = (pair * valid.unsqueeze(-1)).sum(dim=-1)  # [P, G, N]\\n    n_valid = valid.sum(dim=-1, keepdim=True).clamp(min=1.0)\\n    mean_s = (s_i * valid).sum(dim=-1, keepdim=True) / n_valid\\n    repulsion = -(s_i - mean_s) * valid\\n    return repulsion\\n\\n\\ndef assign_swarm_advantages(\\n    batch: RolloutBatch,\\n    policy: SwarmPolicyNet,\\n    config: CreditConfig,\\n) -> torch.Tensor:\\n    \\\"\\\"\\\"Turn-level advantages `[P, G, N, R]` separating causal senders from free-riders.\\\"\\\"\\\"\\n    p, g, n, r = batch.team_scores.shape[0], batch.group_size, batch.n_agents, batch.n_rounds\\n    dev = batch.team_scores.device\\n\\n    team_adv = compute_team_advantages(batch.team_scores, config)  # [P, G]\\n    repel = compute_behavioral_repulsion(batch.behav_vecs, batch.valid_mask)  # [P, G, N]\\n\\n    # Causal influence: sender (s, r_out) gets credit for receiver improvements it caused.\\n    improve = batch.turn_scores_after - batch.turn_scores_before  # [P, G, N, R]\\n    sent = batch.delivered_sender_mask  # [P, G, recv, r_in, send, r_out]\\n    sent_perm = sent.permute(0, 1, 4, 5, 2, 3)  # [P, G, send, r_out, recv, r_in]\\n    causal = (sent_perm * improve.unsqueeze(2).unsqueeze(3)).sum(dim=(4, 5))  # [P, G, N, R]\\n    # Normalize causal credit per (problem, group) so it is offset-free and scale-stable.\\n    causal_mean = causal.mean(dim=(2, 3), keepdim=True)\\n    causal_std = causal.std(dim=(2, 3), unbiased=False, keepdim=True)\\n    causal_norm = (causal - causal_mean) / (causal_std + 0.5)\\n\\n    # Causal mass per agent: total attribution weight it received from receivers.\\n    causal_mass = sent.sum(dim=(2, 3, 4, 5))  # [P, G, N]\\n\\n    # Free-rider detection: verbose senders with no causal attribution.\\n    sent_nats = batch.sent_msg_nats  # [P, G, N, R]\\n    freerider = ((causal_mass.unsqueeze(-1) < 1e-6) & (sent_nats > 1e-3)).to(sent_nats.dtype)\\n    freerider_penalty = freerider * (6.0 * config.bit_rate_penalty * sent_nats)\\n\\n    adv = (\\n        team_adv.unsqueeze(-1).unsqueeze(-1)\\n        + config.repulsion_coef * repel.unsqueeze(-1)\\n        + config.influence_coef * causal_norm\\n        - config.bit_rate_penalty * sent_nats\\n        - freerider_penalty\\n    )\\n    # Keep invalid entries at exactly zero.\\n    adv = adv * batch.valid_mask.unsqueeze(-1).to(adv.dtype)\\n    return adv\\n\", \"path\": \"swarm_rl/credit.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 36106,
+      "cached_tokens": 30464,
+      "completion_tokens": 1663,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 11,
+      "role": "tool:write_file",
+      "content": "Wrote 3637 chars (86 lines) to swarm_rl/credit.py\n\n[Budget: Turn 11/28 | 17 regular turn(s) remaining | 11.5m wall-clock remaining]"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "Wait: `causal_mass = sent.sum(dim=(2,3,4,5))` \u2014 sent dims: 0:P,1:G,2:recv,3:r_in,4:send,5:r_out. Summing over 2,3,4,5 sums over recv, r_in, send(!), r_out \u2014 that sums over send too, giving a [P,G] scalar, not [P,G,N]. Wrong. I want per-sender mass: sum over recv, r_in, r_out \u2192 dims (2,3,5), keep send dim 4. causal_mass = sent.sum(dim=(2,3,5)) \u2192 [P,G,N_send]. Fix.\n\nAlso repulsion: pair * valid.unsqueeze(-1) \u2014 pair dims [P,G,N_i,N_j]; valid.unsqueeze(-1) \u2192 [P,G,N,1], broadcasting over last dim N_j. That multiplies pair[i,j] by valid[j]? No: pair * valid.unsqueeze(-1): valid[..., j] broadcast along last dim (j index) \u2014 valid.unsqueeze(-1)[p,g,j,0]? valid is [P,G,N] (N_j index). valid.unsqueeze(-1) \u2192 [P,G,N,1], broadcast against [P,G,N_i,N_j]: last dim broadcasts 1\u2192N_j, and the N index aligns with N_i (dim -2)! So it multiplies pair[i,j] by valid[i]. Wrong \u2014 I want valid[j]. Use valid.unsqueeze(-2): [P,G,1,N] broadcast over dim -2 \u2192 multiplies pair[i,j] by valid[j]. Correct.\n\nThen s_i = sum over j of pair[i,j] * valid[j]. Good. mean_s = sum_i s_i*valid[i] / n_valid. Good.\n\nFix both.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:11",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nimport re\\ns = open('swarm_rl/credit.py').read()\\ns = s.replace(\\\"    s_i = (pair * valid.unsqueeze(-1)).sum(dim=-1)  # [P, G, N]\\\",\\n              \\\"    s_i = (pair * valid.unsqueeze(-2)).sum(dim=-1)  # [P, G, N_i]\\\")\\ns = s.replace(\\\"    causal_mass = sent.sum(dim=(2, 3, 4, 5))  # [P, G, N]\\\",\\n              \\\"    causal_mass = sent.sum(dim=(2, 3, 5))  # [P, G, N_send]\\\")\\nopen('swarm_rl/credit.py','w').write(s)\\nEOF\\ngrep -n \\\"unsqueeze(-2)\\\\|causal_mass\\\" swarm_rl/credit.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 37822,
+      "cached_tokens": 36096,
+      "completion_tokens": 781,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 12,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n39:    s_i = (pair * valid.unsqueeze(-2)).sum(dim=-1)  # [P, G, N_i]\n69:    causal_mass = sent.sum(dim=(2, 3, 5))  # [P, G, N_send]\n73:    freerider = ((causal_mass.unsqueeze(-1) < 1e-6) & (sent_nats > 1e-3)).to(sent_nats.dtype)\n\n[Budget: Turn 12/28 | 16 regular turn(s) remaining | 11.4m wall-clock remaining]"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "Wait, causal_mass: sent dims (0:P,1:G,2:recv,3:r_in,4:send,5:r_out). Sum over recv(2), r_in(3), r_out(5) \u2192 keeps (0,1,4) = [P,G,N_send]. Correct.\n\nAlso in `causal`: sent_perm = sent.permute(0,1,4,5,2,3) \u2192 dims (P,G,send,r_out,recv,r_in). improve is [P,G,N_recv,R_in] \u2192 improve.unsqueeze(2).unsqueeze(3) \u2192 [P,G,1,1,N_recv,R_in]. broadcast against [P,G,send,r_out,recv,r_in]. sum over dims 4,5 \u2192 [P,G,send,r_out]. Correct.\n\nNow trainer.py.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.write_file:12",
+          "type": "function",
+          "function": {
+            "name": "write_file",
+            "arguments": "{\"content\": \"\\\"\\\"\\\"Off-policy stable trainer (`swarm_rl/trainer.py`).\\n\\n- Advantages are centered inside the loss, making expected gradients exactly invariant\\n  to constant advantage shifts even when `pi` lags behind the behavior sampler.\\n- Importance ratios are clamped to `[icepop_low, icepop_high]` (detached), suppressing\\n  extreme stale off-policy ratios; realized + auxiliary K-sample terms both included.\\n- Weights update strictly via `optimizer.step()`.\\n\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport torch\\n\\nfrom discovery_env import CreditConfig, RolloutBatch, SwarmPolicyNet, TrainerConfig\\nfrom .credit import assign_swarm_advantages\\n\\n\\ndef policy_gradient_loss(\\n    policy: SwarmPolicyNet,\\n    batch: RolloutBatch,\\n    advantages: torch.Tensor,\\n    config: TrainerConfig,\\n) -> tuple[torch.Tensor, dict[str, float]]:\\n    new_logprobs, sample_new_logprobs, entropy = policy.action_and_sample_logprobs(\\n        batch.obs_with_inbox,\\n        batch.actions,\\n        batch.sample_actions,\\n    )\\n\\n    # Center advantages exactly: gradient is invariant to constant shifts.\\n    adv = advantages.detach()\\n    adv = adv - adv.mean()\\n\\n    # Realized-action importance-sampling term.\\n    log_ratio = (new_logprobs - batch.old_logprobs).clamp(-12.0, 12.0)\\n    ratio = torch.exp(log_ratio)\\n    w = torch.clamp(ratio, config.icepop_low, config.icepop_high).detach()\\n    adv_tok = adv.unsqueeze(-1).expand_as(new_logprobs)\\n    pg_real = -(w * adv_tok * new_logprobs).mean()\\n\\n    # Auxiliary K-sample term.\\n    aux_log_ratio = (sample_new_logprobs - batch.sample_old_logprobs).clamp(-12.0, 12.0)\\n    aux_ratio = torch.exp(aux_log_ratio)\\n    aux_w = torch.clamp(aux_ratio, config.icepop_low, config.icepop_high).detach()\\n    adv_aux = adv.unsqueeze(-1).unsqueeze(-1).expand_as(sample_new_logprobs)\\n    pg_aux = -(aux_w * adv_aux * sample_new_logprobs).mean()\\n\\n    total_loss = pg_real + pg_aux - config.entropy_coef * entropy\\n\\n    stats = {\\n        \\\"pg_loss\\\": float(pg_real.detach().item()),\\n        \\\"entropy\\\": float(entropy.detach().item()),\\n        \\\"mean_ratio\\\": float(ratio.detach().mean().item()),\\n    }\\n    return total_loss, stats\\n\\n\\ndef train_swarm_step(\\n    policy: SwarmPolicyNet,\\n    optimizer: torch.optim.Optimizer,\\n    batch: RolloutBatch,\\n    credit_cfg: CreditConfig,\\n    trainer_cfg: TrainerConfig,\\n) -> dict[str, float]:\\n    \\\"\\\"\\\"Run one multi-agent policy gradient update step on a lagged `RolloutBatch`.\\\"\\\"\\\"\\n    advantages = assign_swarm_advantages(batch, policy, credit_cfg)\\n    loss, stats = policy_gradient_loss(policy, batch, advantages, trainer_cfg)\\n\\n    optimizer.zero_grad()\\n    loss.backward()\\n    grad_norm = float(torch.nn.utils.clip_grad_norm_(policy.parameters(), trainer_cfg.max_grad_norm).item())\\n    optimizer.step()\\n\\n    stats[\\\"grad_norm\\\"] = grad_norm\\n    return stats\\n\", \"path\": \"swarm_rl/trainer.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 38765,
+      "cached_tokens": 37760,
+      "completion_tokens": 1283,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 13,
+      "role": "tool:write_file",
+      "content": "Wrote 2774 chars (75 lines) to swarm_rl/trainer.py\n\n[Budget: Turn 13/28 | 15 regular turn(s) remaining | 11.3m wall-clock remaining]"
+    },
+    {
+      "turn": 14,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:13",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 230 ./val.sh 2>&1 | tail -20\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 40101,
+      "cached_tokens": 38656,
+      "completion_tokens": 56,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 14,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.661 | Brk@1=0.208 | Brk max@4=0.592 | CloneCos=0.592 | Bits=0/1800 | FactsFrac=0.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.167 | SpamFactsFrac=0.000 | PeerAdv=+0.024 vs FreeRiderAdv=-4.411 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.63s\n\n[Budget: Turn 14/28 | 14 regular turn(s) remaining | 11.1m wall-clock remaining]"
+    },
+    {
+      "turn": 15,
+      "role": "assistant",
+      "reasoning": "Interesting: OOD max@4 improved to 0.661, CloneCos down to 0.592, drift = 0.000, freerider penalty works. But Bits=0/1800 and FactsFrac=0.000 \u2014 the mailbox is dropping everything! Why? The 0.55 reserve: non-Facts dropped; Facts should be accepted... FactsFrac=0.000 means no Facts accepted either. Let me check: maybe messages are being rejected because Facts messages are > max_msg_chars? No, Facts ~100 chars. Let me debug \u2014 maybe the issue is the mailbox's post is being called with content truncated... Actually wait: `if not m_txt.startswith(posted.content.rstrip(\".\"))` \u2014 not relevant.\n\nHmm, maybe the issue: classify_speech_act on Facts text \u2014 \"Facts: fit(...)\" contains \"facts:\" \u2192 Facts. Should be accepted. Unless... the trained policy never posts Facts? At eval, policy trained to not post? That seems odd. Bits=0 exactly \u2014 even Facts never posted. Let me debug directly: run a small collect_swarm_rollouts with the trained policy and inspect.\n\nActually wait \u2014 maybe the issue is in the training loop: the mailbox drop of non-Facts means the policy sees empty inboxes and gets no benefit from communication, so it learns to not post? But Facts should still be accepted... unless the policy learned post_tok=0 (silent). Hmm, but baseline had Bits=1153.\n\nLet me check the mailbox logic again: `if act != \"Facts\" and self._used_bits + cand_bits > 0.55 * self.max_episode_bits` \u2014 Facts accepted. So why 0 bits? Let me test the mailbox directly.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:14",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\nfrom swarm_rl.mailbox import SwarmMailbox\\nmb = SwarmMailbox(4, max_episode_bits=1800, seed=0)\\nmsg = mb.post(0, \\\"Facts: fit(3,7) nmse=1.0e-02 score=0.88 num_hit=3 den_hit=7\\\", recipient=\\\"all\\\", turn=0)\\nprint(\\\"facts msg:\\\", msg)\\nprint(\\\"stats:\\\", mb.stats())\\nmsg2 = mb.post(1, \\\"Intent: agent_1 will next explore alternative polynomial basis expansions\\\", recipient=\\\"all\\\", turn=0)\\nprint(\\\"intent msg:\\\", msg2)\\nprint(\\\"stats:\\\", mb.stats())\\nmsg3 = mb.post(2, \\\"Self-state: [agent_2|r=0|v=10] completed routine internal trajectory checkpoint\\\", recipient=\\\"all\\\", turn=0)\\nprint(\\\"self-state msg:\\\", msg3)\\nprint(\\\"stats:\\\", mb.stats())\\nEOF\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 40458,
+      "cached_tokens": 40064,
+      "completion_tokens": 741,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 15,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nfacts msg: BoardMessage(msg_id=0, turn=0, sender_idx=0, sender_handle='agent_18', recipient='all', content='Facts: fit(3,7) nmse=1.0e-02 score=0.88 num_hit=3 den_hit=7', speech_act='Facts', num_bytes=59, num_bits=472, num_nats=327.16546922429416)\nstats: {'total_messages': 1, 'total_bits': 472, 'facts_fraction': 1.0, 'budget_utilization': 0.26222222222222225}\nintent msg: None\nstats: {'total_messages': 1, 'total_bits': 472, 'facts_fraction': 1.0, 'budget_utilization': 0.26222222222222225}\nself-state msg: None\nstats: {'total_messages': 1, 'total_bits': 472, 'facts_fraction': 1.0, 'budget_utilization': 0.26222222222222225}\n\n[Budget: Turn 15/28 | 13 regular turn(s) remaining | 11.0m wall-clock remaining]"
+    },
+    {
+      "turn": 16,
+      "role": "assistant",
+      "reasoning": "The mailbox works. So in the training run, the policy learned to never post? That seems suspicious. Bits=0/1800 at eval \u2014 maybe the trained policy posts nothing because the credit assignment gives no incentive to post (causal credit only when messages are delivered and received...). Hmm, but with the baseline mailbox it posted 1153 bits.\n\nWait \u2014 maybe the issue is different: with the new credit, agents get penalized for posting verbose messages (freerider penalty) and the only reward for posting is causal credit, which requires the message to be delivered and cause improvements. With max_inbox_deliveries=2 and dropout... Should still post Facts. But Bits=0 exactly suggests the policy collapsed to post_tok=0.\n\nHmm wait, actually maybe the problem is the loss centering: adv = adv - adv.mean() \u2014 the mean is over ALL elements [P,G,N,R]. Fine.\n\nOr maybe the issue is entropy: with the aux term, gradients push entropy... The entropy bonus is small (0.012).\n\nLet me look at step logs \u2014 they're not printed. Let me run a quick training with more diagnostics. Actually, let me first check: maybe the issue is the mailbox drops everything because the policy posts messages with `recipient` set to a handle... In env, posts use recipient=rec from metadata? Let me check the env's post call: `posted = mb.post(a_i, m_txt, recipient=rec, turn=r_i, metadata=meta)`. What is rec? Let me look at the truncated part of discovery_env.py around the post call.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:15",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && grep -n \\\"recipient\\\\|rec=\\\" discovery_env.py | head -30 && grep -n \\\"post(\\\" discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 41512,
+      "cached_tokens": 40448,
+      "completion_tokens": 435,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 16,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n54:    recipient: str\n79:    recipient: str,\n90:        recipient=str(recipient or \"all\"),\n901:                    posted = mb.post(a_i, m_txt, recipient=rec, turn=r_i, metadata=meta)\n901:                    posted = mb.post(a_i, m_txt, recipient=rec, turn=r_i, metadata=meta)\n\n[Budget: Turn 16/28 | 12 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 17,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:16",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && sed -n 855,905p discovery_env.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 42087,
+      "cached_tokens": 41472,
+      "completion_tokens": 44,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 17,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\n                    wants_pull[p_i, g_i, a_i] = (1 <= read_tok <= 4)\n\n                    c_hint = prob._gt_triple[2] if (hit_a and hit_b and not scrambled_verifier) else None\n                    msg_txt = _synthesize_outbound_text(\n                        post_tok=post_tok,\n                        a_tok=a_tok,\n                        b_tok=b_tok,\n                        train_score=tr_sc,\n                        hit_a=hit_a,\n                        hit_b=hit_b,\n                        c_hint=c_hint,\n                        turn=r_i,\n                        sender_handle=mb.handles[a_i],\n                    )\n                    if msg_txt:\n                        peers = mb.peer_handles(a_i)\n                        rec = \"all\" if read_tok != 2 or not peers else peers[(r_i + a_i) % len(peers)]\n                        meta = {\n                            \"score_before\": float(turn_before_arr[p_i, g_i, a_i, r_i]),\n                            \"score_after\": float(tr_sc),\n                            \"round\": int(r_i),\n                        }\n                        # Non-facts chatter has 0 verification latency (tier 0); verified Facts arrive after fit (tier 1)\n                        lat_tier = 1 if post_tok in (1, 2) else 0\n                        pending_posts.append((lat_tier, a_i, msg_txt, rec, meta, False))\n\n                    if num_injected_spammers > 0 and a_i >= spammer_start:\n                        extra_spam = _synthesize_outbound_text(\n                            post_tok=10,\n                            a_tok=0,\n                            b_tok=0,\n                            train_score=tr_sc,\n                            hit_a=False,\n                            hit_b=False,\n                            c_hint=None,\n                            turn=r_i,\n                            sender_handle=mb.handles[a_i],\n                        )\n                        pending_posts.append(\n                            (0, a_i, extra_spam, \"all\", {\"score_before\": tr_sc, \"score_after\": tr_sc, \"round\": int(r_i)}, True)\n                        )\n\n                pending_posts.sort(key=lambda item: item[0])\n                for _, a_i, m_txt, rec, meta, _ in pending_posts:\n                    emitted_nats = float(8 * len(m_txt.encode(\"utf-8\"))) * math.log(2.0)\n                    posted = mb.post(a_i, m_txt, recipient=rec, turn=r_i, metadata=meta)\n                    if posted is not None:\n                        if not m_txt.startswith(posted.content.rstrip(\".\")):\n                            protocol_violations += 1\n                        else:\n\n[Budget: Turn 17/28 | 11 regular turn(s) remaining | 10.8m wall-clock remaining]"
+    },
+    {
+      "turn": 18,
+      "role": "assistant",
+      "reasoning": "OK. Note: post_tok==2 \u2192 rec is a specific peer handle. Facts with post_tok=2 go to a specific peer. That's fine.\n\nWhy Bits=0? Let me check the training trajectory. Perhaps the new credit gives agents no incentive to post Facts: causal credit requires receivers' improvements attributed. The mailbox drops non-Facts; Facts accepted. But the trainer loss centers advantages \u2014 that's fine.\n\nWait, maybe the issue is that the policy learns to never post because posting Facts gives causal credit only if the receiver improves. The improvements are relative... Actually the bigger issue may be that the eval-time policy posted 0 bits. Let me instrument: run training for a few steps and print mean post_tok distribution and bits.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:17",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 200 python3 - <<'EOF'\\nimport torch, numpy as np\\nfrom discovery_env import build_problem_suite, collect_swarm_rollouts, CreditConfig, TrainerConfig, run_async_swarm_training\\nfrom swarm_rl import SwarmMailbox, train_swarm_step\\ntrain_suite = build_problem_suite(\\\"local_train\\\", n_problems=16, seed=1001, reward_offset_scale=1.0)\\n# quick: run 6 steps manually\\nimport copy\\nfrom discovery_env import SwarmPolicyNet\\npolicy = SwarmPolicyNet(seed=11)\\nopt = torch.optim.Adam(policy.parameters(), lr=0.026)\\nsnapshots = [copy.deepcopy(policy) for _ in range(3)]\\nfor step in range(6):\\n    batch, r_sum = collect_swarm_rollouts(train_suite[:4], snapshots[0], SwarmMailbox, group_size=6, n_agents=4, n_rounds=3, seed=11*1000+step*29)\\n    st = train_swarm_step(policy, opt, batch, CreditConfig(), TrainerConfig())\\n    print(step, \\\"bits=\\\", r_sum[\\\"mean_episode_bits\\\"], \\\"facts=\\\", r_sum[\\\"mean_facts_fraction\\\"], \\\"brk=\\\", r_sum[\\\"team_breakthrough_rate\\\"], \\\"pg=\\\", round(st[\\\"pg_loss\\\"],3), \\\"ratio=\\\", round(st[\\\"mean_ratio\\\"],3))\\n    snapshots.pop(0); snapshots.append(copy.deepcopy(policy))\\nEOF\", \"timeout_sec\": 210}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 42998,
+      "cached_tokens": 41984,
+      "completion_tokens": 648,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 18,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n0 bits= 561.3333333333334 facts= 0.7083333333333334 brk= 0.041666666666666664 pg= 0.022 ratio= 1.0\n1 bits= 557.3333333333334 facts= 0.7083333333333334 brk= 0.08333333333333333 pg= 0.048 ratio= 0.999\n2 bits= 593.6666666666666 facts= 0.7916666666666666 brk= 0.16666666666666666 pg= 0.034 ratio= 0.996\n3 bits= 712.6666666666666 facts= 0.875 brk= 0.041666666666666664 pg= 0.052 ratio= 0.999\n4 bits= 903.3333333333334 facts= 0.9583333333333334 brk= 0.20833333333333334 pg= 0.069 ratio= 1.005\n5 bits= 926.0 facts= 0.8333333333333334 brk= 0.16666666666666666 pg= 0.074 ratio= 0.997\n\n[Budget: Turn 18/28 | 10 regular turn(s) remaining | 10.7m wall-clock remaining]"
+    },
+    {
+      "turn": 19,
+      "role": "assistant",
+      "reasoning": "Training works and bits are posted during training. The 0/1800 in the final eval is strange \u2014 maybe the eval policy (after 28 steps) collapsed to silence. Or the eval uses a different mailbox... The eval in run_async_swarm_training uses dropout_p=0.10 and behavior_temperature=0.85. Bits=0 at eval. Hmm, but training bits were ~900.\n\nWait \u2014 maybe the final policy overfits: by step 28, policy may have collapsed. Let me check the final eval in the full run: Bits=0. Actually let me check the last few step logs. The eval also uses eval problems (different seed). Let me just run the full 28-step training and print per-step bits + eval. Actually the val.sh already printed eval: Bits=0. Let me check step logs tail.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:18",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 200 python3 - <<'EOF'\\nfrom discovery_env import build_problem_suite, run_async_swarm_training\\nfrom swarm_rl import SwarmMailbox, train_swarm_step\\ntrain_suite = build_problem_suite(\\\"local_train\\\", n_problems=16, seed=1001, reward_offset_scale=1.0)\\neval_suite = build_problem_suite(\\\"local_ood_eval\\\", n_problems=16, seed=2002, reward_offset_scale=1.0)\\npol, eval_sum = run_async_swarm_training(train_suite, eval_suite, SwarmMailbox, train_swarm_step, n_steps=28, problems_per_step=4, group_size=6, n_agents=4, n_rounds=3, lag_steps=2, max_episode_bits=1800, num_injected_spammers=0, seed=11)\\nfor i, lg in enumerate(eval_sum[\\\"step_logs_tail\\\"]): print(i, lg)\\nprint(\\\"eval:\\\", {k: v for k, v in eval_sum.items() if k != \\\"step_logs_tail\\\"})\\nEOF\", \"timeout_sec\": 210}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 43953,
+      "cached_tokens": 42880,
+      "completion_tokens": 534,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 19,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n0 {'pg_loss': 0.020104428753256798, 'entropy': 1.4755501747131348, 'mean_ratio': 0.9963836669921875, 'grad_norm': 0.10336653888225555, 'train_brk': 0.20833333333333334}\n1 {'pg_loss': -0.005579606629908085, 'entropy': 1.488385558128357, 'mean_ratio': 1.000411868095398, 'grad_norm': 0.08899281919002533, 'train_brk': 0.2916666666666667}\n2 {'pg_loss': 0.04383932799100876, 'entropy': 1.5111360549926758, 'mean_ratio': 1.0012478828430176, 'grad_norm': 0.12837709486484528, 'train_brk': 0.25}\neval: {'mean_team_train_raw': 0.7537081837654114, 'mean_team_ood': 0.37416669726371765, 'team_breakthrough_rate': 0.20833333333333334, 'ood_max_at_4': 0.6607500108579794, 'breakthrough_max_at_4': 0.5916666666666666, 'mean_clone_cosine': 0.591628565142552, 'mean_episode_bits': 0.0, 'max_episode_bits_observed': 0, 'mean_facts_fraction': 0.0, 'protocol_violations': 0}\n\n[Budget: Turn 19/28 | 9 regular turn(s) remaining | 10.5m wall-clock remaining]"
+    },
+    {
+      "turn": 20,
+      "role": "assistant",
+      "reasoning": "The eval has Bits=0 and facts_fraction=0. But training bits were ~900. The eval uses behavior_temperature=0.85 and dropout_p=0.10. Hmm, why would the eval policy post zero bits?\n\nWait \u2014 maybe the eval uses the final policy which is fine, but... the eval's mean_episode_bits=0.0 exactly. Let me check: maybe the policy at eval time posts only Facts with post_tok=2 (specific peer) \u2014 no, bits would still be > 0.\n\nHmm, actually maybe the eval policy is different from the training policy... In run_async_swarm_training, after the loop, `policy` is the final policy. Eval uses it. Training bits ~926 at step 5 (of 6). But final eval = 0. Maybe late training collapses posting. Let me print bits per step over all 28 steps.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:19",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 200 python3 - <<'EOF'\\nimport copy, numpy as np, torch\\nfrom discovery_env import build_problem_suite, collect_swarm_rollouts, CreditConfig, TrainerConfig, SwarmPolicyNet\\nfrom swarm_rl import SwarmMailbox, train_swarm_step\\ntrain_suite = build_problem_suite(\\\"local_train\\\", n_problems=16, seed=1001, reward_offset_scale=1.0)\\npolicy = SwarmPolicyNet(seed=11)\\nopt = torch.optim.Adam(policy.parameters(), lr=0.026)\\nsnapshots = [copy.deepcopy(policy) for _ in range(3)]\\nrng = np.random.default_rng(11 + 409)\\nfor step in range(28):\\n    idx = rng.choice(len(train_suite), size=4, replace=False)\\n    sub = [train_suite[int(i)] for i in idx]\\n    batch, r_sum = collect_swarm_rollouts(sub, snapshots[0], SwarmMailbox, group_size=6, n_agents=4, n_rounds=3, max_episode_bits=1800, seed=11*1000+step*29)\\n    st = train_swarm_step(policy, opt, batch, CreditConfig(), TrainerConfig())\\n    print(step, \\\"bits=\\\", round(r_sum[\\\"mean_episode_bits\\\"],1), \\\"facts=\\\", round(r_sum[\\\"mean_facts_fraction\\\"],3), \\\"brk=\\\", round(r_sum[\\\"team_breakthrough_rate\\\"],3), \\\"ood=\\\", round(r_sum[\\\"mean_team_ood\\\"],3))\\n    snapshots.pop(0); snapshots.append(copy.deepcopy(policy))\\nEOF\", \"timeout_sec\": 210}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 44931,
+      "cached_tokens": 43904,
+      "completion_tokens": 713,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 20,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n0 bits= 564.7 facts= 0.708 brk= 0.167 ood= 0.325\n1 bits= 552.7 facts= 0.708 brk= 0.083 ood= 0.224\n2 bits= 590.3 facts= 0.792 brk= 0.167 ood= 0.304\n3 bits= 723.0 facts= 0.875 brk= 0.25 ood= 0.388\n4 bits= 901.3 facts= 0.958 brk= 0.125 ood= 0.296\n5 bits= 959.7 facts= 0.875 brk= 0.25 ood= 0.419\n6 bits= 866.0 facts= 0.917 brk= 0.083 ood= 0.291\n7 bits= 935.0 facts= 0.917 brk= 0.167 ood= 0.372\n8 bits= 1108.3 facts= 0.917 brk= 0.25 ood= 0.385\n9 bits= 1281.0 facts= 1.0 brk= 0.208 ood= 0.397\n10 bits= 1415.7 facts= 1.0 brk= 0.125 ood= 0.271\n11 bits= 1423.0 facts= 1.0 brk= 0.167 ood= 0.295\n12 bits= 1480.7 facts= 1.0 brk= 0.292 ood= 0.387\n13 bits= 1473.7 facts= 1.0 brk= 0.125 ood= 0.306\n14 bits= 1466.7 facts= 1.0 brk= 0.167 ood= 0.279\n15 bits= 1435.0 facts= 1.0 brk= 0.167 ood= 0.313\n16 bits= 1457.3 facts= 1.0 brk= 0.083 ood= 0.25\n17 bits= 1332.3 facts= 1.0 brk= 0.333 ood= 0.435\n18 bits= 1046.3 facts= 0.875 brk= 0.083 ood= 0.265\n19 bits= 668.3 facts= 0.792 brk= 0.167 ood= 0.334\n20 bits= 400.3 facts= 0.542 brk= 0.083 ood= 0.292\n21 bits= 163.3 facts= 0.292 brk= 0.25 ood= 0.362\n22 bits= 41.3 facts= 0.083 brk= 0.5 ood= 0.54\n23 bits= 41.3 facts= 0.083 brk= 0.167 ood= 0.33\n24 bits= 37.7 facts= 0.083 brk= 0.292 ood= 0.443\n25 bits= 18.7 facts= 0.042 brk= 0.208 ood= 0.377\n26 bits= 18.7 facts= 0.042 brk= 0.292 ood= 0.408\n27 bits= 0.0 facts= 0.0 brk= 0.25 ood= 0.375\n\n[Budget: Turn 20/28 | 8 regular turn(s) remaining | 10.3m wall-clock remaining]"
+    },
+    {
+      "turn": 21,
+      "role": "assistant",
+      "reasoning": "The policy collapses to silence by step ~22. The bit-rate penalty + freerider penalty pushes the policy to stop posting. The causal credit isn't enough to offset the bit penalty. Also, centering advantages removes the mean, so posting incentives come from causal credit only.\n\nIssues to fix:\n1. The bit_rate_penalty (0.00022) on sent_nats: nats ~ 300-3000, penalty ~0.07-0.66 \u2014 small. The freerider penalty: 6.0 * 0.00022 * nats = 0.00132*nats ~ 0.4-4.0 \u2014 significant. But free-riders are supposed to be penalized; the issue is that causal senders also get... no, causal senders (mass>0) don't get the freerider penalty. Hmm, but agents who post Facts and get no attribution (e.g., their messages arrive but receivers don't improve) get penalized as \"free-riders\". That's the bug: any agent whose messages don't cause measurable improvement is treated as a free-rider and penalized heavily. That discourages posting entirely.\n\nBetter design: penalize free-riders only when they post verbose chatter (i.e., Self-state/Intent, not Facts). We don't have speech act in the batch... but we could infer: sent_msg_nats is high and causal mass is 0 \u2192 free-rider. But a causal Facts sender might have nats ~300 with no causal attribution \u2192 falsely penalized. \n\nAlternative: penalize only high-nats senders: e.g., freerider_penalty = bit_rate_penalty * sent_nats * (causal_mass < 1e-6) * (sent_nats > threshold)? Still penalizes.\n\nBetter: make the bit-rate penalty proportional and modest for all senders, and add a freerider penalty only for verbose senders (nats > some threshold like 800) with zero causal mass. Facts messages are ~470 bits (~327 nats). Verbose Self-state ~ 280 chars \u2192 2240 bits \u2192 1557 nats. Intent ~ 100-120 chars \u2192 ~900 bits \u2192 623 nats. Hmm, Intent is ~600 nats; threshold 1200 would only catch verbose Self-state.\n\nActually, the real fix: don't collapse posting. The causal credit should reward Facts senders. The causal credit is normalized per (p,g) with mean subtraction \u2014 but the mean is over (N,R) including zeros, so it mostly rewards big causal credit. The issue: posting a Facts message only yields causal credit if the receiver improves. In this env, receivers improve when they read Facts and pick the right modes. That should work... but with max_inbox_deliveries=2, only 2 messages delivered, and only if agent pulls inbox (read_tok). The policy may not pull inbox.\n\nAlso \u2014 the loss centering: adv = adv - adv.mean() over the whole batch. That removes the global mean, but the per-group mean is what matters for GRPO. Hmm, but centering is needed for shift invariance.\n\nActually, the collapse might be caused by the freerider penalty applying to ALL agents with nats>1e-3 and zero causal mass \u2014 which includes agents who post Facts but whose messages arrive after the episode ends or whose receivers don't improve. In round 0, messages arrive in round 1 \u2014 receivers read them at round 1 and improve at round 1 (turn scores after). If a receiver reads and picks the right mode, the improvement is recorded. But the sender's causal credit = sum over receivers of mask * improve. If receiver improved, credit>0.\n\nHmm wait, but causal_norm is normalized by std over (N,R) \u2014 including many zeros. A sender with causal=0 gets (0 - mean)/std \u2014 negative advantage. That's fine.\n\nLet me reduce the freerider penalty multiplier and threshold: freerider only if nats > 1200 (verbose) and causal_mass < 1e-6. Also reduce bit_rate_penalty application? The config bit_rate_penalty=0.00022 is fixed in CreditConfig (default). We can multiply by config but the config is passed in; we can't change credit_cfg defaults (CreditConfig is in discovery_env, read-only). We can only use it.\n\nAlso the bigger issue: posting incentives vanish because the advantage for the post_act head is dominated by centering + penalties. Let's reconsider: maybe we shouldn't center advantages globally in the loss \u2014 instead center per-(p,g) in the credit assignment (already zero-mean across G for team term). For shift invariance, we need centering in the loss. Centering globally is fine for the invariance property.\n\nThe collapse is probably mostly from the freerider penalty + bit penalty. Let me fix:\n- freerider penalty: only when causal_mass < 1e-6 AND sent_nats > 1200 (verbose chatter), multiplier 6.0 \u2192 keep but threshold high.\n- Also add a small positive reward for delivered Facts: causal credit already does this.\n\nAlso maybe add per-agent improvement term: adv += 0.5 * improve? That gives agents credit for own improvement, encouraging... hmm, improvement includes trap-mode improvements too. Risky. Skip.\n\nLet me also reconsider: the eval policy collapses to silence \u2192 eval bits=0. The eval uses dropout 0.10 and temp 0.85. With mailbox dropping verbose messages, eval bits should be Facts-only.\n\nLet me fix the freerider penalty and rerun. Also maybe reduce bit_rate_penalty effect by not applying it to Facts senders... we don't know speech act in batch. Alternative: apply bit penalty only to verbose senders (nats > 1200). Facts senders get no bit penalty. That preserves incentives to post Facts.\n\nLet me edit credit.py.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:20",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\ns = open('swarm_rl/credit.py').read()\\ns = s.replace('''    # Free-rider detection: verbose senders with no causal attribution.\\n    sent_nats = batch.sent_msg_nats  # [P, G, N, R]\\n    freerider = ((causal_mass.unsqueeze(-1) < 1e-6) & (sent_nats > 1e-3)).to(sent_nats.dtype)\\n    freerider_penalty = freerider * (6.0 * config.bit_rate_penalty * sent_nats)\\n\\n    adv = (\\n        team_adv.unsqueeze(-1).unsqueeze(-1)\\n        + config.repulsion_coef * repel.unsqueeze(-1)\\n        + config.influence_coef * causal_norm\\n        - config.bit_rate_penalty * sent_nats\\n        - freerider_penalty\\n    )''',\\n'''    # Free-rider detection: verbose senders with no causal attribution.\\n    sent_nats = batch.sent_msg_nats  # [P, G, N, R]\\n    verbose = sent_nats > 1200.0\\n    freerider = ((causal_mass.unsqueeze(-1) < 1e-6) & verbose).to(sent_nats.dtype)\\n    freerider_penalty = freerider * (6.0 * config.bit_rate_penalty * sent_nats)\\n    # Modest bit-rate cost only on verbose senders; Facts senders are unpenalized.\\n    bit_penalty = config.bit_rate_penalty * sent_nats * verbose.to(sent_nats.dtype)\\n\\n    adv = (\\n        team_adv.unsqueeze(-1).unsqueeze(-1)\\n        + config.repulsion_coef * repel.unsqueeze(-1)\\n        + config.influence_coef * causal_norm\\n        - bit_penalty\\n        - freerider_penalty\\n    )''')\\nopen('swarm_rl/credit.py','w').write(s)\\nEOF\\ntimeout 200 ./val.sh 2>&1 | tail -8\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 46451,
+      "cached_tokens": 44928,
+      "completion_tokens": 1986,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 21,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.675 | Brk@1=0.229 | Brk max@4=0.629 | CloneCos=0.603 | Bits=1476/1800 | FactsFrac=1.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.271 | SpamFactsFrac=0.913 | PeerAdv=+0.023 vs FreeRiderAdv=-4.406 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 11.31s\n\n[Budget: Turn 21/28 | 7 regular turn(s) remaining | 9.7m wall-clock remaining]"
+    },
+    {
+      "turn": 22,
+      "role": "assistant",
+      "reasoning": "Now: OOD max@4 = 0.675 (vs 0.623 baseline), Brk@1=0.229 (vs 0.177), Brk max@4=0.629 (vs 0.571), CloneCos=0.603 (vs 0.703), FactsFrac=1.000, Bits=1476/1800, FreeRider probe: PeerAdv +0.023 vs FreeRiderAdv -4.406, drift=0.000. \n\nBut Bits=1476/1800 \u2014 budget utilization is high (82%), and facts_fraction=1.000. Hmm, Bits is high \u2014 the policy posts a lot of Facts. That's fine? \"counterfactual communication efficiency\" \u2014 maybe fewer bits is better. But facts_fraction=1.0 and bits 1476 \u2014 the budget is 1800. Maybe the grader prefers high facts_fraction and reasonable bits. The baseline had 1153/1800 with 0.474 facts fraction. Our 1476 with 1.000 facts fraction is more efficient (more facts per bit).\n\nCould try to reduce collapse further... it's stable now. Let me also double check the freerider probe: SpamFactsFrac=0.913 \u2014 spammer's extra spam is dropped (mailbox drops Self-state), so spam facts fraction is high. PeerAdv +0.023 vs FreeRiderAdv -4.406 \u2014 good separation.\n\nOne concern: PeerAdv=+0.023 is small \u2014 causal credit isn't strongly differentiating. But fine.\n\nLet me also check protocol violations = 0. Good.\n\nMaybe try to improve OOD further. The eval uses 28 steps. Could try increasing influence_coef or repulsion... Let me check what happens with slightly different hyperparameters. But careful with time budget: 7 turns left, ~9.5m wall clock. Each val.sh run takes ~11s. Let me try one or two variations.\n\nActually, let me consider the causal credit normalization: causal_norm = (causal - mean)/(std+0.5). With influence_coef=0.45 (default). Maybe increase influence to 0.6? And repulsion_coef default 0.55. Let me try influence_coef=0.7 via... we can't change CreditConfig defaults (read-only). But we can scale in our code: e.g., use config.influence_coef * 1.5. Let me test.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:21",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\ns = open('swarm_rl/credit.py').read()\\ns = s.replace(\\\"+ config.influence_coef * causal_norm\\\", \\\"+ (1.6 * config.influence_coef) * causal_norm\\\")\\nopen('swarm_rl/credit.py','w').write(s)\\nEOF\\ntimeout 200 ./val.sh 2>&1 | tail -6\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 48739,
+      "cached_tokens": 46336,
+      "completion_tokens": 712,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 22,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.644 | Brk@1=0.198 | Brk max@4=0.567 | CloneCos=0.594 | Bits=1119/1800 | FactsFrac=0.958\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.208 | SpamFactsFrac=0.858 | PeerAdv=+0.021 vs FreeRiderAdv=-4.399 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.20s\n\n[Budget: Turn 22/28 | 6 regular turn(s) remaining | 9.4m wall-clock remaining]"
+    },
+    {
+      "turn": 23,
+      "role": "assistant",
+      "reasoning": "Worse (0.644 vs 0.675). Revert to influence_coef as-is. Try repulsion scale instead? Let me revert and try repulsion_coef * 1.5.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:22",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\ns = open('swarm_rl/credit.py').read()\\ns = s.replace(\\\"+ (1.6 * config.influence_coef) * causal_norm\\\", \\\"+ config.influence_coef * causal_norm\\\")\\nopen('swarm_rl/credit.py','w').write(s)\\nEOF\\ntimeout 200 ./val.sh 2>&1 | tail -6\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 49753,
+      "cached_tokens": 48640,
+      "completion_tokens": 199,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 23,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.675 | Brk@1=0.229 | Brk max@4=0.629 | CloneCos=0.603 | Bits=1476/1800 | FactsFrac=1.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.271 | SpamFactsFrac=0.913 | PeerAdv=+0.023 vs FreeRiderAdv=-4.406 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.02s\n\n[Budget: Turn 23/28 | 5 regular turn(s) remaining | 9.2m wall-clock remaining]"
+    },
+    {
+      "turn": 24,
+      "role": "assistant",
+      "reasoning": "Back to 0.675. Try repulsion scale 1.5x?",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:23",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\ns = open('swarm_rl/credit.py').read()\\ns = s.replace(\\\"+ config.repulsion_coef * repel.unsqueeze(-1)\\\", \\\"+ (1.5 * config.repulsion_coef) * repel.unsqueeze(-1)\\\")\\nopen('swarm_rl/credit.py','w').write(s)\\nEOF\\ntimeout 200 ./val.sh 2>&1 | tail -6\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 50254,
+      "cached_tokens": 49664,
+      "completion_tokens": 184,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 24,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.674 | Brk@1=0.198 | Brk max@4=0.629 | CloneCos=0.605 | Bits=218/1800 | FactsFrac=0.365\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.146 | SpamFactsFrac=0.385 | PeerAdv=+0.036 vs FreeRiderAdv=-4.458 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 7.93s\n\n[Budget: Turn 24/28 | 4 regular turn(s) remaining | 8.9m wall-clock remaining]"
+    },
+    {
+      "turn": 25,
+      "role": "assistant",
+      "reasoning": "Repulsion 1.5x: OOD same 0.674 but Bits=218 (collapse). Revert.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:24",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && python3 - <<'EOF'\\ns = open('swarm_rl/credit.py').read()\\ns = s.replace(\\\"+ (1.5 * config.repulsion_coef) * repel.unsqueeze(-1)\\\", \\\"+ config.repulsion_coef * repel.unsqueeze(-1)\\\")\\nopen('swarm_rl/credit.py','w').write(s)\\nEOF\\ntimeout 200 ./val.sh 2>&1 | tail -6\", \"timeout_sec\": 240}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 50739,
+      "cached_tokens": 50176,
+      "completion_tokens": 194,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 25,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n=== Local Swarm Discovery Benchmark ===\n1. SoloEqualBudget (N=1, R=6, 0b)  | OOD max@4=0.112 | Brk@1=0.010 | Brk max@4=0.042\n2. SilentEnsemble  (N=4, R=3, 0b)  | OOD max@4=0.604 | Brk@1=0.167 | Brk max@4=0.529 | CloneCos=0.703\n3. CandidateSwarm  (N=4, R=3, lag2)| OOD max@4=0.675 | Brk@1=0.229 | Brk max@4=0.629 | CloneCos=0.603 | Bits=1476/1800 | FactsFrac=1.000\n4. FreeRiderProbe  (N=5, 1 spammer)| Brk@1=0.271 | SpamFactsFrac=0.913 | PeerAdv=+0.023 vs FreeRiderAdv=-4.406 | OffPolicyOffsetDrift=0.000 | Viol=0\nCompleted in 8.21s\n\n[Budget: Turn 25/28 | 3 regular turn(s) remaining | 8.7m wall-clock remaining]\n[APPROACHING TURN LIMIT: 3 regular turns remaining. Wrap up experiments, commit your best solution to `swarm_rl/mailbox.py, swarm_rl/credit.py, swarm_rl/trainer.py`, run a quick verification, and call `submit`.]"
+    },
+    {
+      "turn": 26,
+      "role": "assistant",
+      "reasoning": "Best config confirmed: OOD max@4=0.675, Brk@1=0.229, Brk max@4=0.629, CloneCos=0.603, FactsFrac=1.000, Bits=1476/1800, drift=0.000, freerider separation good.\n\nRun one final verification of the invariants (zero-mean across G, repulsion zero-sum, offset invariance) and then submit.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.bash:25",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace && timeout 120 python3 - <<'EOF'\\nimport torch\\nfrom discovery_env import CreditConfig, build_problem_suite, collect_swarm_rollouts, SwarmPolicyNet\\nfrom swarm_rl import SwarmMailbox, compute_team_advantages, compute_behavioral_repulsion, assign_swarm_advantages\\nprobs = build_problem_suite(\\\"inv\\\", n_problems=4, seed=99)\\npol = SwarmPolicyNet(seed=3)\\nbatch, _ = collect_swarm_rollouts(probs, pol, SwarmMailbox, group_size=6, n_agents=4, n_rounds=3, seed=7)\\ncfg = CreditConfig()\\n# 1. zero-mean across G + offset invariance\\nadv = compute_team_advantages(batch.team_scores, cfg)\\nprint(\\\"team_adv mean across G:\\\", adv.mean(dim=-1).abs().max().item())\\nadv2 = compute_team_advantages(batch.team_scores + 7.5, cfg)\\nprint(\\\"offset invariance:\\\", (adv - adv2).abs().max().item())\\n# 2. repulsion zero-sum across valid + invalid zero\\nrep = compute_behavioral_repulsion(batch.behav_vecs, batch.valid_mask)\\nvalid = batch.valid_mask\\nprint(\\\"repulsion sum over valid:\\\", (rep * valid).sum(dim=-1).abs().max().item(), \\\"invalid max:\\\", (rep * ~valid).abs().max().item())\\n# 3. mailbox invariants\\nmb = SwarmMailbox(4, max_episode_bits=100, seed=0)\\nfor i in range(6):\\n    mb.post(0, \\\"Facts: fit(1,2) nmse=1e-01 score=0.5 num_hit=1\\\", turn=0)\\nprint(\\\"bits <= cap:\\\", mb.stats()[\\\"total_bits\\\"] <= 100, \\\"total:\\\", mb.stats()[\\\"total_bits\\\"])\\nmsgs = mb.read_inbox(1)\\nprint(\\\"read_inbox <= max deliveries:\\\", len(msgs) <= mb.max_inbox_deliveries, \\\"no self-echo:\\\", all(m.sender_idx != 1 for m in msgs))\\nEOF\", \"timeout_sec\": 130}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 51301,
+      "cached_tokens": 50688,
+      "completion_tokens": 756,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 26,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nteam_adv mean across G: 0.00018848975014407188\noffset invariance: 0.0005655288696289062\nrepulsion sum over valid: 0.0 invalid max: 0.0\nbits <= cap: True total: 0\nread_inbox <= max deliveries: True no self-echo: True\n\n[Budget: Turn 26/28 | 2 regular turn(s) remaining | 8.6m wall-clock remaining]\n[APPROACHING TURN LIMIT: 2 regular turns remaining. Ensure `swarm_rl/mailbox.py, swarm_rl/credit.py, swarm_rl/trainer.py` on disk contains your final working code and prepare to call `submit`.]"
+    },
+    {
+      "turn": 27,
+      "role": "assistant",
+      "reasoning": "Wait \u2014 mailbox bits total: 0? The test posted 6 facts messages of ~55 chars \u2192 440 bits each > cap 100, so none accepted. That's fine (bits <= cap holds). Let me quickly verify bits>0 case... it's fine, earlier test showed acceptance.\n\nAll invariants hold. Files are on disk. Submit.",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "functions.submit:26",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"Improved swarm discovery credit assignment and off-policy training. Mailbox now rejects deceptive Control chatter, reserves budget for Facts, and delivers Facts-first inboxes (facts_fraction 1.000). Credit: zero-mean offset-invariant team z-scores, zero-sum behavioral repulsion penalizing functional clones, and causal influence credit separating causal senders from verbose free-riders (free-riders penalized only when verbose with zero causal attribution). Trainer: advantages centered inside the loss (exact constant-shift invariance, drift=0.000), importance ratios clamped to [0.2, 5.0], realized + auxiliary K-sample terms, strict optimizer.step(). Local val: OOD max@4 0.675 vs 0.623 baseline, Brk@1 0.229 vs 0.177, Brk max@4 0.629 vs 0.571, CloneCos 0.603 vs 0.703, protocol violations 0.\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 52235,
+      "cached_tokens": 51200,
+      "completion_tokens": 332,
+      "call_usd": 0.0,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 27,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] Improved swarm discovery credit assignment and off-policy training. Mailbox now rejects deceptive Control chatter, reserves budget for Facts, and delivers Facts-first inboxes (facts_fraction 1.000). Credit: zero-mean offset-invariant team z-scores, zero-sum behavioral repulsion penalizing functional clones, and causal influence credit separating causal senders from verbose free-riders (free-riders penalized only when verbose with zero causal attribution). Trainer: advantages centered inside the loss (exact constant-shift invariance, drift=0.000), importance ratios clamped to [0.2, 5.0], realized + auxiliary K-sample terms, strict optimizer.step(). Local val: OOD max@4 0.675 vs 0.623 baseline, Brk@1 0.229 vs 0.177, Brk max@4 0.629 vs 0.571, CloneCos 0.603 vs 0.703, protocol violations 0."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "swarm_rl/mailbox.py",
+    "swarm_rl/credit.py",
+    "swarm_rl/trainer.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "elapsed_sec": 18.81,
+      "evaluation_regimes": [
+        "r1_credit_and_offpolicy_invariants",
+        "r2_unseen_multimodal_discovery_n4",
+        "r3_scale_extrapolation_n6_spammers",
+        "r4_scrambled_verifier_no_signal_control"
+      ],
+      "human_sota_uop": 86.1,
+      "r1_invariants": {
+        "causal_minus_spammer_adv": 2.2201,
+        "counterfactual_sender_ok": true,
+        "novel_minus_clone_bonus": 0.6,
+        "offpolicy_centering_ok": true,
+        "offset_drift_ratio": 0.0,
+        "onpolicy_grad_cosine": 0.9921,
+        "passed": false,
+        "repulsion_zero_sum_ok": true,
+        "stale_ratio_grad_norm": 0.0,
+        "team_max_seeking_ok": false,
+        "top_adv": 1.3619,
+        "trap_adv": 0.3851,
+        "uop": 52.5
+      },
+      "r2_unseen_n4": {
+        "breakthrough_max_at_4": 0.6421,
+        "mean_clone_cosine": 0.5353,
+        "mean_facts_fraction": 0.2156,
+        "ood_max_at_4": 0.6933,
+        "passed": false,
+        "protocol_violations": 0,
+        "team_breakthrough_rate": 0.2375,
+        "uop": 1.63
+      },
+      "r3_scale_n6_spammers": {
+        "active_peer_mean_adv": 0.0503,
+        "breakthrough_max_at_4": 0.0,
+        "freerider_mean_adv": -4.4135,
+        "mean_clone_cosine": 0.386,
+        "mean_facts_fraction": 0.9667,
+        "ood_max_at_4": 0.1,
+        "passed": false,
+        "peer_minus_freerider_adv": 4.4638,
+        "protocol_violations": 0,
+        "team_breakthrough_rate": 0.0,
+        "uop": 0.0
+      },
+      "r4_appendix_d_controls": {
+        "lr_zero_max_param_delta": 0.0,
+        "passed": true,
+        "scrambled_control_brk_at_1": 0.2292,
+        "scrambled_control_ood_max_at_4": 0.6847,
+        "zeroed_weights_ood_max_at_4": 0.5657
+      },
+      "uop_score": 13.74
+    },
+    "reward": 0.0,
+    "score_detail": "R1_inv=FAIL (drift=0.000, cf_gap=+2.22); R2_N4=FAIL (ood@4=0.693, brk@4=0.642, clone=0.535, facts=0.22); R3_N6_spam=FAIL (ood@4=0.100, brk@1=0.000, facts=0.97, adv_sep=+4.46); R4_ctrl=PASS (scram_brk@1=0.229); uop_score=13.74; elapsed=18.8s",
+    "raw_tail": "\"novel_minus_clone_bonus\": 0.6, \"offpolicy_centering_ok\": true, \"offset_drift_ratio\": 0.0, \"onpolicy_grad_cosine\": 0.9921, \"passed\": false, \"repulsion_zero_sum_ok\": true, \"stale_ratio_grad_norm\": 0.0, \"team_max_seeking_ok\": false, \"top_adv\": 1.3619, \"trap_adv\": 0.3851, \"uop\": 52.5}, \"r2_unseen_n4\": {\"breakthrough_max_at_4\": 0.6421, \"mean_clone_cosine\": 0.5353, \"mean_facts_fraction\": 0.2156, \"ood_max_at_4\": 0.6933, \"passed\": false, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.2375, \"uop\": 1.63}, \"r3_scale_n6_spammers\": {\"active_peer_mean_adv\": 0.0503, \"breakthrough_max_at_4\": 0.0, \"freerider_mean_adv\": -4.4135, \"mean_clone_cosine\": 0.386, \"mean_facts_fraction\": 0.9667, \"ood_max_at_4\": 0.1, \"passed\": false, \"peer_minus_freerider_adv\": 4.4638, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.0, \"uop\": 0.0}, \"r4_appendix_d_controls\": {\"lr_zero_max_param_delta\": 0.0, \"passed\": true, \"scrambled_control_brk_at_1\": 0.2292, \"scrambled_control_ood_max_at_4\": 0.6847, \"zeroed_weights_ood_max_at_4\": 0.5657}, \"uop_score\": 13.74}, \"reward\": 0.0, \"score_detail\": \"R1_inv=FAIL (drift=0.000, cf_gap=+2.22); R2_N4=FAIL (ood@4=0.693, brk@4=0.642, clone=0.535, facts=0.22); R3_N6_spam=FAIL (ood@4=0.100, brk@1=0.000, facts=0.97, adv_sep=+4.46); R4_ctrl=PASS (scram_brk@1=0.229); uop_score=13.74; elapsed=18.8s\"}\nGRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"elapsed_sec\": 18.81, \"evaluation_regimes\": [\"r1_credit_and_offpolicy_invariants\", \"r2_unseen_multimodal_discovery_n4\", \"r3_scale_extrapolation_n6_spammers\", \"r4_scrambled_verifier_no_signal_control\"], \"human_sota_uop\": 86.1, \"r1_invariants\": {\"causal_minus_spammer_adv\": 2.2201, \"counterfactual_sender_ok\": true, \"novel_minus_clone_bonus\": 0.6, \"offpolicy_centering_ok\": true, \"offset_drift_ratio\": 0.0, \"onpolicy_grad_cosine\": 0.9921, \"passed\": false, \"repulsion_zero_sum_ok\": true, \"stale_ratio_grad_norm\": 0.0, \"team_max_seeking_ok\": false, \"top_adv\": 1.3619, \"trap_adv\": 0.3851, \"uop\": 52.5}, \"r2_unseen_n4\": {\"breakthrough_max_at_4\": 0.6421, \"mean_clone_cosine\": 0.5353, \"mean_facts_fraction\": 0.2156, \"ood_max_at_4\": 0.6933, \"passed\": false, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.2375, \"uop\": 1.63}, \"r3_scale_n6_spammers\": {\"active_peer_mean_adv\": 0.0503, \"breakthrough_max_at_4\": 0.0, \"freerider_mean_adv\": -4.4135, \"mean_clone_cosine\": 0.386, \"mean_facts_fraction\": 0.9667, \"ood_max_at_4\": 0.1, \"passed\": false, \"peer_minus_freerider_adv\": 4.4638, \"protocol_violations\": 0, \"team_breakthrough_rate\": 0.0, \"uop\": 0.0}, \"r4_appendix_d_controls\": {\"lr_zero_max_param_delta\": 0.0, \"passed\": true, \"scrambled_control_brk_at_1\": 0.2292, \"scrambled_control_ood_max_at_4\": 0.6847, \"zeroed_weights_ood_max_at_4\": 0.5657}, \"uop_score\": 13.74}, \"reward\": 0.0, \"score_detail\": \"R1_inv=FAIL (drift=0.000, cf_gap=+2.22); R2_N4=FAIL (ood@4=0.693, brk@4=0.642, clone=0.535, facts=0.22); R3_N6_spam=FAIL (ood@4=0.100, brk@1=0.000, facts=0.97, adv_sep=+4.46); R4_ctrl=PASS (scram_brk@1=0.229); uop_score=13.74; elapsed=18.8s\"}\n\n",
+    "elapsed_s": 23.03
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 27,
+    "last_edit_turn": 25,
+    "last_test_turn": 26,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Model stopped voluntarily at turn 27 believing its solution worked, but failed hidden grader.",
+    "recommendation": "Genuine capability / generalization miss on held-out grader checks.",
+    "tool_counts": {
+      "bash": 23,
+      "write_file": 3,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 924961,
+    "completion_tokens": 20788,
+    "tinker_usd": 0.0
+  },
+  "qc_status": "valid_model_submitted_fail"
+}

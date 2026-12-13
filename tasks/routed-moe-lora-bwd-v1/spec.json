@@ -1,0 +1,8 @@
+{
+  "id": "routed-moe-lora-bwd-v1",
+  "source": "SGLang & Miles & Halo (4-bit frozen MoE + multi-adapter variable-rank Shared-Outer LoRA fwd+bwd)",
+  "editable_files": ["routed_lora_bwd.py"],
+  "timeout_sec": 900,
+  "max_turns": 25,
+  "gpu": "L4"
+}

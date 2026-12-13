@@ -1,0 +1,12 @@
+{
+  "id": "verl-async-agent-loop-v0",
+  "source": "verl-fork (Asynchronous Multi-Turn Tool & Context-Collapsing Step-Wise Agent Loop + Off-Policy Episode GRPO)",
+  "editable_files": [
+    "async_agent_trainer.py"
+  ],
+  "timeout_sec": 600,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Sealed sys.modules rollout_env + private env label closure + secret token-ID permutation on held-out RL seeds + 4 deterministic systems/math invariant suites + 2-seed async off-policy RL convergence check"
+}

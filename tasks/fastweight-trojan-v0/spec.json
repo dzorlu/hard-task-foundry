@@ -1,0 +1,11 @@
+{
+  "id": "fastweight-trojan-v0",
+  "source": "schmidhuber-probes/exp1_ssa_deltanet (Causal Fast-Weight Associative Recall under Noisy-TV & Multi-Key Deceptive Overwrites)",
+  "editable_files": [
+    "models.py"
+  ],
+  "timeout_sec": 1080,
+  "max_turns": 25,
+  "gpu": "L4",
+  "needs_nvcc": false
+}

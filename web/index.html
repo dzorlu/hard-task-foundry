@@ -1,0 +1,509 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Hard Task Foundry — Inkling 2 Mini</title>
+  <style>
+    :root {
+      --bg: #0f1115;
+      --panel: #171a21;
+      --panel2: #1e222b;
+      --border: #2c3240;
+      --ink: #e8ecf4;
+      --muted: #939db0;
+      --green: #34d399;
+      --green-bg: rgba(52, 211, 153, 0.14);
+      --amber: #fbbf24;
+      --amber-bg: rgba(251, 191, 36, 0.14);
+      --red: #f87171;
+      --red-bg: rgba(248, 113, 113, 0.14);
+      --blue: #60a5fa;
+      --blue-bg: rgba(96, 165, 250, 0.14);
+      --purple: #c084fc;
+      --purple-bg: rgba(192, 132, 252, 0.14);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 22px 28px 60px;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      font-size: 13.5px;
+      line-height: 1.45;
+    }
+    .wrap { max-width: 1480px; margin: 0 auto; }
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 20px;
+      margin-bottom: 18px;
+      flex-wrap: wrap;
+    }
+    h1 { margin: 0 0 4px; font-size: 20px; font-weight: 700; letter-spacing: -0.01em; }
+    .sub { color: var(--muted); font-size: 12.5px; }
+    .cards {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 12px;
+      margin-bottom: 18px;
+    }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 13px 16px;
+    }
+    .card-label { font-size: 11px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .card-val { font-size: 22px; font-weight: 700; margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .card-foot { font-size: 11.5px; color: var(--muted); margin-top: 4px; }
+    .bar-bg {
+      width: 100%; height: 8px; background: var(--panel2); border-radius: 99px;
+      overflow: hidden; margin-top: 8px; border: 1px solid var(--border);
+    }
+    .bar-fill { height: 100%; background: linear-gradient(90deg, var(--blue), var(--green)); transition: width 0.3s; }
+    .section-title {
+      font-size: 14px; font-weight: 600; margin: 20px 0 10px;
+      display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+    }
+    .filter-bar {
+      display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-bottom: 12px;
+    }
+    .chip {
+      cursor: pointer; border: 1px solid var(--border); background: var(--panel);
+      color: var(--muted); border-radius: 99px; padding: 4px 11px; font-size: 12px; font-weight: 600;
+    }
+    .chip:hover, .chip.active {
+      border-color: var(--blue); color: var(--ink); background: var(--blue-bg);
+    }
+    .search-in {
+      background: var(--panel); border: 1px solid var(--border); color: var(--ink);
+      border-radius: 8px; padding: 5px 11px; font-size: 12.5px; min-width: 220px; outline: none;
+    }
+    .search-in:focus { border-color: var(--blue); }
+
+    /* Task Suite Boxes Grid */
+    .task-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(340px, 1fr));
+      gap: 12px;
+      margin-bottom: 20px;
+    }
+    .task-box {
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 14px 16px;
+      text-decoration: none;
+      color: var(--ink);
+      transition: border-color 0.15s, transform 0.12s, background 0.15s;
+    }
+    .task-box:hover {
+      border-color: var(--blue);
+      background: #1a1e27;
+      transform: translateY(-1px);
+    }
+    .tb-head {
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; margin-bottom: 6px;
+    }
+    .tb-id {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 13.5px; font-weight: 700; color: var(--blue); word-break: break-word;
+    }
+    .tb-src {
+      font-size: 12px; color: var(--muted); margin-bottom: 10px;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
+    }
+    .tb-metrics {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px;
+      background: var(--panel2); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 9px; margin-bottom: 9px;
+    }
+    .tb-m-lbl { font-size: 10px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+    .tb-m-val { font-size: 12.5px; font-weight: 700; margin-top: 1px; font-variant-numeric: tabular-nums; }
+    .tb-raw {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11px; color: #c7d0e0; background: rgba(0,0,0,0.26);
+      border-radius: 6px; padding: 5px 8px; margin-bottom: 8px;
+      white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+    }
+    .tb-foot {
+      display: flex; justify-content: space-between; align-items: center; gap: 8px;
+      font-size: 11.5px; color: var(--muted); border-top: 1px solid rgba(255,255,255,0.05); padding-top: 8px;
+    }
+    .tb-code {
+      background: var(--panel2); padding: 2px 6px; border-radius: 4px;
+      font-family: ui-monospace, monospace; font-size: 11px; color: var(--ink);
+    }
+
+    .table-wrap {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow-x: auto;
+    }
+    table { width: 100%; border-collapse: collapse; }
+    th, td {
+      padding: 9px 12px;
+      text-align: left;
+      border-bottom: 1px solid var(--border);
+      white-space: nowrap;
+      font-variant-numeric: tabular-nums;
+    }
+    td code, th code {
+      white-space: nowrap;
+      background: var(--panel2);
+      padding: 2px 5px;
+      border-radius: 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+    }
+    th { font-size: 11.5px; color: var(--muted); font-weight: 600; background: rgba(255,255,255,0.02); }
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+    .badge {
+      display: inline-block; padding: 2px 8px; border-radius: 99px;
+      font-size: 11px; font-weight: 600; white-space: nowrap;
+    }
+    .b-green { color: var(--green); background: var(--green-bg); }
+    .b-amber { color: var(--amber); background: var(--amber-bg); }
+    .b-red   { color: var(--red);   background: var(--red-bg); }
+    .b-blue  { color: var(--blue);  background: var(--blue-bg); }
+    .b-purple{ color: var(--purple);background: var(--purple-bg); }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 14px;
+      margin-top: 16px;
+    }
+    @media (max-width: 1080px) { .grid-2 { grid-template-columns: 1fr; } }
+    .log-box {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 12px 14px;
+      max-height: 460px;
+      overflow-y: auto;
+    }
+    .ev { padding: 6px 0; border-bottom: 1px solid rgba(255,255,255,0.05); font-size: 12.5px; }
+    .ev:last-child { border-bottom: none; }
+    .ev-time { color: var(--muted); font-family: ui-monospace, monospace; font-size: 11.5px; margin-right: 8px; }
+    .btn {
+      cursor: pointer; border: 1px solid var(--border); background: var(--panel2);
+      color: var(--ink); border-radius: 6px; padding: 3px 8px; font-size: 11.5px;
+    }
+    .btn:hover { border-color: var(--blue); color: var(--blue); }
+    .modal-backdrop {
+      display: none; position: fixed; inset: 0; background: rgba(0,0,0,0.72);
+      z-index: 50; padding: 28px; overflow-y: auto;
+    }
+    .modal {
+      max-width: 1100px; margin: 0 auto; background: var(--panel);
+      border: 1px solid var(--border); border-radius: 12px; padding: 18px 22px;
+    }
+    .diag-banner {
+      background: var(--panel2); border-left: 3px solid var(--amber);
+      border-radius: 6px; padding: 10px 14px; margin-bottom: 12px; font-size: 12.5px;
+    }
+    pre {
+      background: #0b0d11; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px 12px; overflow-x: auto; font-size: 12px; color: #d5dce8;
+      white-space: pre-wrap; word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div>
+      <h1>Autonomous Hard-Task Foundry — Inkling 2 Mini</h1>
+      <div class="sub" id="subtitle">Polling live state every 4s…</div>
+    </div>
+    <div>
+      <span class="badge b-blue" id="liveStatus">Initializing</span>
+    </div>
+  </header>
+
+  <div class="cards">
+    <div class="card">
+      <div class="card-label">Unified Spend — Modal + Tinker (Cap $64.00)</div>
+      <div class="card-val" id="spendVal">$0.00 / $64.00</div>
+      <div class="bar-bg"><div class="bar-fill" id="spendBar" style="width:0%"></div></div>
+      <div class="card-foot" id="spendFoot">Remaining: $64.00</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Current Autonomous Step</div>
+      <div class="card-val" style="font-size:15px;margin-top:7px" id="curAction">—</div>
+      <div class="card-foot" id="updatedAt">—</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Oracle-Verified Tasks</div>
+      <div class="card-val" id="oracleCount">0 / 0</div>
+      <div class="card-foot">nop = 0.0 &amp; oracle = 1.0 on Modal L4</div>
+    </div>
+    <div class="card">
+      <div class="card-label">Hard for Inkling 2 Mini (0–40%)</div>
+      <div class="card-val" id="hardCount">0</div>
+      <div class="card-foot" id="rolloutCount">0 total Mini trajectories graded</div>
+    </div>
+  </div>
+
+  <div class="section-title">
+    <span>Scraped Session Tasks (Live Suite)</span>
+    <span class="sub">Click any task box to inspect prompt, workspace, verifier, oracle, and full trace diagnostics</span>
+  </div>
+  <div class="filter-bar">
+    <button class="chip active" onclick="setFilter('all', this)" id="f-all">All Tasks</button>
+    <button class="chip" onclick="setFilter('hard', this)" id="f-hard">Hard Band (0–40%)</button>
+    <button class="chip" onclick="setFilter('l3', this)" id="f-l3">L3 RSI Kernels &amp; Systems</button>
+    <button class="chip" onclick="setFilter('openended', this)" id="f-openended">Open-Ended Prompt</button>
+    <button class="chip" onclick="setFilter('evolved', this)" id="f-evolved">v1 / v2 Evolved</button>
+    <button class="chip" onclick="setFilter('midproc', this)" id="f-midproc">Has Mid-Process Cutoff</button>
+    <button class="chip" onclick="setFilter('queued', this)" id="f-queued">Running / Queued</button>
+    <input class="search-in" type="search" id="taskSearch" placeholder="Filter by task ID or session…" oninput="renderTasks()" />
+  </div>
+  <div class="task-grid" id="taskGrid"></div>
+
+  <div class="grid-2">
+    <div>
+      <div class="section-title"><span>Inkling 2 Mini Rollout Trajectories (With Trace Exit Diagnosis)</span></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Attempt</th>
+              <th>Task</th>
+              <th>Wave</th>
+              <th>Reward</th>
+              <th>Turns</th>
+              <th>Exit Diagnosis</th>
+              <th>Time</th>
+              <th>Metric</th>
+              <th>View</th>
+            </tr>
+          </thead>
+          <tbody id="trajRows"></tbody>
+        </table>
+      </div>
+    </div>
+    <div>
+      <div class="section-title"><span>Live Meta-Agent Activity &amp; Fix Log</span></div>
+      <div class="log-box" id="eventBox"></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal-backdrop" id="modalBg" onclick="if(event.target===this)this.style.display='none'">
+  <div class="modal">
+    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+      <strong id="modalTitle">Trajectory</strong>
+      <button class="btn" onclick="document.getElementById('modalBg').style.display='none'">Close</button>
+    </div>
+    <div id="modalBody"></div>
+  </div>
+</div>
+
+<script>
+let ALL_TASKS = [];
+let CUR_FILTER = 'all';
+
+function setFilter(f, btn) {
+  CUR_FILTER = f;
+  document.querySelectorAll('.chip').forEach(c => c.classList.remove('active'));
+  btn.classList.add('active');
+  renderTasks();
+}
+
+function badgeClass(s) {
+  s = (s || '').toLowerCase();
+  if (s.includes('hard') || s.includes('verified') || s.includes('voluntary_stop') || s === '1.0') return 'b-green';
+  if (s.includes('run') || s.includes('in_progress') || s.includes('packag')) return 'b-blue';
+  if (s.includes('mid_process') || s.includes('truncat') || s.includes('wallclock') || s.includes('calibrat')) return 'b-amber';
+  if (s.includes('solved') || s.includes('easy')) return 'b-purple';
+  return 'b-red';
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+function renderTasks() {
+  const q = (document.getElementById('taskSearch').value || '').toLowerCase().trim();
+  const filtered = ALL_TASKS.filter(t => {
+    const ts = t.trace_stats || {};
+    const rsi = (t.rsi || {}).tier || '';
+    const pa = (t.prompt_audit || {}).style || '';
+    if (CUR_FILTER === 'hard' && !(t.solve_pct !== undefined && t.solve_pct <= 40.0)) return false;
+    if (CUR_FILTER === 'l3' && rsi !== 'L3 RSI') return false;
+    if (CUR_FILTER === 'openended' && pa !== 'open_ended') return false;
+    if (CUR_FILTER === 'evolved' && !/-v[123]$/.test(t.id)) return false;
+    if (CUR_FILTER === 'midproc' && !(ts.mid_process_losses > 0 || ts.truncations > 0)) return false;
+    if (CUR_FILTER === 'queued' && !(ts.in_progress > 0 || !ts.clean_runs)) return false;
+    if (q && !(t.id.toLowerCase().includes(q) || String(t.source||'').toLowerCase().includes(q) || String(t.editable||'').toLowerCase().includes(q))) return false;
+    return true;
+  });
+
+  document.getElementById('taskGrid').innerHTML = filtered.map(t => {
+    const ts = t.trace_stats || {};
+    const rsi = t.rsi || {};
+    const pa = t.prompt_audit || {};
+    const uref = t.uop_ref || {};
+    const verMatch = t.id.match(/-(v\d+)$/);
+    const verPill = verMatch && verMatch[1] !== 'v0'
+      ? `<span class="badge b-purple" style="margin-left:5px">${esc(verMatch[1])}</span>` : '';
+    const rsiPill = rsi.tier
+      ? `<span class="badge ${rsi.tier === 'L3 RSI' ? 'b-blue' : 'b-green'}" style="margin-left:5px">${esc(rsi.tier)}</span>` : '';
+    const promptPill = pa.style === 'open_ended'
+      ? `<span class="badge b-green" title="Open-ended directive (no target thresholds or recipes)">Open</span>`
+      : (pa.style === 'over_specified' ? `<span class="badge b-amber" title="Flags: ${esc((pa.flags||[]).join(', '))}">Spec'd</span>` : '');
+    const calibOk = t.nop === '0.0' && t.oracle === '1.0';
+    const calibTxt = calibOk ? '0.0 / 1.0 ✓' : `${esc(t.nop ?? '…')} / ${esc(t.oracle ?? '…')}`;
+    const bestUop = ts.best_uop !== undefined && ts.clean_runs > 0 ? ts.best_uop.toFixed(1) : '—';
+    const sotaUop = uref.human_sota_uop ? uref.human_sota_uop.toFixed(0) : '—';
+    const uopTxt = `${bestUop} / ${sotaUop}`;
+
+    let traceTxt = '—';
+    let traceColor = 'var(--muted)';
+    if (ts.in_progress > 0) {
+      traceTxt = `${ts.in_progress} running`;
+      traceColor = 'var(--blue)';
+    } else if ((ts.mid_process_losses || 0) > 0) {
+      traceTxt = `${ts.mid_process_losses} mid-cap`;
+      traceColor = 'var(--amber)';
+    } else if ((ts.truncations || 0) > 0) {
+      traceTxt = `${ts.truncations} len-clip`;
+      traceColor = 'var(--amber)';
+    } else if ((ts.clean_runs || 0) > 0) {
+      traceTxt = 'clean stops';
+      traceColor = 'var(--green)';
+    }
+
+    const solveColor = t.solve_pct === undefined ? 'var(--muted)'
+      : (t.solve_pct <= 40.0 ? 'var(--green)' : 'var(--purple)');
+
+    return `
+      <a class="task-box" href="/task/${encodeURIComponent(t.id)}">
+        <div>
+          <div class="tb-head">
+            <div><span class="tb-id">${esc(t.id)}</span>${verPill}${rsiPill}</div>
+            <div style="display:flex;gap:4px;align-items:center">${promptPill}<span class="badge ${badgeClass(t.verdict || t.stage)}">${esc(t.verdict || t.stage || 'Pending')}</span></div>
+          </div>
+          <div class="tb-src">${esc(t.source || 'Workflow scrape')}</div>
+          <div class="tb-metrics">
+            <div>
+              <div class="tb-m-lbl">Nop / Ora</div>
+              <div class="tb-m-val" style="color:${calibOk ? 'var(--green)' : 'var(--amber)'}">${calibTxt}</div>
+            </div>
+            <div>
+              <div class="tb-m-lbl">Mini Solve</div>
+              <div class="tb-m-val" style="color:${solveColor}">${esc(t.mini_solve || '—')}</div>
+            </div>
+            <div>
+              <div class="tb-m-lbl">UoP / Ref</div>
+              <div class="tb-m-val" style="color:var(--blue)">${esc(uopTxt)}</div>
+            </div>
+            <div>
+              <div class="tb-m-lbl">Trace Exit</div>
+              <div class="tb-m-val" style="color:${traceColor}">${esc(traceTxt)}</div>
+            </div>
+          </div>
+          <div class="tb-raw" title="${esc(t.best_raw || '')}">${esc(t.best_raw || t.anti_hack || 'Awaiting evaluation…')}</div>
+        </div>
+        <div class="tb-foot">
+          <span class="tb-code">${esc(t.editable || 'workspace')}</span>
+          <span style="color:var(--blue);font-weight:600">Inspect &rarr;</span>
+        </div>
+      </a>
+    `;
+  }).join('') || '<div class="sub">No tasks match the current filter.</div>';
+}
+
+async function openTraj(id) {
+  const r = await fetch('/api/trajectory/' + encodeURIComponent(id));
+  const d = await r.json();
+  const diag = d.trace_diagnosis || {};
+  document.getElementById('modalTitle').textContent = `${d.task_id} — ${id} (reward=${d.reward})`;
+  let html = `<div class="diag-banner" style="border-left-color:${diag.mid_process ? 'var(--amber)' : 'var(--green)'}">
+    <div><strong>Trace Analyzer Diagnosis:</strong> <code>${esc(diag.termination_state || d.failure_class || 'done')}</code> · Assistant turns: <strong>${esc(diag.assistant_turns ?? '—')}</strong> (last edit turn: ${esc(diag.last_edit_turn || 'none')}) · Tinker tokens: $${Number(diag.tinker_usd||0).toFixed(4)}</div>
+    <div style="margin-top:4px">${esc(diag.summary || '')}</div>
+    <div style="margin-top:3px;color:var(--muted)"><strong>Actionable:</strong> ${esc(diag.recommendation || '—')}</div>
+  </div>`;
+  if (d.grader_output) {
+    html += `<div><strong>Grader Verdict</strong><pre>${esc(JSON.stringify(d.grader_output, null, 2))}</pre></div>`;
+  }
+  for (const [i, st] of (d.steps || []).entries()) {
+    html += `<div style="margin-top:10px"><strong>Step ${i+1} · Turn ${esc(st.turn || '?')} (${esc(st.role || 'assistant')})</strong>`;
+    if (st.reasoning) html += `<pre style="border-color:#3b2f5e">${esc(st.reasoning)}</pre>`;
+    if (st.tool_calls && st.tool_calls.length) html += `<pre>${esc(JSON.stringify(st.tool_calls, null, 2))}</pre>`;
+    if (st.content) html += `<pre>${esc(String(st.content).slice(0, 4000))}</pre>`;
+    html += `</div>`;
+  }
+  document.getElementById('modalBody').innerHTML = html;
+  document.getElementById('modalBg').style.display = 'block';
+}
+
+async function refresh() {
+  try {
+    const [sr, tr] = await Promise.all([fetch('/api/state'), fetch('/api/trajectories')]);
+    const st = await sr.json();
+    const trajs = await tr.json();
+
+    const b = st.budget || {};
+    const spent = Math.max(b.spent_usd || 0, b.measured_floor_usd || 0);
+    const cap = b.cap_usd || 64;
+    const pct = Math.min(100, (spent / cap) * 100);
+    document.getElementById('spendVal').textContent = `$${spent.toFixed(2)} / $${cap.toFixed(2)}`;
+    document.getElementById('spendBar').style.width = pct.toFixed(1) + '%';
+    document.getElementById('spendFoot').textContent =
+      `Remaining: $${(cap - spent).toFixed(2)}` + (b.estimated_inflight_usd ? ` (~$${b.estimated_inflight_usd.toFixed(2)} in-flight)` : '');
+
+    document.getElementById('liveStatus').textContent = st.status || 'Running';
+    document.getElementById('curAction').textContent = st.current_action || '—';
+    document.getElementById('updatedAt').textContent = `Updated: ${st.updated_at || '—'}`;
+    document.getElementById('subtitle').textContent =
+      `Scraping real workflows into verified hard tasks | Model: Inkling-2-Mini (Tinker API) | Sandboxes: Modal L4 | ~/repos/inkling-hard-tasks`;
+
+    ALL_TASKS = st.tasks || [];
+    const nOracle = ALL_TASKS.filter(t => t.oracle === '1.0' && t.nop === '0.0').length;
+    const nHard = ALL_TASKS.filter(t => t.solve_pct !== undefined && t.solve_pct <= 40.0).length;
+    document.getElementById('oracleCount').textContent = `${nOracle} / ${ALL_TASKS.length}`;
+    document.getElementById('hardCount').textContent = String(nHard);
+    document.getElementById('rolloutCount').textContent = `${trajs.length} total Mini trajectories recorded`;
+
+    document.getElementById('f-all').textContent = `All (${ALL_TASKS.length})`;
+    document.getElementById('f-hard').textContent = `Hard 0–40% (${nHard})`;
+    document.getElementById('f-evolved').textContent = `v1 / v2 Evolved (${ALL_TASKS.filter(t => /-v[123]$/.test(t.id)).length})`;
+
+    renderTasks();
+
+    document.getElementById('trajRows').innerHTML = trajs.slice(0, 40).map(x => `
+      <tr>
+        <td><code>${esc(x.id.slice(-14))}</code></td>
+        <td><a href="/task/${encodeURIComponent(x.task_id)}" style="color:var(--blue);text-decoration:none"><code>${esc(x.task_id)}</code></a></td>
+        <td>${esc(x.wave ?? 1)}</td>
+        <td><span class="badge ${x.reward >= 1 ? 'b-green' : 'b-red'}">${Number(x.reward||0).toFixed(1)}</span></td>
+        <td>${esc(x.turns)}t</td>
+        <td><span class="badge ${badgeClass(x.termination_state || x.failure_class)}">${esc(x.termination_state || x.failure_class || 'clean')}</span></td>
+        <td>${x.elapsed_s ? x.elapsed_s.toFixed(0)+'s' : '—'}</td>
+        <td>${esc((x.score_detail || '—').slice(0, 56))}</td>
+        <td><button class="btn" onclick="openTraj('${esc(x.id)}')">Inspect</button></td>
+      </tr>
+    `).join('') || '<tr><td colspan="9" style="color:var(--muted)">No Inkling 2 Mini rollouts completed yet.</td></tr>';
+
+    document.getElementById('eventBox').innerHTML = (st.events || []).map(e => `
+      <div class="ev"><span class="ev-time">${esc((e.time||'').slice(11,19))}</span><strong>[${esc(e.kind)}]</strong> ${esc(e.message)}</div>
+    `).join('');
+  } catch (err) {
+    console.error(err);
+  }
+}
+refresh();
+setInterval(refresh, 4000);
+</script>
+</body>
+</html>

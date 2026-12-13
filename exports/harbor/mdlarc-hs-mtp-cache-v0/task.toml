@@ -1,0 +1,22 @@
+version = "1.0"
+
+[metadata]
+id = "mdlarc-hs-mtp-cache-v0"
+track = "looped-and-hybrid-cores"
+difficulty = "hard"
+editable_files = ["mdlarc_hs/highway.py", "mdlarc_hs/mtp_head.py", "mdlarc_hs/spec_decode.py", "mdlarc_hs/trainer.py"]
+
+[verifier]
+timeout_sec = 780.0
+
+[agent]
+timeout_sec = 1800.0
+
+[environment]
+build_timeout_sec = 900.0
+cpus = 4
+memory_mb = 24576
+storage_mb = 20480
+gpus = 1
+gpu_types = ["L4", "A10G", "A100", "H100"]
+allow_internet = false
