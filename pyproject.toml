@@ -5,10 +5,16 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hard-task-foundry"
 version = "0.2.0"
-description = "Autonomous multi-loop agent benchmark foundry with CLI, Stdio MCP server, and native Antigravity (agy) & Claude Code plugins."
+license = {text = "MIT"}
+description = "Model-agnostic multi-loop agent benchmark foundry with CLI, Stdio MCP server, and native Antigravity (agy) & Claude Code plugins."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
+
+[project.urls]
+Homepage = "https://tinkerings.dev/drafts/hard-task-foundry/"
+Explorer = "https://tinkerings.dev/drafts/hard-task-foundry/explorer.html"
+Repository = "https://github.com/dzorlu/hard-task-foundry"
 
 [project.scripts]
 htf = "foundry_cli.cli:main"

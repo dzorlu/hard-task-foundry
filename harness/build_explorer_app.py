@@ -583,7 +583,7 @@ HTML_SHELL = r"""<!DOCTYPE html>
   .f-btn.active { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 
   .suite-hdr-row, .suite-row {
-    display: grid; grid-template-columns: 255px 155px 145px 76px 1fr 105px;
+    display: grid; grid-template-columns: 245px 148px 136px 114px 1fr 105px;
     align-items: center; gap: 12px; padding: 9px 10px;
     border-bottom: 1px solid var(--border); font-size: 12.8px;
   }
@@ -1069,6 +1069,7 @@ HTML_SHELL = r"""<!DOCTYPE html>
           <span style="color:var(--muted);font-size:12.5px;margin-left:6px">Click any task below to inspect its prompt, workspace files, verifier code, and clean model traces</span>
         </div>
         <div class="top-actions">
+          <a class="btn-top" href="https://github.com/dzorlu/hard-task-foundry" target="_blank" rel="noopener">GitHub ↗</a>
           <button class="btn-top" onclick="toggleTheme()" id="themeBtn">${isDark ? '☀ Light' : '☾ Dark'}</button>
           ${extBtn}
         </div>
@@ -1097,8 +1098,9 @@ HTML_SHELL = r"""<!DOCTYPE html>
       </div>
       <div class="top-actions">
         <span style="font-size:12.5px;font-family:ui-monospace,monospace;margin-right:4px">
-          Best: <strong style="color:var(--accent)">${t.best_ref_score.toFixed(2)}</strong> / <strong style="color:var(--purple)">1.00 Ref</strong>
+          Best: <strong style="color:var(--accent)">${Math.max(t.best_ref_score, t.opus_best_ref_score || 0).toFixed(2)}</strong> / <strong style="color:var(--purple)">1.00 Ref</strong>
         </span>
+        <a class="btn-top" href="https://github.com/dzorlu/hard-task-foundry" target="_blank" rel="noopener">GitHub ↗</a>
         <button class="btn-top" onclick="toggleTheme()" id="themeBtn">${isDark ? '☀ Light' : '☾ Dark'}</button>
         ${extBtn}
       </div>
@@ -1123,7 +1125,7 @@ HTML_SHELL = r"""<!DOCTYPE html>
     const tracks = ['ALL', 'Looped & Hybrid Cores', 'Continual & Fast Weights', 'Post-Training Harnesses', 'Kernels & 3D Mesh'];
     const filtered = TASKS.filter(t => {
       if (state.suiteTrack !== 'ALL' && t.track !== state.suiteTrack) return false;
-      if (state.suiteFilter === 'EVALUATED' && t.n_runs === 0) return false;
+      if (state.suiteFilter === 'EVALUATED' && t.n_runs === 0 && t.opus_n === 0) return false;
       if (state.suiteFilter === 'COMPOSITE' && t.horizon === 'Single-Stage Component') return false;
       return true;
     });
@@ -1198,8 +1200,8 @@ HTML_SHELL = r"""<!DOCTYPE html>
             <span title="Frozen Reference Solution = 1.00 (${esc(t.sota_metric)})" style="position:absolute;left:${REF_LINE_PCT}%;top:-2px;bottom:-2px;width:2.5px;background:var(--purple);z-index:1"></span>
             ${dots || `<span style="position:absolute;left:8px;top:2px;font-size:11px;color:var(--muted)">Calibrated (nop=0.00, ref=1.00) — click to inspect env &amp; verifier</span>`}
           </div>
-          <div style="font-family:ui-monospace,monospace;font-size:12px;text-align:right">
-            ${t.n_runs ? `<strong>${t.best_ref_score.toFixed(2)}</strong> / 1.00` : `<span style="color:var(--muted)">— / 1.00</span>`}
+          <div style="font-family:ui-monospace,monospace;font-size:12px;text-align:right;white-space:nowrap">
+            ${(t.n_runs || t.opus_n) ? `<strong>${Math.max(t.best_ref_score, t.opus_best_ref_score || 0).toFixed(2)}</strong> / 1.00` : `<span style="color:var(--muted)">— / 1.00</span>`}
           </div>
         </div>
       `;
@@ -1245,7 +1247,7 @@ HTML_SHELL = r"""<!DOCTYPE html>
               <span><span class="dot-sample" style="background:var(--blue)"></span><strong>Blue:</strong> Partial progress toward 1.00 Reference</span>
               <span><span class="dot-sample" style="background:var(--amber)"></span><strong>Amber:</strong> Near-starter / failed invariants (0.00)</span>
               <span><span style="display:inline-block;width:3px;height:12px;background:var(--purple);vertical-align:middle;margin-right:5px"></span><strong>Purple Line (1.00):</strong> Frozen Reference Solution</span>
-              <span><strong>● Circle:</strong> <code>Inkling 2 Mini</code> · <strong>◆ Diamond:</strong> <code>claude-opus-5-5</code> Probe</span>
+              <span><strong>● Circle:</strong> Tier 1 (<code>Inkling 2 Mini</code>) · <strong>◆ Diamond:</strong> Tier 2 (<code>claude-opus-5-5</code>)</span>
             </div>
 
             ${histHtml}
