@@ -1,0 +1,15 @@
+{
+  "id": "baby-inkling-nocot-deep-hs-v0",
+  "task_id": "baby-inkling-nocot-deep-hs-v0",
+  "source": "inkling-hs/modal_ablate_hs_2x2.py + modal_bbh_ood.py + modal_dedicated_passes.py (Zero-CoT Deep-Pass Looped Reasoning: 4-Lane Highway + Gated-Delta Retrofitting, Deep-Pass Distillation, & Streamed Adaptive Exit)",
+  "editable_files": [
+    "nocot_hs/highway_delta.py",
+    "nocot_hs/deep_adapt.py",
+    "nocot_hs/stream_exit.py"
+  ],
+  "timeout_sec": 480,
+  "max_turns": 28,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Secret Haar orthogonal gauge conjugation on pretrained 2+6+2 AnchorLoopLM + strict +10% parameter cap, <=512 floats/token carried state cap, frozen base weight check, and <=1e-5 step-0 equivalence check + runtime forward hooks enforcing hops<=4 / passes<=8 during adaptation and physical active-batch compaction during streamed inference + Appendix D shuffled-clue no-signal control across 3 non-commutative Zero-CoT deduction tasks"
+}

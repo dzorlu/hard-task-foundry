@@ -1,9 +1,10 @@
 {
-  "active_tasks_audited": 28,
-  "submission_ready_count": 28,
+  "active_tasks_audited": 29,
+  "submission_ready_count": 29,
   "submission_ready_tasks": [
     "acl-samedomain-forgetting-v1",
     "autorl-counterfactual-sup-v0",
+    "baby-inkling-nocot-deep-hs-v0",
     "baby-inkling-surgery-distill-v0",
     "cl-hybrid-poison-gate-v0",
     "cl-online-feedback-plasticity-v0",
@@ -32,13 +33,13 @@
     "weight-edit-midlayer-ttt-v1"
   ],
   "gate_pass_totals": {
-    "open_ended_prompt": 28,
-    "working_baselines_val_sh": 28,
-    "native_uop_scoring": 28,
-    "multiscale_ladder": 28,
-    "appendix_d_antihack": 28,
-    "l4_dual_calibrated": 28,
-    "harbor_bundle_ready": 28
+    "open_ended_prompt": 29,
+    "working_baselines_val_sh": 29,
+    "native_uop_scoring": 29,
+    "multiscale_ladder": 29,
+    "appendix_d_antihack": 29,
+    "l4_dual_calibrated": 29,
+    "harbor_bundle_ready": 29
   },
   "tasks": [
     {
@@ -63,6 +64,24 @@
       "task_id": "autorl-counterfactual-sup-v0",
       "editable_count": 1,
       "word_count": 336,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "baby-inkling-nocot-deep-hs-v0",
+      "editable_count": 3,
+      "word_count": 337,
       "gates_passed": 7,
       "gates_total": 7,
       "submission_ready": true,
