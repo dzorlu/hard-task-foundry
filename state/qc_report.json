@@ -47,11 +47,9 @@
   },
   "prompt_linter_issues": {},
   "valid_active_trajectories": 48,
-  "newly_quarantined_count": 4,
-  "total_quarantined_on_disk": 94,
-  "quarantine_reasons": {
-    "infra_or_sandbox_error": 4
-  },
+  "newly_quarantined_count": 0,
+  "total_quarantined_on_disk": 97,
+  "quarantine_reasons": {},
   "valid_runs_per_active_task": {
     "acl-samedomain-forgetting-v1": 2,
     "autorl-counterfactual-sup-v0": 3,

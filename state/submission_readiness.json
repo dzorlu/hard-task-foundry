@@ -1,7 +1,8 @@
 {
-  "active_tasks_audited": 32,
-  "submission_ready_count": 32,
+  "active_tasks_audited": 34,
+  "submission_ready_count": 34,
   "submission_ready_tasks": [
+    "ablation-matrix-planner-v0",
     "acl-samedomain-forgetting-v1",
     "autorl-counterfactual-sup-v0",
     "baby-inkling-nocot-deep-hs-v0",
@@ -10,6 +11,7 @@
     "cl-online-feedback-plasticity-v0",
     "cl-symbolic-world-drift-v0",
     "compressed-pbvf-v0",
+    "ddp-chunked-qexit-resume-v0",
     "deltattt-triton-bwd-v1",
     "fastweight-overload-sync-v1",
     "fsdp-offload-shard-sync-v0",
@@ -36,15 +38,33 @@
     "weight-edit-midlayer-ttt-v1"
   ],
   "gate_pass_totals": {
-    "open_ended_prompt": 32,
-    "working_baselines_val_sh": 32,
-    "native_uop_scoring": 32,
-    "multiscale_ladder": 32,
-    "appendix_d_antihack": 32,
-    "l4_dual_calibrated": 32,
-    "harbor_bundle_ready": 32
+    "open_ended_prompt": 34,
+    "working_baselines_val_sh": 34,
+    "native_uop_scoring": 34,
+    "multiscale_ladder": 34,
+    "appendix_d_antihack": 34,
+    "l4_dual_calibrated": 34,
+    "harbor_bundle_ready": 34
   },
   "tasks": [
+    {
+      "task_id": "ablation-matrix-planner-v0",
+      "editable_count": 3,
+      "word_count": 314,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
     {
       "task_id": "acl-samedomain-forgetting-v1",
       "editable_count": 1,
@@ -175,6 +195,24 @@
       "task_id": "compressed-pbvf-v0",
       "editable_count": 1,
       "word_count": 272,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "ddp-chunked-qexit-resume-v0",
+      "editable_count": 3,
+      "word_count": 355,
       "gates_passed": 7,
       "gates_total": 7,
       "submission_ready": true,

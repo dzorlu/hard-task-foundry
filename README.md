@@ -3,7 +3,7 @@
 Model-agnostic CLI, Stdio **MCP** server, and native **Antigravity (`agy`)** & **Claude Code (`claude`)** plugins for harvesting, composing, calibrating, and probing hard multi-file agent benchmarks quietly in the background.
 
 - **Writeup (Draft):** <https://tinkerings.dev/drafts/hard-task-foundry/>
-- **Interactive Suite & Trace Explorer (32 Tasks):** <https://tinkerings.dev/drafts/hard-task-foundry/explorer.html>
+- **Interactive Suite & Trace Explorer (34 Tasks):** <https://tinkerings.dev/drafts/hard-task-foundry/explorer.html>
 
 Both **Tier 1** (your target model under study) and **Tier 2** (stronger escalation validator when Tier 1 scores `< 50%`) run through the **exact same harness**: identical system prompt, 5 tools (`bash`, `read_file`, `write_file`, `edit_file`, `submit`), offline GPU container, turn/time countdowns, and clean-room verifier.
 

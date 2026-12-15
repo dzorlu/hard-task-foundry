@@ -1,0 +1,22 @@
+version = "1.0"
+
+[metadata]
+id = "ablation-matrix-planner-v0"
+track = "post-training-harnesses"
+difficulty = "hard"
+editable_files = ["ablation_lab/scheduler.py", "ablation_lab/attribution.py", "ablation_lab/pareto_select.py"]
+
+[verifier]
+timeout_sec = 300.0
+
+[agent]
+timeout_sec = 1800.0
+
+[environment]
+build_timeout_sec = 900.0
+cpus = 4
+memory_mb = 24576
+storage_mb = 20480
+gpus = 1
+gpu_types = ["L4", "A10G", "A100", "H100"]
+allow_internet = false

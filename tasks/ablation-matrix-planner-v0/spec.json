@@ -1,0 +1,15 @@
+{
+  "id": "ablation-matrix-planner-v0",
+  "task_id": "ablation-matrix-planner-v0",
+  "source": "ablation-matrix-planner (Compute-Budgeted Multi-Worker Paired-Seed Ablation Design, 2x2 Causal Interaction Attribution, & Constrained OOD Pareto Selection)",
+  "editable_files": [
+    "ablation_lab/scheduler.py",
+    "ablation_lab/attribution.py",
+    "ablation_lab/pareto_select.py"
+  ],
+  "timeout_sec": 300,
+  "max_turns": 28,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Pristine ablation_env injection + static AST & closure-introspection audit + strict closure-hidden world parameters & GPU-hour budget enforcement + 3 unseen research worlds (super-additive 2x2 synergy, proxy-trap & tight-FLOP frontier, high-seed-variance regime) + Appendix D pure-noise null control"
+}

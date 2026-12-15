@@ -115,8 +115,8 @@ def main() -> None:
     if not task_dirs:
         raise SystemExit("No task directories with grader/grade.py found.")
 
-    est_usd = round(0.08 * len(task_dirs), 2)
-    budget.assert_budget_ok(estimated_next_usd=max(0.40, est_usd))
+    est_usd = round(0.05 * len(task_dirs), 2)
+    budget.assert_budget_ok(estimated_next_usd=max(0.05, est_usd))
     budget.log_event(
         "CALIBRATE",
         f"Running parallel Modal L4 nop==0.0 & oracle==1.0 checks across {len(task_dirs)} tasks.",

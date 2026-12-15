@@ -1,0 +1,15 @@
+{
+  "id": "ddp-chunked-qexit-resume-v0",
+  "task_id": "ddp-chunked-qexit-resume-v0",
+  "source": "inkling-hs commits 71a1fb1 & d1d3112 (Multi-Rank DDP Looped MoE Training with Aux-Loss-Free Expert Bias Sync, Atomic Mid-Run Checkpoint Resume & Probe-Only Loading, and Bounded-Memory Chunked Q-Exit Prefill)",
+  "editable_files": [
+    "ddp_qexit/ddp_trainer.py",
+    "ddp_qexit/ckpt_resume.py",
+    "ddp_qexit/chunked_qexit.py"
+  ],
+  "timeout_sec": 360,
+  "max_turns": 24,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Secret orthogonal gauge conjugation on LoopedMoEQExitModel + skewed disjoint-expert DDP micro-batches testing unused-expert None gradients and aux-loss-free expert_bias all-reduce + RNG-scrambled mid-run checkpoint resume parity + torch.load byte/key hook enforcing zero optimizer tensors on probe-only load + forward hooks on prelude and core[0] verifying chunked batch cap and physical active-subset compaction + Appendix D scrambled-label no-signal control"
+}
