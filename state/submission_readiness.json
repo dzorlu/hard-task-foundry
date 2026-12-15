@@ -1,6 +1,6 @@
 {
-  "active_tasks_audited": 29,
-  "submission_ready_count": 29,
+  "active_tasks_audited": 32,
+  "submission_ready_count": 32,
   "submission_ready_tasks": [
     "acl-samedomain-forgetting-v1",
     "autorl-counterfactual-sup-v0",
@@ -22,8 +22,11 @@
     "looped-hc-arch-v0",
     "mdlarc-hs-mtp-cache-v0",
     "miniarc-d4-mdl-squeeze-v0",
+    "moe-warmgraft-sv2-opd-v0",
+    "packed-gpu-scheduler-v0",
     "patronus-stateful-verifier-v0",
     "routed-moe-lora-bwd-v1",
+    "scaling-laws-discovery-v0",
     "score-centering-tim-v0",
     "srwm-cuda-grad-v0",
     "swarm-discovery-credit-v0",
@@ -33,13 +36,13 @@
     "weight-edit-midlayer-ttt-v1"
   ],
   "gate_pass_totals": {
-    "open_ended_prompt": 29,
-    "working_baselines_val_sh": 29,
-    "native_uop_scoring": 29,
-    "multiscale_ladder": 29,
-    "appendix_d_antihack": 29,
-    "l4_dual_calibrated": 29,
-    "harbor_bundle_ready": 29
+    "open_ended_prompt": 32,
+    "working_baselines_val_sh": 32,
+    "native_uop_scoring": 32,
+    "multiscale_ladder": 32,
+    "appendix_d_antihack": 32,
+    "l4_dual_calibrated": 32,
+    "harbor_bundle_ready": 32
   },
   "tasks": [
     {
@@ -403,6 +406,42 @@
       "missing_gates": []
     },
     {
+      "task_id": "moe-warmgraft-sv2-opd-v0",
+      "editable_count": 3,
+      "word_count": 370,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "packed-gpu-scheduler-v0",
+      "editable_count": 3,
+      "word_count": 357,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
       "task_id": "patronus-stateful-verifier-v0",
       "editable_count": 1,
       "word_count": 452,
@@ -424,6 +463,24 @@
       "task_id": "routed-moe-lora-bwd-v1",
       "editable_count": 1,
       "word_count": 407,
+      "gates_passed": 7,
+      "gates_total": 7,
+      "submission_ready": true,
+      "gates": {
+        "open_ended_prompt": true,
+        "working_baselines_val_sh": true,
+        "native_uop_scoring": true,
+        "multiscale_ladder": true,
+        "appendix_d_antihack": true,
+        "l4_dual_calibrated": true,
+        "harbor_bundle_ready": true
+      },
+      "missing_gates": []
+    },
+    {
+      "task_id": "scaling-laws-discovery-v0",
+      "editable_count": 3,
+      "word_count": 342,
       "gates_passed": 7,
       "gates_total": 7,
       "submission_ready": true,

@@ -1,0 +1,22 @@
+version = "1.0"
+
+[metadata]
+id = "moe-warmgraft-sv2-opd-v0"
+track = "post-training-harnesses"
+difficulty = "hard"
+editable_files = ["v2_graft/sv2_memory.py", "v2_graft/moe_graft.py", "v2_graft/cpu_offload_opd.py"]
+
+[verifier]
+timeout_sec = 480.0
+
+[agent]
+timeout_sec = 1800.0
+
+[environment]
+build_timeout_sec = 900.0
+cpus = 4
+memory_mb = 24576
+storage_mb = 20480
+gpus = 1
+gpu_types = ["L4", "A10G", "A100", "H100"]
+allow_internet = false

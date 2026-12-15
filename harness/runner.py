@@ -493,7 +493,7 @@ def run_single_rollout(
             step_resp = None
             last_step_exc = None
             cur_max_new = 16384
-            for retry_idx in range(3):
+            for retry_idx in range(5):
                 try:
                     step_resp = step_fn(
                         messages=messages,
@@ -510,9 +510,14 @@ def run_single_rollout(
                         compact_messages_on_context_overflow(messages)
                         cur_max_new = 8192
                         continue
-                    if abort_event.is_set() or retry_idx == 2:
+                    if abort_event.is_set() or retry_idx == 4:
                         break
-                    time.sleep(3)
+                    if "429" in err_low or "rate_limit" in err_low or "too many" in err_low or "503" in err_low:
+                        time.sleep(min(30, 5 * (retry_idx + 1)))
+                    else:
+                        if retry_idx >= 2:
+                            break
+                        time.sleep(3)
             if step_resp is None:
                 traj["stop_reason"] = f"step_error_turn_{turn+1}: {last_step_exc}"
                 traj["score_detail"] = f"step error at turn {turn+1}: {last_step_exc}"

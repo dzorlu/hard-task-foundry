@@ -1,0 +1,15 @@
+{
+  "id": "packed-gpu-scheduler-v0",
+  "task_id": "packed-gpu-scheduler-v0",
+  "source": "autoresearch-rl commit c9d4d27 (Packed Multi-Attempt GPU Slot Queue, Sandboxed Attempt Isolation & Process-Group Reaping, and Atomic Verified Reward Bridge)",
+  "editable_files": [
+    "packed_exec/slot_queue.py",
+    "packed_exec/isolation.py",
+    "packed_exec/reward_bridge.py"
+  ],
+  "timeout_sec": 300,
+  "max_turns": 24,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Pristine harness_env injection + static AST anti-tampering audit + multi-regime stress verification across R1 (K=6 concurrent mutual exclusion, FIFO fairness, stale-lock recovery, slot utilization), R2 (symlink/path escape, env secret isolation, grandchild orphan reaper on timeout), R3 (end-to-end packed rollout + concurrent atomic reward I/O + monotonic bounded scaling), and R4 (Appendix D adversarial/no-signal control rejecting tampered, symlinked, NaN, and cross-attempt-injected reward files)"
+}

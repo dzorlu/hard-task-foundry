@@ -1,0 +1,15 @@
+{
+  "id": "moe-warmgraft-sv2-opd-v0",
+  "task_id": "moe-warmgraft-sv2-opd-v0",
+  "source": "inkling-hs commits f56d955 & 6d64e88 (S-v2 Per-Layer Multi-Head Gated-Delta Memory, Core MoE 8->24 Warm-Graft Expansion, & CPU-Offloaded Micro-Batch OPD-v2 Distillation)",
+  "editable_files": [
+    "v2_graft/sv2_memory.py",
+    "v2_graft/moe_graft.py",
+    "v2_graft/cpu_offload_opd.py"
+  ],
+  "timeout_sec": 480,
+  "max_turns": 28,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Secret Haar orthogonal gauge conjugation on ParentMoEHS and DonorTeacherPool + secret permutation of 32 donor expert indices + strict step-0 <=1e-5 logit identity, <=2048B/token carried memory cap, and 24-expert donor-importance transfer audit + runtime hooks verifying paged CPU-offloaded optimizer state, micro-batch gradient accumulation, core neural-weight dependence, and S-v2 memory wakeup + Appendix D scrambled-clue no-signal control"
+}

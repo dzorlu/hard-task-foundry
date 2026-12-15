@@ -1,5 +1,5 @@
 {
-  "active_suite_count": 29,
+  "active_suite_count": 32,
   "archived_seed_count": 8,
   "active_tasks": [
     "acl-samedomain-forgetting-v1",
@@ -22,8 +22,11 @@
     "looped-hc-arch-v0",
     "mdlarc-hs-mtp-cache-v0",
     "miniarc-d4-mdl-squeeze-v0",
+    "moe-warmgraft-sv2-opd-v0",
+    "packed-gpu-scheduler-v0",
     "patronus-stateful-verifier-v0",
     "routed-moe-lora-bwd-v1",
+    "scaling-laws-discovery-v0",
     "score-centering-tim-v0",
     "srwm-cuda-grad-v0",
     "swarm-discovery-credit-v0",
@@ -43,10 +46,12 @@
     "inkling-hs-surgery-miles-v0": "baby-inkling-surgery-distill-v0"
   },
   "prompt_linter_issues": {},
-  "valid_active_trajectories": 46,
-  "newly_quarantined_count": 0,
-  "total_quarantined_on_disk": 90,
-  "quarantine_reasons": {},
+  "valid_active_trajectories": 48,
+  "newly_quarantined_count": 4,
+  "total_quarantined_on_disk": 94,
+  "quarantine_reasons": {
+    "infra_or_sandbox_error": 4
+  },
   "valid_runs_per_active_task": {
     "acl-samedomain-forgetting-v1": 2,
     "autorl-counterfactual-sup-v0": 3,
@@ -68,8 +73,11 @@
     "looped-hc-arch-v0": 0,
     "mdlarc-hs-mtp-cache-v0": 4,
     "miniarc-d4-mdl-squeeze-v0": 3,
+    "moe-warmgraft-sv2-opd-v0": 0,
+    "packed-gpu-scheduler-v0": 1,
     "patronus-stateful-verifier-v0": 0,
     "routed-moe-lora-bwd-v1": 0,
+    "scaling-laws-discovery-v0": 1,
     "score-centering-tim-v0": 3,
     "srwm-cuda-grad-v0": 0,
     "swarm-discovery-credit-v0": 3,
@@ -115,6 +123,16 @@
       "needed_for_2": 2
     },
     {
+      "task_id": "moe-warmgraft-sv2-opd-v0",
+      "current_valid_runs": 0,
+      "needed_for_2": 2
+    },
+    {
+      "task_id": "packed-gpu-scheduler-v0",
+      "current_valid_runs": 1,
+      "needed_for_2": 1
+    },
+    {
       "task_id": "patronus-stateful-verifier-v0",
       "current_valid_runs": 0,
       "needed_for_2": 2
@@ -123,6 +141,11 @@
       "task_id": "routed-moe-lora-bwd-v1",
       "current_valid_runs": 0,
       "needed_for_2": 2
+    },
+    {
+      "task_id": "scaling-laws-discovery-v0",
+      "current_valid_runs": 1,
+      "needed_for_2": 1
     },
     {
       "task_id": "srwm-cuda-grad-v0",

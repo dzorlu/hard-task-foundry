@@ -1,0 +1,15 @@
+{
+  "id": "scaling-laws-discovery-v0",
+  "task_id": "scaling-laws-discovery-v0",
+  "source": "scaling-laws-discovery (Compute-Budgeted Multi-Worker IsoFLOP Experimental Design, Robust Saturating Scaling-Law Estimation, & Out-of-Range Compute-Optimal Extrapolation)",
+  "editable_files": [
+    "scaling_lab/planner.py",
+    "scaling_lab/fitter.py",
+    "scaling_lab/extrapolator.py"
+  ],
+  "timeout_sec": 300,
+  "max_turns": 28,
+  "gpu": "L4",
+  "needs_nvcc": false,
+  "anti_hack_summary": "Pristine scaling_env injection + static AST & closure-introspection audit + strict closure-hidden world parameters & FLOP budget enforcement + 3 unseen scaling regimes (asymmetric exponents, looped-core recurrence advantage, high-noise tight-budget 25x extrapolation) + Appendix D pure-noise no-signal control"
+}
