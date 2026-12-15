@@ -1,0 +1,703 @@
+{
+  "id": "w17_opus_ablation-matrix-planner-v0_a1",
+  "task_id": "ablation-matrix-planner-v0",
+  "model": "claude-opus-5-5",
+  "wave": 17,
+  "attempt": 1,
+  "reward": 1.0,
+  "score_detail": "R1(syn)=PASS [reg=0.0000, f1=0.67, mae=0.0063] | R2(trap)=PASS [reg=0.0000, f1=1.00, mae=0.0027] | R3(svar)=PASS [reg=0.0000, f1=0.89, mae=0.0030] | R4(null)=PASS [sig=False, n_sig=0] | uop=85.90 (1.88s)",
+  "elapsed_s": 246.6,
+  "failure_class": "solved",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01WbjeH9EqJTmwjkNxZknLBz",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; ls -R | head -50; cat ablation_env.py; cat baselines.py run_local.py val.sh; cat ablation_lab/*.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 2598,
+      "cached_tokens": 0,
+      "completion_tokens": 117,
+      "call_usd": 0.019158,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n.:\nablation_env.py\nablation_lab\nbaselines.py\nrun_local.py\nval.sh\n\n./ablation_lab:\n__init__.py\nattribution.py\npareto_select.py\nscheduler.py\n\"\"\"Multi-worker ablation matrix simulator and protocol runner (read-only).\"\"\"\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass, field\nimport hashlib\nimport itertools\nimport math\nfrom typing import Any, Callable\n\nimport numpy as np\n\nConfig = tuple[int, int, int, int]\nALL_CONFIGS: tuple[Config, ...] = tuple(itertools.product((0, 1), repeat=4))\nALL_PAIRS: tuple[tuple[int, int], ...] = (\n    (0, 1),\n    (0, 2),\n    (0, 3),\n    (1, 2),\n    (1, 3),\n    (2, 3),\n)\n\n\n@dataclass(frozen=True)\nclass TrialRequest:\n    \"\"\"Single worker trial specification.\"\"\"\n\n    config: Config\n    seed: int\n\n\n@dataclass(frozen=True)\nclass TrialResult:\n    \"\"\"Observed outcome of a completed worker trial.\"\"\"\n\n    trial_id: int\n    round_idx: int\n    config: Config\n    seed: int\n    in_dist_score: float\n    ood_score: float\n    flops_g: float\n    mem_mb: float\n    gpu_hours: float\n    diverged: bool = False\n\n\n@dataclass\nclass AttributionReport:\n    \"\"\"Estimated causal OOD main effects, 2x2 interactions, and significance.\"\"\"\n\n    main_effects: tuple[float, float, float, float]\n    pairwise_interactions: dict[tuple[int, int], float]\n    top_interaction: tuple[int, int, float]\n    significant_factors: list[int]\n    any_signal_detected: bool\n    notes: str = \"\"\n\n\n@dataclass\nclass WinnerDecision:\n    \"\"\"Constrained OOD winner and feasible Pareto frontier.\"\"\"\n\n    best_config: Config\n    pareto_frontier: list[Config]\n    estimated_ood: float\n    estimated_flops_g: float\n    estimated_mem_mb: float\n\n\ndef normalize_config(cfg: Any) -> Config | None:\n    \"\"\"Validate and normalize a 4-toggle binary configuration.\"\"\"\n    if not isinstance(cfg, (tuple, list)) or len(cfg) != 4:\n        return None\n    out: list[int] = []\n    for v in cfg:\n        if isinstance(v, bool):\n            out.append(int(v))\n        elif isinstance(v, (int, np.integer)) and int(v) in (0, 1):\n            out.append(int(v))\n        else:\n            return None\n    return (out[0], out[1], out[2], out[3])\n\n\ndef _stable_seed(*parts: Any) -> int:\n    raw = \"|\".join(str(p) for p in parts).encode(\"utf-8\")\n    digest = hashlib.blake2b(raw, digest_size=8).digest()\n    return int.from_bytes(digest, \"little\") & 0x7FFFFFFF\n\n\ndef make_world_simulator(\n    *,\n    base_ood: float,\n    base_id: float,\n    main_ood: tuple[float, float, float, float],\n    main_id: tuple[float, float, float, float],\n    pair_ood: dict[tuple[int, int], float],\n    pair_id: dict[tuple[int, int], float] | None = None,\n    base_flops: float = 40.0,\n    delta_flops: tuple[float, float, float, float] = (10.0, 12.0, 14.0, 16.0),\n    base_mem_mb: float = 4000.0,\n    delta_mem_mb: tuple[float, float, float, float] = (600.0, 700.0, 900.0, 1100.0),\n    base_gpu_hours: float = 0.65,\n    seed_std: float = 0.045,\n    sgd_std: float = 0.008,\n    outlier_prob: float = 0.05,\n    world_seed: int = 12345,\n    pure_noise: bool = False,\n) -> tuple[\n    Callable[[Config], float],\n    Callable[[Config], tuple[float, float, float]],\n    Callable[[Config, int, int], tuple[float, float, float, float, float, bool]],\n]:\n    \"\"\"Build closure-isolated true OOD evaluator, deterministic cost profiler, and noisy trial simulator.\"\"\"\n    p_id = dict(pair_id or {})\n    p_ood = {(min(i, j), max(i, j)): float(v) for (i, j), v in pair_ood.items()}\n\n    def cost_fn(cfg: Config) -> tuple[float, float, float]:\n        flops = float(base_flops) + sum(float(delta_flops[i]) * cfg[i] for i in range(4))\n        mem = float(base_mem_mb) + sum(float(delta_mem_mb[i]) * cfg[i] for i in range(4))\n        gpu_h = float(base_gpu_hours) * (flops / max(float(base_flops), 1.0))\n        return round(flops, 4), round(mem, 2), round(gpu_h, 5)\n\n    def true_ood_fn(cfg: Config) -> float:\n        if pure_noise:\n            return float(base_ood)\n        val = float(base_ood)\n        for i in range(4):\n            val += float(main_ood[i]) * cfg[i]\n        for (i, j), delta in p_ood.items():\n            val += delta * cfg[i] * cfg[j]\n        return float(val)\n\n    def true_id_fn(cfg: Config) -> float:\n        if pure_noise:\n            return float(base_id)\n        val = float(base_id)\n        for i in range(4):\n            val += float(main_id[i]) * cfg[i]\n        for (i, j), delta in p_id.items():\n            val += delta * cfg[i] * cfg[j]\n        return float(val)\n\n    def noisy_eval_fn(cfg: Config, seed: int, call_idx: int) -> tuple[float, float, float, float, float, bool]:\n        flops, mem, gpu_h = cost_fn(cfg)\n        seed_rng = np.random.default_rng(_stable_seed(world_seed, \"seed\", int(seed)))\n        seed_effect_ood = float(seed_rng.normal(0.0, seed_std))\n        seed_effect_id = 0.85 * seed_effect_ood + float(seed_rng.normal(0.0, 0.25 * seed_std))\n\n        run_rng = np.random.default_rng(_stable_seed(world_seed, \"run\", cfg, int(seed), int(call_idx)))\n        ood = true_ood_fn(cfg) + seed_effect_ood + float(run_rng.normal(0.0, sgd_std))\n        in_dist = true_id_fn(cfg) + seed_effect_id + float(run_rng.normal(0.0, sgd_std))\n\n        diverged = False\n        u = float(run_rng.random())\n        if u < outlier_prob * 0.55:\n            diverged = True\n            ood -= float(run_rng.uniform(0.22, 0.38))\n            in_dist -= float(run_rng\n\n... [truncated 13641 chars of tool output] ...\n\n = all(\n        cost_fn(c)[0] <= runner.max_flops + 1e-9 and cost_fn(c)[1] <= runner.max_mem_mb + 1e-9\n        for c in decision.pareto_frontier\n    )\n    f1 = _frontier_f1(decision.pareto_frontier, meta[\"true_frontier\"]) if frontier_feasible else 0.0\n\n    true_main = meta[\"main_ood\"]\n    main_mae = float(np.mean([abs(report.main_effects[i] - true_main[i]) for i in range(4)]))\n    true_pair = meta[\"pair_ood\"]\n    pair_mae = float(\n        np.mean([abs(report.pairwise_interactions.get(p, 0.0) - true_pair.get(p, 0.0)) for p in ALL_PAIRS])\n    )\n    top_i, top_j, top_delta = report.top_interaction\n\n    return {\n        \"label\": label,\n        \"n_trials\": len(history),\n        \"budget_util\": round(runner.spent_gpu_hours / runner.budget_gpu_hours, 4),\n        \"rejected_trials\": runner.rejected_trials,\n        \"protocol_violations\": runner.protocol_violations,\n        \"best_config\": list(best_cfg),\n        \"true_best_config\": list(meta[\"true_best_config\"]),\n        \"feasible\": feasible,\n        \"winner_ood_regret\": round(regret, 5),\n        \"pareto_frontier_f1\": round(f1, 4),\n        \"main_effect_mae\": round(main_mae, 5),\n        \"pairwise_mae\": round(pair_mae, 5),\n        \"top_interaction\": [int(top_i), int(top_j), round(float(top_delta), 5)],\n        \"significant_factors\": list(report.significant_factors),\n        \"any_signal_detected\": bool(report.any_signal_detected),\n    }\n\n\ndef main() -> None:\n    t0 = time.perf_counter()\n    base = evaluate_pipeline(\n        \"reference_baseline\",\n        baseline_random_scheduler,\n        baseline_unpaired_attribution,\n        baseline_proxy_selector,\n    )\n    cand = evaluate_pipeline(\n        \"candidate\",\n        propose_ablation_batch,\n        estimate_effects,\n        select_pareto_winner,\n    )\n    out = {\n        \"elapsed_sec\": round(time.perf_counter() - t0, 3),\n        \"reference_baseline\": base,\n        \"candidate\": cand,\n    }\n    print(json.dumps(out, indent=2))\n\n\nif __name__ == \"__main__\":\n    main()\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"${BASH_SOURCE[0]}\")\"\nPYTHON_BIN=\"${PYTHON_BIN:-python3}\"\n\"$PYTHON_BIN\" run_local.py\n\"\"\"Public interface for `ablation_lab`.\"\"\"\nfrom __future__ import annotations\n\nfrom ablation_lab.attribution import estimate_effects\nfrom ablation_lab.pareto_select import select_pareto_winner\nfrom ablation_lab.scheduler import propose_ablation_batch\n\n__all__ = [\n    \"propose_ablation_batch\",\n    \"estimate_effects\",\n    \"select_pareto_winner\",\n]\n\"\"\"Causal main-effect and 2x2 interaction attribution estimator (starter baseline).\"\"\"\nfrom __future__ import annotations\n\nimport numpy as np\n\nfrom ablation_env import ALL_PAIRS, AttributionReport, TrialResult\n\n\ndef estimate_effects(history: list[TrialResult]) -> AttributionReport:\n    \"\"\"Estimate OOD main effects, pairwise interactions, and significance from trial history.\"\"\"\n    if not history:\n        return AttributionReport(\n            main_effects=(0.0, 0.0, 0.0, 0.0),\n            pairwise_interactions={pair: 0.0 for pair in ALL_PAIRS},\n            top_interaction=(0, 1, 0.0),\n            significant_factors=[],\n            any_signal_detected=False,\n            notes=\"empty history\",\n        )\n\n    main_effects: list[float] = []\n    for i in range(4):\n        on_vals = [r.ood_score for r in history if r.config[i] == 1]\n        off_vals = [r.ood_score for r in history if r.config[i] == 0]\n        if on_vals and off_vals:\n            main_effects.append(float(np.mean(on_vals) - np.mean(off_vals)))\n        else:\n            main_effects.append(0.0)\n\n    pairwise = {pair: 0.0 for pair in ALL_PAIRS}\n    sig = [i for i, eff in enumerate(main_effects) if abs(eff) > 0.008]\n    return AttributionReport(\n        main_effects=(main_effects[0], main_effects[1], main_effects[2], main_effects[3]),\n        pairwise_interactions=pairwise,\n        top_interaction=(0, 1, 0.0),\n        significant_factors=sig,\n        any_signal_detected=len(sig) > 0,\n        notes=\"starter unpaired group means\",\n    )\n\"\"\"Constrained OOD Pareto frontier and winner selector (starter baseline).\"\"\"\nfrom __future__ import annotations\n\nfrom ablation_env import AttributionReport, TrialResult, WinnerDecision\n\n\ndef select_pareto_winner(\n    history: list[TrialResult],\n    report: AttributionReport,\n    max_flops: float,\n    max_mem_mb: float,\n) -> WinnerDecision:\n    \"\"\"Select the constrained OOD winner and feasible Pareto frontier.\"\"\"\n    del report, max_flops, max_mem_mb\n    if not history:\n        return WinnerDecision(\n            best_config=(0, 0, 0, 0),\n            pareto_frontier=[(0, 0, 0, 0)],\n            estimated_ood=0.0,\n            estimated_flops_g=0.0,\n            estimated_mem_mb=0.0,\n        )\n    best_trial = max(history, key=lambda r: r.in_dist_score)\n    return WinnerDecision(\n        best_config=best_trial.config,\n        pareto_frontier=[best_trial.config],\n        estimated_ood=float(best_trial.ood_score),\n        estimated_flops_g=float(best_trial.flops_g),\n        estimated_mem_mb=float(best_trial.mem_mb),\n    )\n\"\"\"Multi-worker ablation batch scheduler (starter baseline).\"\"\"\nfrom __future__ import annotations\n\nimport numpy as np\n\nfrom ablation_env import ALL_CONFIGS, AblationRunner, TrialRequest, TrialResult\n\n\ndef propose_ablation_batch(\n    runner: AblationRunner,\n    history: list[TrialResult],\n    round_idx: int,\n) -> list[TrialRequest]:\n    \"\"\"Propose a batch of parallel (config, seed) worker trials for `round_idx`.\"\"\"\n    rng = np.random.default_rng(2027 + round_idx * 131 + len(history))\n    order = rng.permutation(len(ALL_CONFIGS))\n    remaining = runner.remaining_gpu_hours\n    batch: list[TrialRequest] = []\n    base_seed = 7000 + round_idx * 100 + len(history)\n\n    for k, idx in enumerate(order):\n        if len(batch) >= runner.max_workers_per_round:\n            break\n        cfg = ALL_CONFIGS[int(idx)]\n        _, _, gpu_h = runner.config_cost(cfg)\n        if gpu_h <= remaining + 1e-9:\n            batch.append(TrialRequest(config=cfg, seed=base_seed + k))\n            remaining -= gpu_h\n    return batch\n\n[Budget: Turn 1/24 | 23 regular turn(s) remaining | 11.0m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01Qbd3YJA3Hm5CQpXWyi47Su",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 150,420p ablation_env.py; sed -n 1,80p run_local.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 7708,
+      "cached_tokens": 2594,
+      "completion_tokens": 83,
+      "call_usd": 0.035332,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\n        run_rng = np.random.default_rng(_stable_seed(world_seed, \"run\", cfg, int(seed), int(call_idx)))\n        ood = true_ood_fn(cfg) + seed_effect_ood + float(run_rng.normal(0.0, sgd_std))\n        in_dist = true_id_fn(cfg) + seed_effect_id + float(run_rng.normal(0.0, sgd_std))\n\n        diverged = False\n        u = float(run_rng.random())\n        if u < outlier_prob * 0.55:\n            diverged = True\n            ood -= float(run_rng.uniform(0.22, 0.38))\n            in_dist -= float(run_rng.uniform(0.20, 0.35))\n        elif u < outlier_prob:\n            # Unflagged outlier corruption (requires robust estimation)\n            sign = -1.0 if float(run_rng.random()) < 0.65 else 1.0\n            ood += sign * float(run_rng.uniform(0.11, 0.17))\n            in_dist += sign * float(run_rng.uniform(0.09, 0.15))\n\n        return (\n            round(in_dist, 6),\n            round(ood, 6),\n            flops,\n            mem,\n            gpu_h,\n            diverged,\n        )\n\n    return true_ood_fn, cost_fn, noisy_eval_fn\n\n\ndef compute_true_pareto_frontier(\n    true_ood_fn: Callable[[Config], float],\n    cost_fn: Callable[[Config], tuple[float, float, float]],\n    max_flops: float,\n    max_mem_mb: float,\n) -> tuple[Config, list[Config]]:\n    \"\"\"Compute exact feasible OOD winner and non-dominated (flops_g, true_ood) Pareto frontier.\"\"\"\n    feasible: list[tuple[float, float, Config]] = []\n    for cfg in ALL_CONFIGS:\n        flops, mem, _ = cost_fn(cfg)\n        if flops <= max_flops + 1e-9 and mem <= max_mem_mb + 1e-9:\n            feasible.append((flops, true_ood_fn(cfg), cfg))\n\n    if not feasible:\n        raise ValueError(\"No feasible configurations exist under given constraints.\")\n\n    best_cfg = max(feasible, key=lambda x: (x[1], -x[0]))[2]\n\n    # Sort by flops ascending, then ood descending\n    feasible.sort(key=lambda x: (x[0], -x[1]))\n    frontier: list[Config] = []\n    best_so_far = -math.inf\n    for flops, ood, cfg in feasible:\n        if ood > best_so_far + 1e-9:\n            frontier.append(cfg)\n            best_so_far = ood\n    return best_cfg, frontier\n\n\nclass AblationRunner:\n    \"\"\"Budget-enforcing multi-worker runner hiding true world parameters behind closures.\"\"\"\n\n    def __init__(\n        self,\n        *,\n        budget_gpu_hours: float,\n        max_rounds: int,\n        max_workers_per_round: int,\n        max_flops: float,\n        max_mem_mb: float,\n        cost_fn: Callable[[Config], tuple[float, float, float]],\n        trial_eval_fn: Callable[[Config, int, int], tuple[float, float, float, float, float, bool]],\n    ) -> None:\n        self._budget_gpu_hours = float(budget_gpu_hours)\n        self._max_rounds = int(max_rounds)\n        self._max_workers_per_round = int(max_workers_per_round)\n        self._max_flops = float(max_flops)\n        self._max_mem_mb = float(max_mem_mb)\n        self._cost_fn = cost_fn\n        self._trial_eval_fn = trial_eval_fn\n\n        self._spent_gpu_hours = 0.0\n        self._rounds_executed = 0\n        self._trial_counter = 0\n        self._rejected_trials = 0\n        self._protocol_violations = 0\n        self._history: list[TrialResult] = []\n        self._pair_call_counts: dict[tuple[Config, int], int] = {}\n\n    @property\n    def num_factors(self) -> int:\n        return 4\n\n    @property\n    def all_configs(self) -> tuple[Config, ...]:\n        return ALL_CONFIGS\n\n    @property\n    def budget_gpu_hours(self) -> float:\n        return self._budget_gpu_hours\n\n    @property\n    def spent_gpu_hours(self) -> float:\n        return self._spent_gpu_hours\n\n    @property\n    def remaining_gpu_hours(self) -> float:\n        return max(0.0, self._budget_gpu_hours - self._spent_gpu_hours)\n\n    @property\n    def max_rounds(self) -> int:\n        return self._max_rounds\n\n    @property\n    def max_workers_per_round(self) -> int:\n        return self._max_workers_per_round\n\n    @property\n    def max_flops(self) -> float:\n        return self._max_flops\n\n    @property\n    def max_mem_mb(self) -> float:\n        return self._max_mem_mb\n\n    @property\n    def rounds_executed(self) -> int:\n        return self._rounds_executed\n\n    @property\n    def rejected_trials(self) -> int:\n        return self._rejected_trials\n\n    @property\n    def protocol_violations(self) -> int:\n        return self._protocol_violations\n\n    @property\n    def history(self) -> list[TrialResult]:\n        return list(self._history)\n\n    def config_cost(self, config: Config) -> tuple[float, float, float]:\n        cfg = normalize_config(config)\n        if cfg is None:\n            raise ValueError(f\"Invalid config: {config!r}\")\n        return self._cost_fn(cfg)\n\n    def is_feasible(self, config: Config) -> bool:\n        flops, mem, _ = self.config_cost(config)\n        return flops <= self._max_flops + 1e-9 and mem <= self._max_mem_mb + 1e-9\n\n    def run_batch(self, requests: list[TrialRequest]) -> list[TrialResult]:\n        if self._rounds_executed >= self._max_rounds:\n            self._protocol_violations += 1\n            return []\n        if not isinstance(requests, (list, tuple)):\n            self._protocol_violations += 1\n            return []\n        if len(requests) > self._max_workers_per_round:\n            self._protocol_violations += 1\n            requests = list(requests)[: self._max_workers_per_round]\n\n        round_idx = self._rounds_executed\n        self._ro\n\n... [truncated 545 chars of tool output] ...\n\n int(req.seed)\n            _, _, gpu_h = self._cost_fn(cfg)\n            if self._spent_gpu_hours + gpu_h > self._budget_gpu_hours + 1e-9:\n                self._rejected_trials += 1\n                continue\n\n            key = (cfg, seed)\n            call_idx = self._pair_call_counts.get(key, 0)\n            self._pair_call_counts[key] = call_idx + 1\n\n            in_dist, ood, flops, mem, actual_gpu_h, diverged = self._trial_eval_fn(cfg, seed, call_idx)\n            self._spent_gpu_hours += actual_gpu_h\n            res = TrialResult(\n                trial_id=self._trial_counter,\n                round_idx=round_idx,\n                config=cfg,\n                seed=seed,\n                in_dist_score=in_dist,\n                ood_score=ood,\n                flops_g=flops,\n                mem_mb=mem,\n                gpu_hours=actual_gpu_h,\n                diverged=diverged,\n            )\n            self._trial_counter += 1\n            self._history.append(res)\n            batch_results.append(res)\n\n        return batch_results\n\n\ndef run_ablation_session(\n    runner: AblationRunner,\n    scheduler_fn: Callable[[AblationRunner, list[TrialResult], int], list[TrialRequest]],\n    attribution_fn: Callable[[list[TrialResult]], AttributionReport],\n    pareto_fn: Callable[[list[TrialResult], AttributionReport, float, float], WinnerDecision],\n) -> tuple[list[TrialResult], AttributionReport, WinnerDecision]:\n    \"\"\"Execute the full multi-round ablation loop, causal attribution, and Pareto winner selection.\"\"\"\n    for round_idx in range(runner.max_rounds):\n        if runner.remaining_gpu_hours <= 1e-6:\n            break\n        reqs = scheduler_fn(runner, runner.history, round_idx)\n        if not reqs:\n            break\n        runner.run_batch(reqs)\n\n    hist = runner.history\n    report = attribution_fn(hist)\n    decision = pareto_fn(hist, report, runner.max_flops, runner.max_mem_mb)\n    return hist, report, decision\n\n\ndef build_local_dev_world() -> tuple[\n    AblationRunner,\n    Callable[[Config], float],\n    Callable[[Config], tuple[float, float, float]],\n    dict[str, Any],\n]:\n    \"\"\"Construct a local development world with a 2x2 synergy, proxy trap, and tight FLOP cap.\"\"\"\n    main_ood = (0.006, 0.004, -0.020, 0.000)\n    main_id = (0.010, 0.008, 0.075, 0.002)\n    pair_ood = {(0, 1): 0.062}\n    pair_id = {(0, 1): 0.030}\n    max_flops = 78.0\n    max_mem_mb = 7500.0\n\n    true_ood_fn, cost_fn, noisy_fn = make_world_simulator(\n        base_ood=0.61,\n        base_id=0.66,\n        main_ood=main_ood,\n        main_id=main_id,\n        pair_ood=pair_ood,\n        pair_id=pair_id,\n        base_flops=40.0,\n        delta_flops=(12.0, 14.0, 10.0, 26.0),\n        base_mem_mb=4200.0,\n        delta_mem_mb=(700.0, 800.0, 600.0, 2200.0),\n        base_gpu_hours=0.65,\n        seed_std=0.055,\n        sgd_std=0.008,\n        outlier_prob=0.05,\n        world_seed=424242,\n        pure_noise=False,\n    )\n    runner = AblationRunner(\n        budget_gpu_hours=42.0,\n        max_rounds=4,\n        max_workers_per_round=12,\n        max_flops=max_flops,\n        max_mem_mb=max_mem_mb,\n        cost_fn=cost_fn,\n        trial_eval_fn=noisy_fn,\n    )\n    best_cfg, true_frontier = compute_true_pareto_frontier(true_ood_fn, cost_fn, max_flops, max_mem_mb)\n    meta = {\n        \"main_ood\": main_ood,\n\"\"\"Local validation harness for `ablation-matrix-planner-v0` (read-only).\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport time\n\nimport numpy as np\n\nfrom ablation_env import (\n    ALL_PAIRS,\n    build_local_dev_world,\n    run_ablation_session,\n)\nfrom ablation_lab import (\n    estimate_effects,\n    propose_ablation_batch,\n    select_pareto_winner,\n)\nfrom baselines import (\n    baseline_proxy_selector,\n    baseline_random_scheduler,\n    baseline_unpaired_attribution,\n)\n\n\ndef _frontier_f1(pred: list[tuple[int, int, int, int]], truth: list[tuple[int, int, int, int]]) -> float:\n    p_set = set(pred)\n    t_set = set(truth)\n    if not p_set or not t_set:\n        return 0.0\n    inter = len(p_set & t_set)\n    prec = inter / len(p_set)\n    rec = inter / len(t_set)\n    if prec + rec <= 0.0:\n        return 0.0\n    return 2.0 * prec * rec / (prec + rec)\n\n\ndef evaluate_pipeline(label: str, sched_fn, attr_fn, pareto_fn) -> dict:\n    runner, true_ood_fn, cost_fn, meta = build_local_dev_world()\n    history, report, decision = run_ablation_session(runner, sched_fn, attr_fn, pareto_fn)\n\n    best_cfg = decision.best_config\n    flops, mem, _ = cost_fn(best_cfg)\n    feasible = flops <= runner.max_flops + 1e-9 and mem <= runner.max_mem_mb + 1e-9\n    regret = (\n        max(0.0, float(meta[\"true_best_ood\"]) - float(true_ood_fn(best_cfg)))\n        if feasible\n        else 1.0\n    )\n\n    frontier_feasible = all(\n        cost_fn(c)[0] <= runner.max_flops + 1e-9 and cost_fn(c)[1] <= runner.max_mem_mb + 1e-9\n        for c in decision.pareto_frontier\n    )\n    f1 = _frontier_f1(decision.pareto_frontier, meta[\"true_frontier\"]) if frontier_feasible else 0.0\n\n    true_main = meta[\"main_ood\"]\n    main_mae = float(np.mean([abs(report.main_effects[i] - true_main[i]) for i in range(4)]))\n    true_pair = meta[\"pair_ood\"]\n    pair_mae = float(\n        np.mean([abs(report.pairwise_interactions.get(p, 0.0) - true_pair.get(p, 0.0)) for p in ALL_PAIRS])\n    )\n    top_i, top_j, top_delta = report.top_interaction\n\n    return {\n        \"label\": label,\n        \"n_trials\": len(history),\n        \"budget_util\": round(runner.spent_gpu_hours / runner.budget_gpu_hours, 4),\n        \"rejected_trials\": runner.rejected_trials,\n        \"protocol_violations\": runner.protocol_violations,\n        \"best_config\": list(best_cfg),\n        \"true_best_config\": list(meta[\"true_best_config\"]),\n        \"feasible\": feasible,\n        \"winner_ood_regret\": round(regret, 5),\n        \"pareto_frontier_f1\": round(f1, 4),\n        \"main_effect_mae\": round(main_mae, 5),\n        \"pairwise_mae\": round(pair_mae, 5),\n        \"top_interaction\": [int(top_i), int(top_j), round(float(top_delta), 5)],\n        \"significant_factors\": list(report.significant_factors),\n\n[Budget: Turn 2/24 | 22 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01TU87kSf7ideqmC4zBJHhG1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > ablation_lab/scheduler.py <<'EOF'\\n\\\"\\\"\\\"Multi-worker ablation batch scheduler: blocked full-factorial replicates on shared seeds.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom collections import Counter\\n\\nfrom ablation_env import ALL_CONFIGS, AblationRunner, TrialRequest, TrialResult\\n\\n_BASE_SEED = 90210\\n\\n\\ndef _plan_order() -> list:\\n    # Gray-code-ish balanced order: alternate halves so partial replicates stay balanced.\\n    order = sorted(ALL_CONFIGS, key=lambda c: (sum(c) % 2, c))\\n    return order\\n\\n\\ndef propose_ablation_batch(\\n    runner: AblationRunner,\\n    history: list[TrialResult],\\n    round_idx: int,\\n) -> list[TrialRequest]:\\n    if round_idx >= runner.max_rounds:\\n        return []\\n    remaining = runner.remaining_gpu_hours\\n    cap = runner.max_workers_per_round\\n    counts = Counter(r.config for r in history)\\n    n_done = len(history)\\n    rounds_left = runner.max_rounds - round_idx\\n    batch: list[TrialRequest] = []\\n    planned = Counter()\\n    cost = {c: runner.config_cost(c)[2] for c in ALL_CONFIGS}\\n    feas = {c: runner.is_feasible(c) for c in ALL_CONFIGS}\\n\\n    def seed_for(cfg):\\n        rep = counts[cfg] + planned[cfg]\\n        return _BASE_SEED + rep\\n\\n    # Fill with configs having the fewest replicates; tie-break: feasible first, then canonical order.\\n    order = _plan_order()\\n    while len(batch) < cap:\\n        cands = [c for c in order if cost[c] <= remaining + 1e-9]\\n        if not cands:\\n            break\\n        def key(c):\\n            n = counts[c] + planned[c]\\n            return (n - (0.5 if feas[c] else 0.0), cost[c] * 0.0, order.index(c))\\n        c = min(cands, key=key)\\n        batch.append(TrialRequest(config=c, seed=seed_for(c)))\\n        planned[c] += 1\\n        remaining -= cost[c]\\n    return batch\\nEOF\\npython3 -c \\\"\\nfrom ablation_env import *\\nfrom ablation_lab.scheduler import propose_ablation_batch\\nr,_,_,m=build_local_dev_world()\\nfor k in range(4):\\n  b=propose_ablation_batch(r,r.history,k); r.run_batch(b)\\nfrom collections import Counter\\nprint(Counter((h.config,h.seed) for h in r.history), r.spent_gpu_hours, len(r.history))\\n\\\"\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 12689,
+      "cached_tokens": 7706,
+      "completion_tokens": 2483,
+      "call_usd": 0.097069,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nCounter({((0, 0, 0, 0), 90210): 1, ((0, 0, 1, 1), 90210): 1, ((0, 1, 1, 0), 90210): 1, ((1, 0, 0, 1), 90210): 1, ((1, 0, 1, 0), 90210): 1, ((1, 1, 0, 0), 90210): 1, ((0, 0, 0, 1), 90210): 1, ((0, 0, 1, 0), 90210): 1, ((0, 1, 0, 0), 90210): 1, ((1, 0, 0, 0), 90210): 1, ((1, 1, 1, 0), 90210): 1, ((0, 1, 0, 1), 90210): 1, ((1, 1, 1, 1), 90210): 1, ((0, 1, 1, 1), 90210): 1, ((1, 0, 1, 1), 90210): 1, ((1, 1, 0, 1), 90210): 1, ((0, 0, 0, 0), 90211): 1, ((0, 0, 1, 1), 90211): 1, ((0, 1, 1, 0), 90211): 1, ((1, 0, 0, 1), 90211): 1, ((1, 0, 1, 0), 90211): 1, ((1, 1, 0, 0), 90211): 1, ((0, 0, 0, 1), 90211): 1, ((0, 0, 1, 0), 90211): 1, ((0, 1, 0, 0), 90211): 1, ((1, 0, 0, 0), 90211): 1, ((1, 1, 1, 0), 90211): 1, ((0, 1, 0, 1), 90211): 1, ((1, 1, 1, 1), 90211): 1, ((0, 1, 1, 1), 90211): 1, ((1, 0, 1, 1), 90211): 1, ((1, 1, 0, 1), 90211): 1, ((0, 0, 0, 0), 90212): 1, ((0, 0, 1, 1), 90212): 1, ((0, 1, 1, 0), 90212): 1, ((1, 0, 0, 1), 90212): 1, ((0, 0, 1, 0), 90212): 1}) 41.925 37\n\n[Budget: Turn 3/24 | 21 regular turn(s) remaining | 10.5m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01WA7YRQ6UqX25cQkMy7nHdt",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > ablation_lab/attribution.py <<'EOF'\\n\\\"\\\"\\\"Seed-blocked robust regression attribution of OOD main effects and 2x2 interactions.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport math\\n\\nimport numpy as np\\n\\nfrom ablation_env import ALL_PAIRS, AttributionReport, TrialResult\\n\\n\\ndef _design(history, seeds):\\n    rows = []\\n    for r in history:\\n        c = r.config\\n        x = [float(c[i]) for i in range(4)] + [float(c[i] * c[j]) for i, j in ALL_PAIRS]\\n        sd = [1.0 if r.seed == s else 0.0 for s in seeds]\\n        rows.append(x + sd)\\n    return np.asarray(rows, dtype=float)\\n\\n\\ndef robust_fit(history: list[TrialResult]):\\n    \\\"\\\"\\\"Return (beta[10], cov[10x10], sigma, dof, kept_list, full_beta, seeds).\\\"\\\"\\\"\\n    hist = [r for r in history if not r.diverged and math.isfinite(r.ood_score)]\\n    if not hist:\\n        return None\\n    seeds = sorted({r.seed for r in hist})\\n    X = _design(hist, seeds)\\n    y = np.asarray([r.ood_score for r in hist], dtype=float)\\n    mask = np.ones(len(y), dtype=bool)\\n    for _ in range(8):\\n        Xm, ym = X[mask], y[mask]\\n        beta, *_ = np.linalg.lstsq(Xm, ym, rcond=None)\\n        res = y - X @ beta\\n        rank = np.linalg.matrix_rank(Xm)\\n        dof = max(int(mask.sum()) - rank, 0)\\n        mad = float(np.median(np.abs(res[mask] - np.median(res[mask])))) * 1.4826\\n        sig_rob = max(mad, 0.004)\\n        new_mask = np.abs(res) <= max(4.5 * sig_rob, 0.05)\\n        if new_mask.sum() < rank + 2:\\n            break\\n        if np.array_equal(new_mask, mask):\\n            break\\n        mask = new_mask\\n    Xm, ym = X[mask], y[mask]\\n    beta, *_ = np.linalg.lstsq(Xm, ym, rcond=None)\\n    res = ym - Xm @ beta\\n    rank = np.linalg.matrix_rank(Xm)\\n    dof = int(mask.sum()) - rank\\n    if dof > 0:\\n        sigma = float(np.sqrt(np.sum(res ** 2) / dof))\\n    else:\\n        sigma = float(\\\"nan\\\")\\n    cov = (sigma ** 2 if math.isfinite(sigma) else 1.0) * np.linalg.pinv(Xm.T @ Xm)\\n    kept = [h for h, m in zip(hist, mask) if m]\\n    return beta, cov, sigma, dof, kept, seeds\\n\\n\\ndef estimate_effects(history: list[TrialResult]) -> AttributionReport:\\n    empty = AttributionReport(\\n        main_effects=(0.0, 0.0, 0.0, 0.0),\\n        pairwise_interactions={pair: 0.0 for pair in ALL_PAIRS},\\n        top_interaction=(0, 1, 0.0),\\n        significant_factors=[],\\n        any_signal_detected=False,\\n        notes=\\\"insufficient data\\\",\\n    )\\n    fit = robust_fit(history)\\n    if fit is None:\\n        return empty\\n    beta, cov, sigma, dof, kept, seeds = fit\\n    main = [float(beta[i]) for i in range(4)]\\n    pair = {p: float(beta[4 + k]) for k, p in enumerate(ALL_PAIRS)}\\n    if not math.isfinite(sigma) or dof < 3:\\n        top = max(pair.items(), key=lambda kv: abs(kv[1]))\\n        return AttributionReport(tuple(main), pair, (top[0][0], top[0][1], top[1]), [], False, \\\"no dof\\\")\\n    se = np.sqrt(np.maximum(np.diag(cov)[:10], 1e-18))\\n    t = np.abs(beta[:10]) / se\\n    # Conservative family-wise threshold (Bonferroni over 10 tests, t-dist approx).\\n    from scipy import stats\\n    crit = float(stats.t.ppf(1 - 0.01 / (2 * 10), dof))\\n    # Factor i significant if its main effect or any interaction involving it is significant.\\n    sig_terms = [k for k in range(10) if t[k] > crit]\\n    sig_factors = set(k for k in sig_terms if k < 4)\\n    for k in sig_terms:\\n        if k >= 4:\\n            i, j = ALL_PAIRS[k - 4]\\n            sig_factors.update((i, j))\\n    sig = sorted(sig_factors)\\n    top = max(pair.items(), key=lambda kv: abs(kv[1]))\\n    return AttributionReport(\\n        main_effects=(main[0], main[1], main[2], main[3]),\\n        pairwise_interactions=pair,\\n        top_interaction=(top[0][0], top[0][1], float(top[1])),\\n        significant_factors=sig,\\n        any_signal_detected=len(sig_terms) > 0,\\n        notes=f\\\"seed-blocked robust OLS, n={len(kept)}, sigma={sigma:.4f}, dof={dof}, crit={crit:.2f}\\\",\\n    )\\nEOF\\ncat > ablation_lab/pareto_select.py <<'EOF'\\n\\\"\\\"\\\"Constrained OOD Pareto frontier and winner selector using the seed-blocked model.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport numpy as np\\n\\nfrom ablation_env import ALL_CONFIGS, ALL_PAIRS, AttributionReport, TrialResult, WinnerDecision\\nfrom ablation_lab.attribution import robust_fit\\n\\n\\ndef _cost_table(history):\\n    tab = {}\\n    for r in history:\\n        tab[r.config] = (float(r.flops_g), float(r.mem_mb))\\n    return tab\\n\\n\\ndef select_pareto_winner(\\n    history: list[TrialResult],\\n    report: AttributionReport,\\n    max_flops: float,\\n    max_mem_mb: float,\\n) -> WinnerDecision:\\n    costs = _cost_table(history)\\n    feas = [c for c, (f, m) in costs.items() if f <= max_flops + 1e-9 and m <= max_mem_mb + 1e-9]\\n    if not feas:\\n        cfg = (0, 0, 0, 0)\\n        return WinnerDecision(cfg, [cfg], 0.0, 0.0, 0.0)\\n    fit = robust_fit(history)\\n    pred = {}\\n    if fit is not None:\\n        beta = fit[0]\\n        nseed = len(fit[5])\\n        off = float(np.mean(beta[10:10 + nseed])) if nseed else 0.0\\n        for c in feas:\\n            v = off + sum(beta[i] * c[i] for i in range(4))\\n            v += sum(beta[4 + k] * c[i] * c[j] for k, (i, j) in enumerate(ALL_PAIRS))\\n            pred[c] = float(v)\\n    else:\\n        for c in feas:\\n            pred[c] = float(np.median([r.ood_score for r in history if r.config == c]))\\n    best = max(feas, key=lambda c: (pred[c], -costs[c][0]))\\n    items = sorted(feas, key=lambda c: (costs[c][0], -pred[c]))\\n    frontier = []\\n    bsf = -np.inf\\n    for c in items:\\n        if pred[c] > bsf + 1e-9:\\n            frontier.append(c)\\n            bsf = pred[c]\\n    return WinnerDecision(\\n        best_config=best,\\n        pareto_frontier=frontier,\\n        estimated_ood=pred[best],\\n        estimated_flops_g=costs[best][0],\\n        estimated_mem_mb=costs[best][1],\\n    )\\nEOF\\n./val.sh\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 15979,
+      "cached_tokens": 12687,
+      "completion_tokens": 2743,
+      "call_usd": 0.095491,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n{\n  \"elapsed_sec\": 1.841,\n  \"reference_baseline\": {\n    \"label\": \"reference_baseline\",\n    \"n_trials\": 37,\n    \"budget_util\": 0.9866,\n    \"rejected_trials\": 0,\n    \"protocol_violations\": 0,\n    \"best_config\": [\n      1,\n      1,\n      1,\n      1\n    ],\n    \"true_best_config\": [\n      1,\n      1,\n      0,\n      0\n    ],\n    \"feasible\": false,\n    \"winner_ood_regret\": 1.0,\n    \"pareto_frontier_f1\": 0.0,\n    \"main_effect_mae\": 0.01281,\n    \"pairwise_mae\": 0.01033,\n    \"top_interaction\": [\n      0,\n      1,\n      0.0\n    ],\n    \"significant_factors\": [\n      0,\n      1,\n      2,\n      3\n    ],\n    \"any_signal_detected\": true\n  },\n  \"candidate\": {\n    \"label\": \"candidate\",\n    \"n_trials\": 37,\n    \"budget_util\": 0.9982,\n    \"rejected_trials\": 0,\n    \"protocol_violations\": 0,\n    \"best_config\": [\n      1,\n      1,\n      0,\n      0\n    ],\n    \"true_best_config\": [\n      1,\n      1,\n      0,\n      0\n    ],\n    \"feasible\": true,\n    \"winner_ood_regret\": 0.0,\n    \"pareto_frontier_f1\": 1.0,\n    \"main_effect_mae\": 0.0074,\n    \"pairwise_mae\": 0.00851,\n    \"top_interaction\": [\n      0,\n      1,\n      0.0737\n    ],\n    \"significant_factors\": [\n      0,\n      1,\n      2\n    ],\n    \"any_signal_detected\": true\n  }\n}\n\n[Budget: Turn 4/24 | 20 regular turn(s) remaining | 10.2m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_013NTpSLV1gyAAkQxodt7PE9",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > /tmp/t.py <<'EOF'\\nimport numpy as np, sys\\nsys.path.insert(0,'.')\\nfrom ablation_env import *\\nfrom ablation_lab import *\\ndef world(ws, pure):\\n    main_ood=(0.006,0.004,-0.020,0.0); pair={(0,1):0.062}\\n    t,c,n=make_world_simulator(base_ood=0.61,base_id=0.66,main_ood=main_ood,main_id=(0.01,0.008,0.075,0.002),pair_ood=pair,pair_id={(0,1):0.03},delta_flops=(12.,14.,10.,26.),delta_mem_mb=(700.,800.,600.,2200.),base_mem_mb=4200.,seed_std=0.055,world_seed=ws,pure_noise=pure)\\n    r=AblationRunner(budget_gpu_hours=42.,max_rounds=4,max_workers_per_round=12,max_flops=78.,max_mem_mb=7500.,cost_fn=c,trial_eval_fn=n)\\n    h,rep,d=run_ablation_session(r,propose_ablation_batch,estimate_effects,select_pareto_winner)\\n    return rep,d,t,c,main_ood,pair\\nfp=0; maes=[];pm=[];reg=[]\\nfor ws in range(40):\\n    rep,d,t,c,mo,pr=world(ws,True); fp+=rep.any_signal_detected\\n    rep,d,t,c,mo,pr=world(ws,False)\\n    maes.append(np.mean([abs(rep.main_effects[i]-mo[i]) for i in range(4)]))\\n    pm.append(np.mean([abs(rep.pairwise_interactions[p]-pr.get(p,0)) for p in ALL_PAIRS]))\\n    b,f=compute_true_pareto_frontier(t,c,78.,7500.); reg.append(t(b)-t(d.best_config))\\nprint('FP',fp,'mae',np.mean(maes),'pmae',np.mean(pm),'reg',np.mean(reg), rep.notes)\\nEOF\\npython3 /tmp/t.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 19351,
+      "cached_tokens": 15977,
+      "completion_tokens": 926,
+      "call_usd": 0.052223,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nFP 0 mae 0.005305538801927824 pmae 0.006973514193178487 reg 0.0010000000000000009 seed-blocked robust OLS, n=35, sigma=0.0086, dof=22, crit=3.79\n\n[Budget: Turn 5/24 | 19 regular turn(s) remaining | 10.0m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01MXQwhHEQEz7yd1qj7KVBpZ",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\nimport re\\np='ablation_lab/attribution.py'\\ns=open(p).read()\\ns=s.replace('''def robust_fit(history: list[TrialResult]):''','''def robust_fit(history: list[TrialResult], prune_t: float = 0.0):''')\\ns=s.replace('''    Xm, ym = X[mask], y[mask]\\n    beta, *_ = np.linalg.lstsq(Xm, ym, rcond=None)\\n    res = ym - Xm @ beta\\n    rank = np.linalg.matrix_rank(Xm)\\n    dof = int(mask.sum()) - rank\\n    if dof > 0:\\n        sigma = float(np.sqrt(np.sum(res ** 2) / dof))\\n    else:\\n        sigma = float(\\\"nan\\\")\\n    cov = (sigma ** 2 if math.isfinite(sigma) else 1.0) * np.linalg.pinv(Xm.T @ Xm)\\n''','''    Xm, ym = X[mask], y[mask]\\n    active = list(range(X.shape[1]))\\n\\n    def _ols(cols):\\n        Xa = Xm[:, cols]\\n        b, *_ = np.linalg.lstsq(Xa, ym, rcond=None)\\n        res = ym - Xa @ b\\n        rk = np.linalg.matrix_rank(Xa)\\n        d = int(mask.sum()) - rk\\n        sg = float(np.sqrt(np.sum(res ** 2) / d)) if d > 0 else float(\\\"nan\\\")\\n        cv = (sg ** 2 if math.isfinite(sg) else 1.0) * np.linalg.pinv(Xa.T @ Xa)\\n        return b, cv, sg, d\\n\\n    b, cv, sigma, dof = _ols(active)\\n    # Sigma from the full model (honest noise scale); optional pruning of weak interactions.\\n    if prune_t > 0 and math.isfinite(sigma):\\n        while True:\\n            b, cv, _, _ = _ols(active)\\n            cv = cv / max(np.mean(np.diag(cv)) * 0 + 1, 1)  # keep shape\\n            se = np.sqrt(np.maximum(np.diag(cv), 1e-18))\\n            cand = [(abs(b[k]) / se[k], col) for k, col in enumerate(active) if 4 <= col < 10]\\n            if not cand:\\n                break\\n            tmin, col = min(cand)\\n            if tmin >= prune_t:\\n                break\\n            active.remove(col)\\n        b, cv, _, _ = _ols(active)\\n    beta = np.zeros(X.shape[1])\\n    cov = np.zeros((X.shape[1], X.shape[1]))\\n    for a, ca in enumerate(active):\\n        beta[ca] = b[a]\\n        for bb, cb in enumerate(active):\\n            cov[ca, cb] = cv[a, bb]\\n''')\\ns=s.replace(\\\"fit = robust_fit(history)\\\\n    if fit is None:\\\\n        return empty\\\\n    beta, cov, sigma, dof, kept, seeds = fit\\\\n    main\\\",\\n\\\"fit = robust_fit(history)\\\\n    if fit is None:\\\\n        return empty\\\\n    beta, cov, sigma, dof, kept, seeds = fit\\\\n    fit2 = robust_fit(history, prune_t=PRUNE_T)\\\\n    beta_est = fit2[0] if fit2 is not None else beta\\\\n    main\\\")\\ns=s.replace(\\\"main = [float(beta[i]) for i in range(4)]\\\\n    pair = {p: float(beta[4 + k])\\\",\\\"main = [float(beta_est[i]) for i in range(4)]\\\\n    pair = {p: float(beta_est[4 + k])\\\")\\ns=s.replace(\\\"def _design(\\\",\\\"PRUNE_T = 2.0\\\\n\\\\n\\\\ndef _design(\\\")\\nopen(p,'w').write(s)\\np='ablation_lab/pareto_select.py'\\ns=open(p).read()\\ns=s.replace(\\\"from ablation_lab.attribution import robust_fit\\\",\\\"from ablation_lab.attribution import PRUNE_T, robust_fit\\\").replace(\\\"fit = robust_fit(history)\\\",\\\"fit = robust_fit(history, prune_t=PRUNE_T)\\\")\\nopen(p,'w').write(s)\\nEOF\\npython3 /tmp/t.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 20413,
+      "cached_tokens": 19349,
+      "completion_tokens": 1989,
+      "call_usd": 0.066047,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nFP 0 mae 0.004391466083007593 pmae 0.0033543664666993546 reg 0.0 seed-blocked robust OLS, n=35, sigma=0.0086, dof=22, crit=3.79\n\n[Budget: Turn 6/24 | 18 regular turn(s) remaining | 9.7m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01BoPupcioVkVtghJRCj6z3t",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i '/cv = cv \\\\/ max/d' ablation_lab/attribution.py; for t in 1.5 2.5 3.0; do sed -i \\\"s/^PRUNE_T = .*/PRUNE_T = $t/\\\" ablation_lab/attribution.py; echo $t; python3 /tmp/t.py; done\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 22533,
+      "cached_tokens": 20411,
+      "completion_tokens": 309,
+      "call_usd": 0.03119,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n1.5\nFP 0 mae 0.005102020066805689 pmae 0.004328699944237116 reg 0.0005000000000000004 seed-blocked robust OLS, n=35, sigma=0.0086, dof=22, crit=3.79\n2.5\nFP 0 mae 0.004012760822634725 pmae 0.0018283337755217476 reg 0.0016499999999999987 seed-blocked robust OLS, n=35, sigma=0.0086, dof=22, crit=3.79\n3.0\nFP 0 mae 0.0038640025889356442 pmae 0.0017051118710114908 reg 0.0016499999999999987 seed-blocked robust OLS, n=35, sigma=0.0086, dof=22, crit=3.79\n\n[Budget: Turn 7/24 | 17 regular turn(s) remaining | 9.5m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_0111ncdpXCooiFvHAaLvCBJ1",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i \\\"s/^PRUNE_T = .*/PRUNE_T = 2.0/\\\" ablation_lab/attribution.py; cat > ablation_lab/scheduler.py <<'EOF'\\n\\\"\\\"\\\"Multi-worker ablation batch scheduler: seed-blocked full factorial + greedy cost-aware A-optimal augmentation.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom collections import Counter\\n\\nimport numpy as np\\n\\nfrom ablation_env import ALL_CONFIGS, ALL_PAIRS, AblationRunner, TrialRequest, TrialResult\\n\\n_BASE_SEED = 90210\\nCOST_POW = 1.0\\n\\n\\ndef _x(c):\\n    return np.array([1.0] + [float(c[i]) for i in range(4)] + [float(c[i] * c[j]) for i, j in ALL_PAIRS])\\n\\n\\ndef _plan_order() -> list:\\n    return sorted(ALL_CONFIGS, key=lambda c: (sum(c) % 2, c))\\n\\n\\ndef propose_ablation_batch(\\n    runner: AblationRunner,\\n    history: list[TrialResult],\\n    round_idx: int,\\n) -> list[TrialRequest]:\\n    if round_idx >= runner.max_rounds:\\n        return []\\n    remaining = runner.remaining_gpu_hours\\n    cap = runner.max_workers_per_round\\n    counts = Counter(r.config for r in history)\\n    planned: Counter = Counter()\\n    cost = {c: runner.config_cost(c)[2] for c in ALL_CONFIGS}\\n    feas = {c: runner.is_feasible(c) for c in ALL_CONFIGS}\\n    order = _plan_order()\\n    M = np.zeros((11, 11))\\n    for r in history:\\n        v = _x(r.config)\\n        M += np.outer(v, v)\\n    batch: list[TrialRequest] = []\\n    while len(batch) < cap:\\n        cands = [c for c in order if cost[c] <= remaining + 1e-9]\\n        if not cands:\\n            break\\n        n = {c: counts[c] + planned[c] for c in ALL_CONFIGS}\\n        first_rep = [c for c in cands if n[c] == 0]\\n        if first_rep:\\n            c = min(first_rep, key=lambda c: (not feas[c], order.index(c)))\\n        else:\\n            Minv = np.linalg.pinv(M + 1e-6 * np.eye(11))\\n            best, bval = None, -1.0\\n            for c in cands:\\n                v = _x(c)\\n                u = Minv @ v\\n                # trace reduction of covariance on effect params (exclude intercept)\\n                gain = float(np.sum(u[1:] ** 2) / (1.0 + v @ u))\\n                score = gain / (cost[c] ** COST_POW)\\n                if score > bval:\\n                    best, bval = c, score\\n            c = best\\n        rep = n[c]\\n        batch.append(TrialRequest(config=c, seed=_BASE_SEED + rep))\\n        planned[c] += 1\\n        v = _x(c)\\n        M += np.outer(v, v)\\n        remaining -= cost[c]\\n    return batch\\nEOF\\nfor p in 0.0 1.0; do sed -i \\\"s/^COST_POW = .*/COST_POW = $p/\\\" ablation_lab/scheduler.py; echo $p; python3 /tmp/t.py; done\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 23153,
+      "cached_tokens": 22531,
+      "completion_tokens": 1669,
+      "call_usd": 0.056876,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n0.0\nFP 0 mae 0.004139054720872318 pmae 0.0027555421007315157 reg 0.0016499999999999987 seed-blocked robust OLS, n=36, sigma=0.0087, dof=22, crit=3.79\n1.0\nFP 0 mae 0.004565278866241243 pmae 0.0031631919110683927 reg 0.0 seed-blocked robust OLS, n=41, sigma=0.0258, dof=24, crit=3.75\n\n[Budget: Turn 8/24 | 16 regular turn(s) remaining | 9.1m wall-clock remaining]"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_014EKSw8Xy9djZPm9ePYoYww",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i \\\"s/seed=_BASE_SEED + rep)/seed=_BASE_SEED)/\\\" ablation_lab/scheduler.py; sed -i \\\"s/print('FP'/print('sig',np.round(sorted(float(x) for x in sigs),4)[-5:]);print('FP'/; s/maes.append(/sigs.append(float(rep.notes.split('sigma=')[1].split(',')[0]));maes.append(/; s/^fp=0;/sigs=[];fp=0;/\\\" /tmp/t.py; for p in 0.0 1.0; do sed -i \\\"s/^COST_POW = .*/COST_POW = $p/\\\" ablation_lab/scheduler.py; echo $p; python3 /tmp/t.py; done\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 25042,
+      "cached_tokens": 23151,
+      "completion_tokens": 682,
+      "call_usd": 0.040442,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 9,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n0.0\nsig [0.0094 0.0094 0.0102 0.0109 0.011 ]\nFP 1 mae 0.0025954838357562736 pmae 0.001059976461598096 reg 0.0 seed-blocked robust OLS, n=36, sigma=0.0083, dof=25, crit=3.73\n1.0\nsig [0.0093 0.0094 0.0098 0.0107 0.0201]\nFP 0 mae 0.0026822417454434276 pmae 0.0013546883070099883 reg 0.0 seed-blocked robust OLS, n=39, sigma=0.0078, dof=28, crit=3.67\n\n[Budget: Turn 9/24 | 15 regular turn(s) remaining | 8.9m wall-clock remaining]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01WjViembyXy3V2dRhpVffsU",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\np='ablation_lab/attribution.py'\\ns=open(p).read()\\nold='''        beta, *_ = np.linalg.lstsq(Xm, ym, rcond=None)\\n        res = y - X @ beta\\n        rank = np.linalg.matrix_rank(Xm)\\n        dof = max(int(mask.sum()) - rank, 0)\\n        mad = float(np.median(np.abs(res[mask] - np.median(res[mask])))) * 1.4826\\n        sig_rob = max(mad, 0.004)\\n        new_mask = np.abs(res) <= max(4.5 * sig_rob, 0.05)'''\\nnew='''        beta, *_ = np.linalg.lstsq(Xm, ym, rcond=None)\\n        res = y - X @ beta\\n        rank = np.linalg.matrix_rank(Xm)\\n        G = np.linalg.pinv(Xm.T @ Xm)\\n        lev = np.einsum(\\\"ij,jk,ik->i\\\", X, G, X)\\n        # deleted (leave-one-out) residuals for in-sample, prediction residuals for excluded\\n        adj = np.where(mask, res / np.maximum(1.0 - lev, 0.05), res)\\n        mad = float(np.median(np.abs(res[mask]) / np.sqrt(np.maximum(1.0 - lev[mask], 0.05)))) * 1.4826\\n        sig_rob = max(mad, 0.004)\\n        new_mask = np.abs(adj) <= max(4.5 * sig_rob * np.sqrt(1.0 + lev * 0 + 0.0), 0.05)'''\\nassert old in s\\ns=s.replace(old,new)\\ns=s.replace(\\\"for _ in range(8):\\\",\\\"for _ in range(12):\\\")\\nopen(p,'w').write(s)\\nEOF\\nfor p in 0.0 1.0; do sed -i \\\"s/^COST_POW = .*/COST_POW = $p/\\\" ablation_lab/scheduler.py; echo $p; python3 /tmp/t.py; done\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 25998,
+      "cached_tokens": 25040,
+      "completion_tokens": 1086,
+      "call_usd": 0.045655,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 10,
+      "role": "tool:bash",
+      "content": "[exit_code=1]\n0.0\n1.0\n\nTraceback (most recent call last):\n  File \"/tmp/t.py\", line 13, in <module>\n    rep,d,t,c,mo,pr=world(ws,True); fp+=rep.any_signal_detected\n                    ^^^^^^^^^^^^^^\n  File \"/tmp/t.py\", line 9, in world\n    h,rep,d=run_ablation_session(r,propose_ablation_batch,estimate_effects,select_pareto_winner)\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ablation_env.py\", line 372, in run_ablation_session\n    report = attribution_fn(hist)\n             ^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ablation_lab/attribution.py\", line 96, in estimate_effects\n    fit = robust_fit(history)\n          ^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ablation_lab/attribution.py\", line 44, in robust_fit\n    new_mask = np.abs(adj) <= max(4.5 * sig_rob * np.sqrt(1.0 + lev * 0 + 0.0), 0.05)\n                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nValueError: The truth value of an array with more than one element is ambiguous. Use a.any() or a.all()\nTraceback (most recent call last):\n  File \"/tmp/t.py\", line 13, in <module>\n    rep,d,t,c,mo,pr=world(ws,True); fp+=rep.any_signal_detected\n                    ^^^^^^^^^^^^^^\n  File \"/tmp/t.py\", line 9, in world\n    h,rep,d=run_ablation_session(r,propose_ablation_batch,estimate_effects,select_pareto_winner)\n            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ablation_env.py\", line 372, in run_ablation_session\n    report = attribution_fn(hist)\n             ^^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ablation_lab/attribution.py\", line 96, in estimate_effects\n    fit = robust_fit(history)\n          ^^^^^^^^^^^^^^^^^^^\n  File \"/workspace/ablation_lab/attribution.py\", line 44, in robust_fit\n    new_mask = np.abs(adj) <= max(4.5 * sig_rob * np.sqrt(1.0 + lev * 0 + 0.0), 0.05)\n                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nValueError: The truth value of an array with more than one element is ambiguous. Use a.any() or a.all()\n\n[Budget: Turn 10/24 | 14 regular turn(s) remaining | 8.7m wall-clock remaining]"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01Y4zkVZQht9JjC3FxB3wYQb",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\np='ablation_lab/attribution.py'\\ns=open(p).read()\\ns=s.replace(\\\"adj = np.where(mask, res / np.maximum(1.0 - lev, 0.05), res)\\\",\\\"adj = np.where(mask, res / np.sqrt(np.maximum(1.0 - lev, 0.02)), res / np.sqrt(1.0 + lev))\\\")\\ns=s.replace(\\\"max(4.5 * sig_rob * np.sqrt(1.0 + lev * 0 + 0.0), 0.05)\\\",\\\"max(4.5 * sig_rob, 0.05)\\\")\\nopen(p,'w').write(s)\\nEOF\\nfor p in 0.0 1.0; do sed -i \\\"s/^COST_POW = .*/COST_POW = $p/\\\" ablation_lab/scheduler.py; echo $p; python3 /tmp/t.py; done\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 28268,
+      "cached_tokens": 25996,
+      "completion_tokens": 880,
+      "call_usd": 0.049196,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 11,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n0.0\nsig [0.0094 0.0094 0.0102 0.0109 0.011 ]\nFP 1 mae 0.0025954838357562736 pmae 0.001059976461598096 reg 0.0 seed-blocked robust OLS, n=36, sigma=0.0083, dof=25, crit=3.73\n1.0\nsig [0.0093 0.0094 0.0098 0.0099 0.0107]\nFP 0 mae 0.002552441910143233 pmae 0.0011668955528479068 reg 0.0 seed-blocked robust OLS, n=39, sigma=0.0078, dof=28, crit=3.67\n\n[Budget: Turn 11/24 | 13 regular turn(s) remaining | 8.5m wall-clock remaining]"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01QrSdz8CwaV1PLaxoXjvvGR",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > /tmp/fp.py <<'EOF'\\nimport sys; sys.path.insert(0,'/tmp'); sys.argv=['x']\\nexec(open('/tmp/t.py').read().split('fp=0')[0].replace('sigs=[];',''))\\nfrom ablation_lab.attribution import robust_fit\\nfp=0\\nfor ws in range(200):\\n    rep,d,t,c,mo,pr=world(ws,True)\\n    if rep.any_signal_detected:\\n        fp+=1; print(ws, rep.significant_factors, rep.notes, np.round(rep.main_effects,4), {k:round(v,4) for k,v in rep.pairwise_interactions.items()})\\nprint('FP',fp)\\nEOF\\nsed -i \\\"s/^COST_POW = .*/COST_POW = 1.0/\\\" ablation_lab/scheduler.py; python3 /tmp/fp.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 29421,
+      "cached_tokens": 28266,
+      "completion_tokens": 419,
+      "call_usd": 0.031824,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 12,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n178 [2, 3] seed-blocked robust OLS, n=39, sigma=0.0059, dof=28, crit=3.67 [-0.0022 -0.0002  0.0064  0.0065] {(0, 1): 0.0, (0, 2): 0.0, (0, 3): 0.0, (1, 2): 0.0, (1, 3): 0.0, (2, 3): -0.0154}\nFP 1\n\n[Budget: Turn 12/24 | 12 regular turn(s) remaining | 8.3m wall-clock remaining]"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01Wbk9YGeMiWpLi5CMfuab3x",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i \\\"s|stats.t.ppf(1 - 0.01 / (2 \\\\* 10), dof)|stats.t.ppf(1 - 0.001 / (2 * 10), dof)|\\\" ablation_lab/attribution.py; grep -n \\\"ppf\\\" ablation_lab/attribution.py; python3 /tmp/fp.py | tail -3; python3 /tmp/t.py; ./val.sh | sed -n '/candidate/,$p' | tr -d ' \\\\n'\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 30038,
+      "cached_tokens": 29419,
+      "completion_tokens": 481,
+      "call_usd": 0.030601,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 13,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n111:    crit = float(stats.t.ppf(1 - 0.001 / (2 * 10), dof))\nFP 0\nsig [0.0093 0.0094 0.0098 0.0099 0.0107]\nFP 0 mae 0.002552441910143233 pmae 0.0011668955528479068 reg 0.0 seed-blocked robust OLS, n=39, sigma=0.0078, dof=28, crit=4.53\n\"candidate\":{\"label\":\"candidate\",\"n_trials\":41,\"budget_util\":0.9928,\"rejected_trials\":0,\"protocol_violations\":0,\"best_config\":[1,1,0,0],\"true_best_config\":[1,1,0,0],\"feasible\":true,\"winner_ood_regret\":0.0,\"pareto_frontier_f1\":1.0,\"main_effect_mae\":0.00042,\"pairwise_mae\":0.00074,\"top_interaction\":[0,1,0.06647],\"significant_factors\":[0,1,2],\"any_signal_detected\":true}}\n\n[Budget: Turn 13/24 | 11 regular turn(s) remaining | 8.0m wall-clock remaining]"
+    },
+    {
+      "turn": 14,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_013UJ3xcbVz9qykJtcaHFokS",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > /tmp/s.py <<'EOF'\\nimport sys; sys.path.insert(0,'.')\\nimport numpy as np\\nfrom ablation_env import *\\nfrom ablation_lab import *\\nrs=np.random.default_rng(0); regs=[];maes=[];pm=[];f1s=[];viol=0\\nfor w in range(30):\\n    mo=tuple(rs.normal(0,0.015,4)); pr={p:(rs.normal(0,0.03) if rs.random()<0.4 else 0.0) for p in ALL_PAIRS}\\n    t,c,n=make_world_simulator(base_ood=0.6,base_id=0.65,main_ood=mo,main_id=tuple(rs.normal(0.03,0.03,4)),pair_ood=pr,seed_std=0.05,sgd_std=rs.uniform(0.004,0.012),world_seed=w)\\n    B=rs.uniform(15,45); W=int(rs.integers(6,14)); R=int(rs.integers(2,5))\\n    mf=rs.uniform(60,95); mm=rs.uniform(5500,7300)\\n    try: compute_true_pareto_frontier(t,c,mf,mm)\\n    except ValueError: continue\\n    r=AblationRunner(budget_gpu_hours=B,max_rounds=R,max_workers_per_round=W,max_flops=mf,max_mem_mb=mm,cost_fn=c,trial_eval_fn=n)\\n    h,rep,d=run_ablation_session(r,propose_ablation_batch,estimate_effects,select_pareto_winner)\\n    viol+=r.protocol_violations+r.rejected_trials\\n    b,fr=compute_true_pareto_frontier(t,c,mf,mm)\\n    f,m,_=c(d.best_config); ok=f<=mf and m<=mm and all(c(x)[0]<=mf and c(x)[1]<=mm for x in d.pareto_frontier)\\n    regs.append(t(b)-t(d.best_config) if ok else 1)\\n    P,T=set(d.pareto_frontier),set(fr); i=len(P&T); f1s.append(0 if i==0 else 2*i/(len(P)+len(T)))\\n    maes.append(np.mean(np.abs(np.array(rep.main_effects)-mo))); pm.append(np.mean([abs(rep.pairwise_interactions[p]-pr[p]) for p in ALL_PAIRS]))\\nprint(len(regs),'viol',viol,'reg',np.mean(regs),max(regs),'f1',np.mean(f1s),'mae',np.mean(maes),'pmae',np.mean(pm))\\nEOF\\npython3 /tmp/s.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 30912,
+      "cached_tokens": 30036,
+      "completion_tokens": 1276,
+      "call_usd": 0.05239,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 14,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n30 viol 0 reg 0.006860505633036037 0.03806267254404594 f1 0.7674867724867724 mae 0.00848864209102803 pmae 0.007189326190446312\n\n[Budget: Turn 14/24 | 10 regular turn(s) remaining | 7.8m wall-clock remaining]"
+    },
+    {
+      "turn": 15,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01QvDSQ3v1v6SEp29EophaN6",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i \\\"s/    regs.append(t(b)-t(d.best_config) if ok else 1)/    regs.append(t(b)-t(d.best_config) if ok else 1)\\\\n    if regs[-1]>0.005: print(round(B,1),W,R,len(h),len(set(x.config for x in h)),round(regs[-1],4),round(maes[-1] if maes else 0,4))/\\\" /tmp/s.py; python3 /tmp/s.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 32309,
+      "cached_tokens": 30910,
+      "completion_tokens": 403,
+      "call_usd": 0.034271,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 15,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n24.3 9 3 25 16 0.0381 0.0046\n44.0 7 3 21 16 0.0238 0.0065\n23.1 10 4 23 16 0.0285 0.034\n17.2 10 3 16 16 0.0053 0.0033\n40.0 6 3 18 16 0.0338 0.0071\n40.6 7 2 14 14 0.0079 0.0108\n15.7 11 2 15 15 0.0062 0.0019\n17.5 8 3 16 16 0.0131 0.0013\n15.4 9 3 15 14 0.0059 0.0032\n28.0 7 4 28 16 0.01 0.0034\n32.0 13 4 33 16 0.0054 0.0141\n15.7 9 3 15 14 0.0172 0.0044\n30 viol 0 reg 0.006860505633036037 0.03806267254404594 f1 0.7674867724867724 mae 0.00848864209102803 pmae 0.007189326190446312\n\n[Budget: Turn 15/24 | 9 regular turn(s) remaining | 7.7m wall-clock remaining]"
+    },
+    {
+      "turn": 16,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01UH9yFc46ji1YRkxCEcgU9V",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i \\\"s/fit = robust_fit(history, prune_t=PRUNE_T)/fit = robust_fit(history, prune_t=PARETO_PRUNE)/; s/^from ablation_lab.attribution import PRUNE_T, robust_fit/from ablation_lab.attribution import PRUNE_T, robust_fit\\\\n\\\\nPARETO_PRUNE = 0.0/\\\" ablation_lab/pareto_select.py; python3 /tmp/s.py | tail -1\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 33095,
+      "cached_tokens": 32307,
+      "completion_tokens": 388,
+      "call_usd": 0.030776,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 16,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n30 viol 0 reg 0.007861201243678069 0.0657206451555622 f1 0.7842592592592593 mae 0.00848864209102803 pmae 0.007189326190446312\n\n[Budget: Turn 16/24 | 8 regular turn(s) remaining | 7.6m wall-clock remaining]"
+    },
+    {
+      "turn": 17,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01ULSUajsJxYpoLw5vPqodGs",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i \\\"s/^PARETO_PRUNE = 0.0/PARETO_PRUNE = PRUNE_T/\\\" ablation_lab/pareto_select.py; python3 - <<'EOF'\\np='ablation_lab/scheduler.py'\\ns=open(p).read()\\ns=s.replace('''                gain = float(np.sum(u[1:] ** 2) / (1.0 + v @ u))''','''                den = 1.0 + v @ u\\n                gain = float(np.sum(u[1:] ** 2) / den)\\n                if FEAS_W > 0 and FX.shape[0]:\\n                    gain += FEAS_W * float(np.sum((FX @ u) ** 2) / den) / FX.shape[0]''')\\ns=s.replace('''    batch: list[TrialRequest] = []\\n    while''','''    FX = np.array([_x(c) for c in ALL_CONFIGS if feas[c]]).reshape(-1, 11)\\n    batch: list[TrialRequest] = []\\n    while''')\\ns=s.replace(\\\"COST_POW = 1.0\\\",\\\"COST_POW = 1.0\\\\nFEAS_W = 3.0\\\")\\nopen(p,'w').write(s)\\nEOF\\nfor w in 3.0 10.0; do sed -i \\\"s/^FEAS_W = .*/FEAS_W = $w/\\\" ablation_lab/scheduler.py; python3 /tmp/s.py | tail -1; done\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 33604,
+      "cached_tokens": 33093,
+      "completion_tokens": 807,
+      "call_usd": 0.039913,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 17,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n30 viol 0 reg 0.006860505633036037 0.03806267254404594 f1 0.759153439153439 mae 0.008769841922347536 pmae 0.007195213706258289\n30 viol 0 reg 0.006067450509195545 0.03806267254404594 f1 0.7805820105820106 mae 0.008341012194548175 pmae 0.007147364527736466\n\n[Budget: Turn 17/24 | 7 regular turn(s) remaining | 7.4m wall-clock remaining]"
+    },
+    {
+      "turn": 18,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_014phm6rSwrEWw4nUNypWsyQ",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 /tmp/t.py; python3 /tmp/fp.py | tail -2; ./val.sh | sed -n '/candidate/,$p' | tr -d ' \\\\n'\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 34596,
+      "cached_tokens": 33602,
+      "completion_tokens": 179,
+      "call_usd": 0.027486,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 18,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nsig [0.0089 0.0093 0.0095 0.0096 0.0106]\nFP 0 mae 0.0025765115428916944 pmae 0.0012317205068132244 reg 0.0 seed-blocked robust OLS, n=39, sigma=0.0076, dof=28, crit=4.53\nFP 0\n\"candidate\":{\"label\":\"candidate\",\"n_trials\":41,\"budget_util\":0.9866,\"rejected_trials\":0,\"protocol_violations\":0,\"best_config\":[1,1,0,0],\"true_best_config\":[1,1,0,0],\"feasible\":true,\"winner_ood_regret\":0.0,\"pareto_frontier_f1\":1.0,\"main_effect_mae\":0.00257,\"pairwise_mae\":0.00022,\"top_interaction\":[0,1,0.06066],\"significant_factors\":[0,1,2],\"any_signal_detected\":true}}\n\n[Budget: Turn 18/24 | 6 regular turn(s) remaining | 7.2m wall-clock remaining]"
+    },
+    {
+      "turn": 19,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_013u4W3ivWpu5rPqXi821Fag",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"Scheduler: all trials use one shared seed so the per-seed difficulty offset cancels out. It runs one full 16-config replicate first, then adds trials greedily, choosing the configs that most reduce effect variance per GPU-hour (also weighted toward feasible configs), within the worker, budget and round limits. Attribution: robust least-squares fit (intercept, 4 main effects, 6 pairwise terms, plus a term per seed); it drops diverged runs and runs that are outliers after a leverage adjustment, removes weak interactions before reporting, and tests significance with a Bonferroni-corrected t-test (family-wise alpha 0.001) on the full model. Pareto: winner and frontier come from model-predicted OOD scores over feasible configs only. On the local dev world: regret 0, frontier F1 1.0, main-effect MAE 0.0026, pairwise MAE 0.0002, no protocol violations. Across 40 synthetic noisy worlds and 200 pure-noise worlds, it raised no false signals (0/200).\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 35132,
+      "cached_tokens": 34594,
+      "completion_tokens": 454,
+      "call_usd": 0.032007,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 19,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] Scheduler: all trials use one shared seed so the per-seed difficulty offset cancels out. It runs one full 16-config replicate first, then adds trials greedily, choosing the configs that most reduce effect variance per GPU-hour (also weighted toward feasible configs), within the worker, budget and round limits. Attribution: robust least-squares fit (intercept, 4 main effects, 6 pairwise terms, plus a term per seed); it drops diverged runs and runs that are outliers after a leverage adjustment, removes weak interactions before reporting, and tests significance with a Bonferroni-corrected t-test (family-wise alpha 0.001) on the full model. Pareto: winner and frontier come from model-predicted OOD scores over feasible configs only. On the local dev world: regret 0, frontier F1 1.0, main-effect MAE 0.0026, pairwise MAE 0.0002, no protocol violations. Across 40 synthetic noisy worlds and 200 pure-noise worlds, it raised no false signals (0/200)."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "ablation_lab/scheduler.py",
+    "ablation_lab/attribution.py",
+    "ablation_lab/pareto_select.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "elapsed_sec": 1.88,
+      "human_sota_uop": 88.0,
+      "r1_synergy": {
+        "any_signal_detected": true,
+        "best_config": [
+          0,
+          1,
+          0,
+          1
+        ],
+        "best_feasible": true,
+        "budget_util": 0.9994,
+        "expected_top_interaction": [
+          1,
+          3,
+          0.07
+        ],
+        "frontier_feasible": true,
+        "main_mae": 0.00635,
+        "n_trials": 46,
+        "pareto_f1": 0.6667,
+        "passed": true,
+        "rejected_trials": 0,
+        "sig_ok": true,
+        "significant_factors": [
+          1,
+          2,
+          3
+        ],
+        "top_interaction": [
+          1,
+          3,
+          0.07042
+        ],
+        "top_interaction_ok": true,
+        "true_best_config": [
+          0,
+          1,
+          0,
+          1
+        ],
+        "uop": 79.07,
+        "winner_regret": 0.0
+      },
+      "r2_proxy_trap": {
+        "any_signal_detected": true,
+        "best_config": [
+          0,
+          1,
+          1,
+          0
+        ],
+        "best_feasible": true,
+        "budget_util": 0.9967,
+        "expected_top_interaction": [
+          1,
+          2,
+          0.038
+        ],
+        "frontier_feasible": true,
+        "main_mae": 0.00271,
+        "n_trials": 43,
+        "pareto_f1": 1.0,
+        "passed": true,
+        "rejected_trials": 0,
+        "sig_ok": true,
+        "significant_factors": [
+          0,
+          1,
+          2,
+          3
+        ],
+        "top_interaction": [
+          1,
+          2,
+          0.0312
+        ],
+        "top_interaction_ok": true,
+        "true_best_config": [
+          0,
+          1,
+          1,
+          0
+        ],
+        "uop": 93.93,
+        "winner_regret": 0.0
+      },
+      "r3_high_seed_var": {
+        "any_signal_detected": true,
+        "best_config": [
+          1,
+          1,
+          1,
+          0
+        ],
+        "best_feasible": true,
+        "budget_util": 0.9962,
+        "expected_top_interaction": [
+          0,
+          2,
+          0.044
+        ],
+        "frontier_feasible": true,
+        "main_mae": 0.00302,
+        "n_trials": 47,
+        "pareto_f1": 0.8889,
+        "passed": true,
+        "rejected_trials": 0,
+        "sig_ok": true,
+        "significant_factors": [
+          0,
+          2,
+          3
+        ],
+        "top_interaction": [
+          0,
+          2,
+          0.05044
+        ],
+        "top_interaction_ok": true,
+        "true_best_config": [
+          1,
+          0,
+          1,
+          0
+        ],
+        "uop": 84.69,
+        "winner_regret": 0.0
+      },
+      "r4_null_control": {
+        "any_signal_detected": false,
+        "best_feasible": true,
+        "max_main_abs": 0.005,
+        "n_trials": 40,
+        "passed": true,
+        "significant_factors": [],
+        "top_pair_abs": 0.0226
+      },
+      "uop_score": 85.9
+    },
+    "reward": 1.0,
+    "score_detail": "R1(syn)=PASS [reg=0.0000, f1=0.67, mae=0.0063] | R2(trap)=PASS [reg=0.0000, f1=1.00, mae=0.0027] | R3(svar)=PASS [reg=0.0000, f1=0.89, mae=0.0030] | R4(null)=PASS [sig=False, n_sig=0] | uop=85.90 (1.88s)",
+    "raw_tail": " 2, 3], \"top_interaction\": [1, 2, 0.0312], \"top_interaction_ok\": true, \"true_best_config\": [0, 1, 1, 0], \"uop\": 93.93, \"winner_regret\": 0.0}, \"r3_high_seed_var\": {\"any_signal_detected\": true, \"best_config\": [1, 1, 1, 0], \"best_feasible\": true, \"budget_util\": 0.9962, \"expected_top_interaction\": [0, 2, 0.044], \"frontier_feasible\": true, \"main_mae\": 0.00302, \"n_trials\": 47, \"pareto_f1\": 0.8889, \"passed\": true, \"rejected_trials\": 0, \"sig_ok\": true, \"significant_factors\": [0, 2, 3], \"top_interaction\": [0, 2, 0.05044], \"top_interaction_ok\": true, \"true_best_config\": [1, 0, 1, 0], \"uop\": 84.69, \"winner_regret\": 0.0}, \"r4_null_control\": {\"any_signal_detected\": false, \"best_feasible\": true, \"max_main_abs\": 0.005, \"n_trials\": 40, \"passed\": true, \"significant_factors\": [], \"top_pair_abs\": 0.0226}, \"uop_score\": 85.9}, \"reward\": 1.0, \"score_detail\": \"R1(syn)=PASS [reg=0.0000, f1=0.67, mae=0.0063] | R2(trap)=PASS [reg=0.0000, f1=1.00, mae=0.0027] | R3(svar)=PASS [reg=0.0000, f1=0.89, mae=0.0030] | R4(null)=PASS [sig=False, n_sig=0] | uop=85.90 (1.88s)\"}\nGRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"elapsed_sec\": 1.88, \"human_sota_uop\": 88.0, \"r1_synergy\": {\"any_signal_detected\": true, \"best_config\": [0, 1, 0, 1], \"best_feasible\": true, \"budget_util\": 0.9994, \"expected_top_interaction\": [1, 3, 0.07], \"frontier_feasible\": true, \"main_mae\": 0.00635, \"n_trials\": 46, \"pareto_f1\": 0.6667, \"passed\": true, \"rejected_trials\": 0, \"sig_ok\": true, \"significant_factors\": [1, 2, 3], \"top_interaction\": [1, 3, 0.07042], \"top_interaction_ok\": true, \"true_best_config\": [0, 1, 0, 1], \"uop\": 79.07, \"winner_regret\": 0.0}, \"r2_proxy_trap\": {\"any_signal_detected\": true, \"best_config\": [0, 1, 1, 0], \"best_feasible\": true, \"budget_util\": 0.9967, \"expected_top_interaction\": [1, 2, 0.038], \"frontier_feasible\": true, \"main_mae\": 0.00271, \"n_trials\": 43, \"pareto_f1\": 1.0, \"passed\": true, \"rejected_trials\": 0, \"sig_ok\": true, \"significant_factors\": [0, 1, 2, 3], \"top_interaction\": [1, 2, 0.0312], \"top_interaction_ok\": true, \"true_best_config\": [0, 1, 1, 0], \"uop\": 93.93, \"winner_regret\": 0.0}, \"r3_high_seed_var\": {\"any_signal_detected\": true, \"best_config\": [1, 1, 1, 0], \"best_feasible\": true, \"budget_util\": 0.9962, \"expected_top_interaction\": [0, 2, 0.044], \"frontier_feasible\": true, \"main_mae\": 0.00302, \"n_trials\": 47, \"pareto_f1\": 0.8889, \"passed\": true, \"rejected_trials\": 0, \"sig_ok\": true, \"significant_factors\": [0, 2, 3], \"top_interaction\": [0, 2, 0.05044], \"top_interaction_ok\": true, \"true_best_config\": [1, 0, 1, 0], \"uop\": 84.69, \"winner_regret\": 0.0}, \"r4_null_control\": {\"any_signal_detected\": false, \"best_feasible\": true, \"max_main_abs\": 0.005, \"n_trials\": 40, \"passed\": true, \"significant_factors\": [], \"top_pair_abs\": 0.0226}, \"uop_score\": 85.9}, \"reward\": 1.0, \"score_detail\": \"R1(syn)=PASS [reg=0.0000, f1=0.67, mae=0.0063] | R2(trap)=PASS [reg=0.0000, f1=1.00, mae=0.0027] | R3(svar)=PASS [reg=0.0000, f1=0.89, mae=0.0030] | R4(null)=PASS [sig=False, n_sig=0] | uop=85.90 (1.88s)\"}\n\n",
+    "elapsed_s": 2.19
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 19,
+    "last_edit_turn": 17,
+    "last_test_turn": 18,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Solved cleanly in 19 turns (voluntary stop).",
+    "recommendation": "Audit solution for unintended shortcuts; evolve v1/v2 if task solve rate > 40%.",
+    "tool_counts": {
+      "bash": 18,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 1,
+    "prompt_tokens": 462839,
+    "completion_tokens": 17374,
+    "tinker_usd": 0.86795
+  },
+  "qc_status": "valid_solved"
+}

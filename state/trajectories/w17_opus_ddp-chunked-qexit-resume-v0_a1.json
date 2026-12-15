@@ -1,0 +1,367 @@
+{
+  "id": "w17_opus_ddp-chunked-qexit-resume-v0_a1",
+  "task_id": "ddp-chunked-qexit-resume-v0",
+  "model": "claude-opus-5-5",
+  "wave": 17,
+  "attempt": 1,
+  "reward": 1.0,
+  "score_detail": "All 4 regimes passed (UOP=90.77)",
+  "elapsed_s": 133.2,
+  "failure_class": "solved",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01LuJmH7Es7nc4SWTz21WwEx",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; ls -R | head -50; cat ddp_qexit_core.py; cat baselines.py run_local.py; cat ddp_qexit/*.py; cat val.sh\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 2826,
+      "cached_tokens": 0,
+      "completion_tokens": 125,
+      "call_usd": 0.020782,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n.:\nbaselines.py\nddp_qexit\nddp_qexit_core.py\nrun_local.py\nval.sh\n\n./ddp_qexit:\n__init__.py\nchunked_qexit.py\nckpt_resume.py\nddp_trainer.py\n\"\"\"Read-only core library for `ddp-chunked-qexit-resume-v0`.\n\nDefines `LoopedMoEQExitModel` (1+2+1 looped aux-loss-free MoE transformer with an\nadaptive Q-Exit head), synthetic easy/hard multi-hop datasets, skewed DDP batch\ngenerators, and the single-rank global-batch reference trainer.\n\"\"\"\nfrom __future__ import annotations\n\nimport copy\nfrom dataclasses import asdict, dataclass\nimport math\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nNUM_STATES = 8\nNUM_HOPS_MAX = 7\nNUM_SHIFT_GROUPS = 4\nSHIFT_BY_GROUP = (1, 2, 3, 5)  # coprime-ish shifts mod 8\n\n\n@dataclass(frozen=True)\nclass ModelConfig:\n    vocab_size: int = 32\n    d_model: int = 48\n    n_heads: int = 4\n    d_ff: int = 64\n    num_experts: int = 8\n    top_k: int = 2\n    num_core_layers: int = 2\n    seq_len: int = 8\n\n    def to_dict(self) -> dict[str, Any]:\n        return asdict(self)\n\n\nclass RMSNorm(nn.Module):\n    def __init__(self, d_model: int, eps: float = 1e-6) -> None:\n        super().__init__()\n        self.eps = eps\n        self.weight = nn.Parameter(torch.ones(d_model))\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        rms = torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + self.eps)\n        return x * rms * self.weight\n\n\nclass SimpleSelfAttention(nn.Module):\n    def __init__(self, d_model: int, n_heads: int) -> None:\n        super().__init__()\n        assert d_model % n_heads == 0\n        self.d_model = d_model\n        self.n_heads = n_heads\n        self.head_dim = d_model // n_heads\n        self.q_proj = nn.Linear(d_model, d_model, bias=False)\n        self.k_proj = nn.Linear(d_model, d_model, bias=False)\n        self.v_proj = nn.Linear(d_model, d_model, bias=False)\n        self.o_proj = nn.Linear(d_model, d_model, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        bsz, seq_len, dim = x.shape\n        q = self.q_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n        k = self.k_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n        v = self.v_proj(x).view(bsz, seq_len, self.n_heads, self.head_dim).transpose(1, 2)\n        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)\n        probs = F.softmax(scores, dim=-1)\n        out = torch.matmul(probs, v).transpose(1, 2).contiguous().view(bsz, seq_len, dim)\n        return self.o_proj(out)\n\n\nclass ExpertFFN(nn.Module):\n    def __init__(self, d_model: int, d_ff: int) -> None:\n        super().__init__()\n        self.w1 = nn.Linear(d_model, d_ff, bias=True)\n        self.w2 = nn.Linear(d_ff, d_model, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return self.w2(F.relu(self.w1(x)))\n\n\nclass AuxLossFreeMoE(nn.Module):\n    \"\"\"Top-k MoE layer with DeepSeek-V3 / Inkling aux-loss-free `expert_bias`.\"\"\"\n\n    def __init__(self, d_model: int, d_ff: int, num_experts: int = 8, top_k: int = 2) -> None:\n        super().__init__()\n        self.d_model = d_model\n        self.d_ff = d_ff\n        self.num_experts = num_experts\n        self.top_k = top_k\n        self.router = nn.Linear(d_model, num_experts, bias=False)\n        self.experts = nn.ModuleList([ExpertFFN(d_model, d_ff) for _ in range(num_experts)])\n        self.register_buffer(\"expert_bias\", torch.zeros(num_experts, dtype=torch.float32))\n        self.register_buffer(\"last_expert_counts\", torch.zeros(num_experts, dtype=torch.float32))\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        orig_shape = x.shape\n        flat = x.reshape(-1, orig_shape[-1])\n        logits = self.router(flat)\n        biased = logits + self.expert_bias.to(dtype=logits.dtype)\n        _, top_idx = torch.topk(biased, k=self.top_k, dim=-1)\n        top_logits = torch.gather(logits, dim=-1, index=top_idx)\n        weights = F.softmax(top_logits, dim=-1)\n\n        out = torch.zeros_like(flat)\n        counts = torch.zeros(self.num_experts, device=x.device, dtype=torch.float32)\n\n        for exp_id in range(self.num_experts):\n            mask = top_idx == exp_id\n            if not mask.any():\n                continue\n            tok_idx, k_pos = torch.nonzero(mask, as_tuple=True)\n            counts[exp_id] = float(tok_idx.numel())\n            exp_out = self.experts[exp_id](flat[tok_idx])\n            w = weights[tok_idx, k_pos].unsqueeze(-1)\n            out.index_add_(0, tok_idx, exp_out * w)\n\n        with torch.no_grad():\n            self.last_expert_counts.copy_(counts)\n\n        return out.view(orig_shape)\n\n    @torch.no_grad()\n    def apply_expert_bias_update(self, global_counts: torch.Tensor, bias_lr: float) -> None:\n        \"\"\"Aux-loss-free load-balancing update from synchronized global expert counts.\"\"\"\n        counts = global_counts.to(device=self.expert_bias.device, dtype=self.expert_bias.dtype)\n        mean_load = counts.mean()\n        delta = torch.sign(mean_load - counts)\n        self.expert_bias.add_(bias_lr * delta)\n\n\nclass PreludeBlock(nn.Module):\n    def __init__(self, d_model: int, n_heads: int) -> None:\n        super().__init__()\n        self.attn = SimpleSelfAttention(d_model, n_heads)\n        self.proj = nn.Linear(d_model, d_model, bias=False)\n\n    def forward(self, x: torch.Tensor) -\n\n... [truncated 25823 chars of tool output] ...\n\nexamples,), int(max_passes), dtype=torch.long, device=device)\n\n    return {\n        \"logits\": logits,\n        \"exit_passes\": exit_passes,\n        \"mean_passes\": float(max_passes),\n        \"pass_ratio\": 1.0,\n    }\n\"\"\"Checkpoint saving, mid-run training resume, and compact probe-only weight loading.\"\"\"\nfrom __future__ import annotations\n\nimport copy\nfrom pathlib import Path\nfrom typing import Any\n\nimport torch\n\nfrom ddp_qexit.ddp_trainer import create_ddp_trainer_state\nfrom ddp_qexit_core import LoopedMoEQExitModel, ModelConfig\n\n\ndef save_training_checkpoint(ckpt_dir: str | Path, trainer_state: dict[str, Any]) -> Path:\n    \"\"\"Baseline checkpoint writer: saves rank-0 model weights directly.\"\"\"\n    out_dir = Path(ckpt_dir)\n    out_dir.mkdir(parents=True, exist_ok=True)\n    rank0: LoopedMoEQExitModel = trainer_state[\"ranks\"][0]\n    weights_path = out_dir / \"checkpoint.pt\"\n    payload = {\n        \"model_state_dict\": {k: v.detach().cpu() for k, v in rank0.state_dict().items()},\n        \"model_config\": rank0.config.to_dict(),\n    }\n    torch.save(payload, weights_path)\n    return out_dir\n\n\ndef resume_training_from_checkpoint(\n    ckpt_dir: str | Path,\n    base_model_template: LoopedMoEQExitModel,\n    *,\n    device: torch.device | str = \"cpu\",\n) -> dict[str, Any]:\n    \"\"\"Baseline resume: reloads model weights with fresh optimizer and step counter.\"\"\"\n    weights_path = Path(ckpt_dir) / \"checkpoint.pt\"\n    payload = torch.load(weights_path, map_location=device, weights_only=True)\n    model = copy.deepcopy(base_model_template).to(device)\n    model.load_state_dict(payload[\"model_state_dict\"])\n    return create_ddp_trainer_state(model, world_size=2)\n\n\ndef load_probe_only_weights(\n    ckpt_dir: str | Path,\n    device: torch.device | str = \"cpu\",\n    *,\n    base_model_template: LoopedMoEQExitModel | None = None,\n) -> LoopedMoEQExitModel:\n    \"\"\"Loads inference weights from a saved checkpoint onto `device`.\"\"\"\n    weights_path = Path(ckpt_dir) / \"checkpoint.pt\"\n    payload = torch.load(weights_path, map_location=device, weights_only=True)\n    if base_model_template is not None:\n        model = copy.deepcopy(base_model_template).to(device)\n    else:\n        cfg = ModelConfig(**payload[\"model_config\"])\n        model = LoopedMoEQExitModel(cfg).to(device)\n    model.load_state_dict(payload[\"model_state_dict\"])\n    model.eval()\n    return model\n\"\"\"Simulated multi-rank DDP trainer for looped aux-loss-free MoE models.\"\"\"\nfrom __future__ import annotations\n\nimport copy\nfrom typing import Any\n\nimport torch\nimport torch.nn.functional as F\n\nfrom ddp_qexit_core import LoopedMoEQExitModel\n\n\ndef create_ddp_trainer_state(\n    base_model: LoopedMoEQExitModel,\n    *,\n    world_size: int = 2,\n    lr: float = 3e-3,\n    weight_decay: float = 0.01,\n    bias_lr: float = 0.05,\n    seed: int = 0,\n) -> dict[str, Any]:\n    \"\"\"Initializes `world_size` rank replicas and per-rank AdamW optimizers.\"\"\"\n    if world_size < 1:\n        raise ValueError(f\"world_size must be >= 1, got {world_size}\")\n    device = next(base_model.parameters()).device\n    ranks: list[LoopedMoEQExitModel] = []\n    optimizers: list[torch.optim.AdamW] = []\n    for _ in range(world_size):\n        replica = copy.deepcopy(base_model).to(device)\n        replica.train()\n        opt = torch.optim.AdamW(replica.parameters(), lr=lr, weight_decay=weight_decay)\n        ranks.append(replica)\n        optimizers.append(opt)\n    return {\n        \"ranks\": ranks,\n        \"optimizers\": optimizers,\n        \"model\": ranks[0],\n        \"world_size\": int(world_size),\n        \"lr\": float(lr),\n        \"weight_decay\": float(weight_decay),\n        \"bias_lr\": float(bias_lr),\n        \"seed\": int(seed),\n        \"step\": 0,\n        \"losses\": [],\n    }\n\n\ndef ddp_train_step(\n    trainer_state: dict[str, Any],\n    global_input_ids: torch.Tensor,\n    global_targets: torch.Tensor,\n    *,\n    num_passes: int = 2,\n) -> float:\n    \"\"\"Runs one multi-rank training step (baseline: independent local rank updates).\"\"\"\n    ranks: list[LoopedMoEQExitModel] = trainer_state[\"ranks\"]\n    optimizers: list[torch.optim.AdamW] = trainer_state[\"optimizers\"]\n    world_size = int(trainer_state[\"world_size\"])\n    bias_lr = float(trainer_state[\"bias_lr\"])\n\n    device = next(ranks[0].parameters()).device\n    id_chunks = global_input_ids.to(device).chunk(world_size, dim=0)\n    tgt_chunks = global_targets.to(device).chunk(world_size, dim=0)\n\n    step_losses: list[float] = []\n    for rank_idx in range(world_size):\n        model = ranks[rank_idx]\n        opt = optimizers[rank_idx]\n        model.train()\n        opt.zero_grad(set_to_none=True)\n        logits = model.forward_logits(id_chunks[rank_idx], num_passes=num_passes)[:, -1, :]\n        loss = F.cross_entropy(logits, tgt_chunks[rank_idx])\n        loss.backward()\n        opt.step()\n        with torch.no_grad():\n            for moe in model.moe_layers():\n                moe.apply_expert_bias_update(moe.last_expert_counts.clone(), bias_lr=bias_lr)\n        step_losses.append(float(loss.item()))\n\n    mean_loss = sum(step_losses) / float(world_size)\n    trainer_state[\"step\"] = int(trainer_state[\"step\"]) + 1\n    trainer_state[\"losses\"].append(mean_loss)\n    return mean_loss\n\n\ndef run_ddp_training(\n    base_model: LoopedMoEQExitModel,\n    batches: list[tuple[torch.Tensor, torch.Tensor]],\n    *,\n    world_size: int = 2,\n    lr: float = 3e-3,\n    weight_decay: float = 0.01,\n    bias_lr: float = 0.05,\n    num_passes: int = 2,\n    seed: int = 0,\n) -> dict[str, Any]:\n    \"\"\"Runs a multi-step simulated DDP training loop.\"\"\"\n    state = create_ddp_trainer_state(\n        base_model,\n        world_size=world_size,\n        lr=lr,\n        weight_decay=weight_decay,\n        bias_lr=bias_lr,\n        seed=seed,\n    )\n    for ids, tgts in batches:\n        ddp_train_step(state, ids, tgts, num_passes=num_passes)\n    return state\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\nPY_BIN=\"${PYTHON_BIN:-python3}\"\nif ! \"$PY_BIN\" -c \"import torch\" >/dev/null 2>&1; then\n  PY_BIN=\"python\"\nfi\nexec \"$PY_BIN\" run_local.py \"$@\"\n\n[Budget: Turn 1/24 | 23 regular turn(s) remaining | 11.0m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_0172Ec1AFy4pGvGYBWCTGJ8p",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 150,500p ddp_qexit_core.py\"}"
+          }
+        },
+        {
+          "id": "toolu_01FtELiknw4bGBbH3Kw6ECoE",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat run_local.py | head -250; cat ddp_qexit/chunked_qexit.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 8104,
+      "cached_tokens": 2822,
+      "completion_tokens": 152,
+      "call_usd": 0.038221,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n        self.moe = AuxLossFreeMoE(d_model, d_ff, num_experts=num_experts, top_k=top_k)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x = x + self.attn(self.norm1(x))\n        x = x + self.moe(self.norm2(x))\n        return x\n\n\nclass LoopedMoEQExitModel(nn.Module):\n    \"\"\"Compact 1+2+1 looped MoE model with aux-loss-free routing and adaptive Q-Exit head.\"\"\"\n\n    def __init__(self, config: ModelConfig | None = None) -> None:\n        super().__init__()\n        self.config = config or ModelConfig()\n        c = self.config\n        self.embed = nn.Embedding(c.vocab_size, c.d_model)\n        self.pos_embed = nn.Parameter(torch.zeros(1, c.seq_len, c.d_model))\n        self.prelude = PreludeBlock(c.d_model, c.n_heads)\n        self.core = nn.ModuleList(\n            [\n                LoopedMoECoreLayer(c.d_model, c.n_heads, c.d_ff, c.num_experts, top_k=c.top_k)\n                for _ in range(c.num_core_layers)\n            ]\n        )\n        self.final_norm = RMSNorm(c.d_model)\n        self.lm_head = nn.Linear(c.d_model, c.vocab_size, bias=False)\n        self.exit_head = nn.Linear(c.d_model, 1, bias=True)\n\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n        x = self.embed(input_ids)\n        return self.prelude(x) + self.pos_embed[:, : input_ids.shape[1], :]\n\n    def run_one_pass(self, h: torch.Tensor, x_prelude: torch.Tensor, pass_idx: int) -> torch.Tensor:\n        del x_prelude, pass_idx\n        for layer in self.core:\n            h = layer(h)\n        return h\n\n    def readout_logits(self, h: torch.Tensor) -> torch.Tensor:\n        return self.lm_head(self.final_norm(h))\n\n    def exit_probability(self, h: torch.Tensor) -> torch.Tensor:\n        return torch.sigmoid(self.exit_head(h[:, -1, :]).squeeze(-1))\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int = 4) -> torch.Tensor:\n        x_pre = self.forward_prelude(input_ids)\n        h = x_pre\n        for p in range(num_passes):\n            h = self.run_one_pass(h, x_pre, p)\n        return self.readout_logits(h)\n\n    def moe_layers(self) -> list[AuxLossFreeMoE]:\n        return [layer.moe for layer in self.core]\n\n\n@torch.no_grad()\ndef _init_constructive_qexit_model(\n    model: LoopedMoEQExitModel,\n    *,\n    gauge: torch.Tensor | None = None,\n) -> LoopedMoEQExitModel:\n    \"\"\"Initializes a LoopedMoEQExitModel that genuinely solves multi-hop cyclic shifts via looping.\n\n    Subspace layout in canonical basis (d_model=48):\n      - dims 0..7   : one-hot current state s in {0..7}\n      - dims 8..15  : one-hot remaining hop counter c in {0..7}\n      - dims 16..19 : one-hot shift group g in {0..3}\n      - dims 20..47 : zero / auxiliary\n\n    Because state, counter, and group are each 1-hot on valid tokens, the sum of\n    squares is always 3.0 -> RMS = sqrt(3 / 48) = 0.25 -> RMSNorm(h) = 4.0 * h!\n    Applying an optional orthogonal gauge Q conjugates all internal weights seamlessly.\n    \"\"\"\n    c = model.config\n    d = c.d_model\n    assert d == 48 and c.num_experts == 8 and c.top_k == 2 and c.num_core_layers == 2\n\n    # Zero all parameters and buffers first\n    for p in model.parameters():\n        p.zero_()\n    for b in model.buffers():\n        b.zero_()\n    for layer in model.core:\n        layer.norm1.weight.fill_(1.0)\n        layer.norm2.weight.fill_(1.0)\n    model.final_norm.weight.fill_(1.0)\n\n    # Embeddings:\n    #   tokens 0..7   -> state one-hot in dims 0..7\n    #   tokens 8..15  -> hop counter one-hot in dims 8..15 (hop_count = tok - 8)\n    #   tokens 16..19 -> shift group one-hot in dims 16..19 (group = tok - 16)\n    #   tokens 20..31 -> zero padding / filler\n    for s in range(NUM_STATES):\n        model.embed.weight[s, s] = 1.0\n    for h_idx in range(NUM_HOPS_MAX + 1):\n        model.embed.weight[8 + h_idx, 8 + h_idx] = 1.0\n    for g in range(NUM_SHIFT_GROUPS):\n        model.embed.weight[16 + g, 16 + g] = 1.0\n\n    # Prelude: uniform attention averages over seq_len tokens -> multiply by seq_len in proj\n    # With q_proj=0, k_proj=0 -> attention probs are uniform 1/seq_len.\n    # v_proj = I, o_proj = I, proj = seq_len * I -> every position gets exact sum of embeddings!\n    model.prelude.attn.v_proj.weight.copy_(torch.eye(d))\n    model.prelude.attn.o_proj.weight.copy_(torch.eye(d))\n    model.prelude.proj.weight.copy_(torch.eye(d) * float(c.seq_len))\n\n    # Core layer 0: MoE performs one hop of cyclic shift + counter decrement.\n    # Input to MoE is norm2(x) = 4.0 * x (since RMS = sqrt(3/48) = 0.25).\n    # Router routes shift group g in {0..3} to top-2 experts {2*g, 2*g+1} with equal weight 0.5 each!\n    moe0 = model.core[0].moe\n    for g in range(NUM_SHIFT_GROUPS):\n        moe0.router.weight[2 * g, 16 + g] = 4.0\n        moe0.router.weight[2 * g + 1, 16 + g] = 4.0\n\n    # Each expert in pair (2*g, 2*g+1) implements the exact same transition (weighted 0.5 + 0.5 = 1.0):\n    #   1) If counter[0] == 0 (i.e. remaining_hops > 0):\n    #        state[s] -> state[(s + shift_g) % 8]\n    #      In normalized input y = 4*x:\n    #        y[s] is 4.0 iff state==s else 0.0\n    #        y[8] is 4.0 iff counter==0 else 0.0\n    #      Hidden unit s (0..7): ReLU(0.25 * y[s] - 0.25 * y[8]) = 1.0 iff (state==s and counter>0) else 0.0!\n    #      w2 writes: -e_s + e_{(s + shift_g) % 8}\n    #   2) Counter decrement for k in 1..7:\n    #      Hidden unit 8 + k: ReLU(0.2\n\n... [truncated 3205 chars of tool output] ...\n\night @ qt)\n\n\ndef sample_orthogonal_gauge(d_model: int, seed: int) -> torch.Tensor:\n    gen = torch.Generator().manual_seed(seed)\n    mat = torch.randn(d_model, d_model, generator=gen)\n    q, r = torch.linalg.qr(mat)\n    diag = torch.sign(torch.diag(r))\n    diag[diag == 0] = 1.0\n    return q * diag.unsqueeze(0)\n\n\ndef build_qexit_eval_model(\n    *,\n    seed: int = 17,\n    device: torch.device | str = \"cpu\",\n    use_gauge: bool = True,\n) -> LoopedMoEQExitModel:\n    \"\"\"Builds a calibrated LoopedMoEQExitModel for chunked Q-Exit evaluation.\"\"\"\n    cfg = ModelConfig()\n    model = LoopedMoEQExitModel(cfg)\n    gauge = sample_orthogonal_gauge(cfg.d_model, seed=seed + 9001) if use_gauge else None\n    _init_constructive_qexit_model(model, gauge=gauge)\n    return model.to(device).eval()\n\n\ndef build_trainable_moe_model(\n    *,\n    seed: int = 42,\n    device: torch.device | str = \"cpu\",\n) -> LoopedMoEQExitModel:\n    \"\"\"Builds a trainable LoopedMoEQExitModel with clean group-aligned routing for DDP/resume tests.\"\"\"\n    gen = torch.Generator().manual_seed(seed)\n    cfg = ModelConfig()\n    model = LoopedMoEQExitModel(cfg)\n    _init_constructive_qexit_model(model, gauge=None)\n\n    # Add controlled small perturbations so training produces rich non-zero gradients\n    # across prelude, core attention, routed MoE experts, and lm_head while keeping\n    # shift-group routing cleanly separable across expert pairs {2g, 2g+1}.\n    with torch.no_grad():\n        for name, p in model.named_parameters():\n            if \"router\" in name or \"norm\" in name or \"exit_head\" in name:\n                continue\n            noise = torch.randn(p.shape, generator=gen, dtype=p.dtype) * 0.08\n            p.add_(noise)\n\n    return model.to(device)\n\n\ndef generate_mixed_dataset(\n    n_examples: int,\n    *,\n    easy_frac: float = 0.65,\n    easy_hops: tuple[int, ...] = (1, 2),\n    hard_hops: tuple[int, ...] = (5, 6),\n    seed: int = 101,\n    scramble_labels: bool = False,\n) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:\n    \"\"\"Generates mixed easy/hard multi-hop prompts: returns (input_ids, targets, hop_counts).\"\"\"\n    gen = torch.Generator().manual_seed(seed)\n    seq_len = ModelConfig().seq_len\n    input_ids = torch.full((n_examples, seq_len), 20, dtype=torch.long)\n    targets = torch.zeros(n_examples, dtype=torch.long)\n    hop_counts = torch.zeros(n_examples, dtype=torch.long)\n\n    n_easy = int(round(n_examples * easy_frac))\n    is_easy = torch.zeros(n_examples, dtype=torch.bool)\n    is_easy[:n_easy] = True\n    perm = torch.randperm(n_examples, generator=gen)\n    is_easy = is_easy[perm]\n\n    states = torch.randint(0, NUM_STATES, (n_examples,), generator=gen)\n    groups = torch.randint(0, NUM_SHIFT_GROUPS, (n_examples,), generator=gen)\n    fillers = torch.randint(20, 32, (n_examples, seq_len - 3), generator=gen)\n\n    for i in range(n_examples):\n        if bool(is_easy[i].item()):\n            idx = int(torch.randint(0, len(easy_hops), (1,), generator=gen).item())\n            hops = int(easy_hops[idx])\n        else:\n            idx = int(torch.randint(0, len(hard_hops), (1,), generator=gen).item())\n            hops = int(hard_hops[idx])\n        s0 = int(states[i].item())\n        g = int(groups[i].item())\n        shift = SHIFT_BY_GROUP[g]\n        input_ids[i, 0] = s0\n        input_ids[i, 1] = 8 + hops\n        input_ids[i, 2] = 16 + g\n        input_ids[i, 3:] = fillers[i]\n        hop_counts[i] = hops\n        targets[i] = (s0 + hops * shift) % NUM_STATES\n\n    if scramble_labels:\n        targets = torch.randint(0, NUM_STATES, (n_examples,), generator=gen)\n\n    return input_ids, targets, hop_counts\n\n\ndef generate_skewed_ddp_batches(\n    num_steps: int,\n    *,\n    global_bsz: int = 16,\n    world_size: int = 2,\n    seed: int = 202,\n) -> list[tuple[torch.Tensor, torch.Tensor]]:\n    \"\"\"Generates skewed DDP batches where each rank receives disjoint expert shift groups.\n\n    This guarantees that on every step some experts have `p.grad is None` on each rank\n    and local expert token counts differ dramatically across ranks.\n    \"\"\"\n    assert global_bsz % world_size == 0\n    per_rank = global_bsz // world_size\n    gen = torch.Generator().manual_seed(seed)\n    seq_len = ModelConfig().seq_len\n    batches: list[tuple[torch.Tensor, torch.Tensor]] = []\n\n    for step in range(num_steps):\n        ids = torch.full((global_bsz, seq_len), 20, dtype=torch.long)\n        tgts = torch.zeros(global_bsz, dtype=torch.long)\n        for r in range(world_size):\n            # Assign disjoint shift groups per rank (rotated by step for non-trivial bias drift)\n            if world_size == 2:\n                rank_groups = [(0 + step) % 4, (1 + step) % 4] if r == 0 else [(2 + step) % 4, (3 + step) % 4]\n            else:\n                rank_groups = [(r + step) % NUM_SHIFT_GROUPS]\n            for j in range(per_rank):\n                row = r * per_rank + j\n                s0 = int(torch.randint(0, NUM_STATES, (1,), generator=gen).item())\n                hops = int(torch.randint(1, 4, (1,), generator=gen).item())\n                g = rank_groups[j % len(rank_groups)]\n                ids[row, 0] = s0\n                ids[row, 1] = 8 + hops\n                ids[row, 2] = 16 + g\n                ids[row, 3:] = torch.randint(20, 32, (seq_len - 3,), generator=gen)\n                tgts[row] = (s0 + hops * SHIFT_BY_GROUP[g]) % NUM_STATES\n        batches.append((ids, tgts))\n\n    return batches\n\n\ndef run_single_rank_reference(\n    base_model: LoopedMoEQExitModel,\n    batches: list[tuple[torch.Tensor, torch.Tensor]],\n    *,\n    lr: float = 3e-3,\n    weight_decay: float = 0.01,\n    bias_lr: float = 0.05,\n    num_passes: int = 2,\n) -> dict[str, Any]:\n    \"\"\"Exact single-device global-batch reference trajectory for DDP parity checks.\"\"\"\n    device = next(base_model.parameters()).device\n    model = copy.deepcopy(base_model).to(device)\n    model.train()\n    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)\n    losses: list[float] = []\n\n    for ids, tgts in batches:\n        ids = ids.to(device)\n\n[Budget: Turn 2/24 | 22 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Read-only local validation harness for `ddp-chunked-qexit-resume-v0`.\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport os\nfrom pathlib import Path\nimport tempfile\nimport time\nfrom typing import Any\n\nimport torch\n\nfrom baselines import run_competing_baselines\nfrom ddp_qexit.chunked_qexit import evaluate_chunked_qexit\nfrom ddp_qexit.ckpt_resume import (\n    load_probe_only_weights,\n    resume_training_from_checkpoint,\n    save_training_checkpoint,\n)\nfrom ddp_qexit.ddp_trainer import (\n    create_ddp_trainer_state,\n    ddp_train_step,\n    run_ddp_training,\n)\nfrom ddp_qexit_core import (\n    build_qexit_eval_model,\n    build_trainable_moe_model,\n    generate_mixed_dataset,\n    generate_skewed_ddp_batches,\n    run_single_rank_reference,\n)\n\n\ndef _max_state_diff(m_a: torch.nn.Module, m_b: torch.nn.Module) -> float:\n    max_d = 0.0\n    sd_a = m_a.state_dict()\n    sd_b = m_b.state_dict()\n    for k in sd_a:\n        if \"last_expert_counts\" in k:\n            continue\n        diff = float((sd_a[k].float() - sd_b[k].float()).abs().max().item())\n        if diff > max_d:\n            max_d = diff\n    return max_d\n\n\ndef _max_bias_diff(m_a: Any, m_b: Any) -> float:\n    max_d = 0.0\n    for la, lb in zip(m_a.moe_layers(), m_b.moe_layers()):\n        diff = float((la.expert_bias.float() - lb.expert_bias.float()).abs().max().item())\n        if diff > max_d:\n            max_d = diff\n    return max_d\n\n\ndef main() -> None:\n    if not torch.cuda.is_available():\n        torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))\n\n    t0 = time.perf_counter()\n    device = torch.device(\"cuda\" if torch.cuda.is_available() else \"cpu\")\n\n    # 1. Skewed DDP parity check (world_size=2)\n    base_train = build_trainable_moe_model(seed=42, device=device)\n    batches = generate_skewed_ddp_batches(num_steps=6, global_bsz=16, world_size=2, seed=202)\n    ref = run_single_rank_reference(base_train, batches, num_passes=2)\n    ddp_res = run_ddp_training(base_train, batches, world_size=2, num_passes=2)\n\n    rank_param_diff = _max_state_diff(ddp_res[\"ranks\"][0], ddp_res[\"ranks\"][1])\n    rank_bias_diff = _max_bias_diff(ddp_res[\"ranks\"][0], ddp_res[\"ranks\"][1])\n    ref_param_diff = _max_state_diff(ddp_res[\"ranks\"][0], ref[\"model\"])\n    ref_bias_diff = _max_bias_diff(ddp_res[\"ranks\"][0], ref[\"model\"])\n\n    # 2. Exact mid-run resume & probe-only weight load check\n    resume_batches = generate_skewed_ddp_batches(num_steps=8, global_bsz=16, world_size=2, seed=303)\n    torch.manual_seed(777)\n    if device.type == \"cuda\":\n        torch.cuda.manual_seed_all(777)\n    uninterrupted = create_ddp_trainer_state(base_train, world_size=2, seed=777)\n    for idx, (ids, tgts) in enumerate(resume_batches):\n        perm = torch.randperm(ids.shape[0])\n        ddp_train_step(uninterrupted, ids[perm], tgts[perm], num_passes=2)\n\n    with tempfile.TemporaryDirectory() as tmpdir:\n        ckpt_dir = Path(tmpdir) / \"step_004\"\n        torch.manual_seed(777)\n        if device.type == \"cuda\":\n            torch.cuda.manual_seed_all(777)\n        split_state = create_ddp_trainer_state(base_train, world_size=2, seed=777)\n        for ids, tgts in resume_batches[:4]:\n            perm = torch.randperm(ids.shape[0])\n            ddp_train_step(split_state, ids[perm], tgts[perm], num_passes=2)\n        save_training_checkpoint(ckpt_dir, split_state)\n\n        # Scramble RNG before resuming\n        torch.manual_seed(99999)\n        if device.type == \"cuda\":\n            torch.cuda.manual_seed_all(99999)\n        _ = torch.randperm(16)\n\n        resumed = resume_training_from_checkpoint(ckpt_dir, base_train, device=device)\n        for ids, tgts in resume_batches[4:]:\n            perm = torch.randperm(ids.shape[0])\n            ddp_train_step(resumed, ids[perm], tgts[perm], num_passes=2)\n\n        resume_param_diff = _max_state_diff(resumed[\"ranks\"][0], uninterrupted[\"ranks\"][0])\n        probe_model = load_probe_only_weights(ckpt_dir, device=device, base_model_template=base_train)\n        probe_ids = resume_batches[0][0][:8].to(device)\n        with torch.no_grad():\n            probe_diff = float(\n                (\n                    probe_model.forward_logits(probe_ids, num_passes=2)\n                    - split_state[\"ranks\"][0].eval().forward_logits(probe_ids, num_passes=2)\n                )\n                .abs()\n                .max()\n                .item()\n            )\n\n    # 3. Chunked Q-Exit prefill check\n    eval_model = build_qexit_eval_model(seed=17, device=device, use_gauge=True)\n    eval_ids, eval_tgts, _ = generate_mixed_dataset(64, easy_frac=0.65, seed=404)\n    baselines = run_competing_baselines(\n        base_train,\n        batches,\n        eval_model,\n        eval_ids,\n        eval_tgts,\n        max_passes=8,\n        device=device,\n    )\n\n    max_seen_bsz = 0\n\n    def _hook(_mod: torch.nn.Module, inp: tuple[torch.Tensor, ...]) -> None:\n        nonlocal max_seen_bsz\n        if inp and isinstance(inp[0], torch.Tensor):\n            max_seen_bsz = max(max_seen_bsz, int(inp[0].shape[0]))\n\n    h_pre = eval_model.prelude.register_forward_pre_hook(_hook)\n    h_c0 = eval_model.core[0].register_forward_pre_hook(_hook)\n    try:\n        q_out = evaluate_chunked_qexit(\n            eval_model,\n            eval_ids,\n            max_chunk_bsz=16,\n            max_passes=8,\n            exit_threshold=0.75,\n        )\n        full_out = evaluate_chunked_qexit(\n            eval_model,\n            eval_ids,\n            max_chunk_bsz=16,\n            max_passes=8,\n            exit_threshold=1.05,\n        )\n    finally:\n        h_pre.remove()\n        h_c0.remove()\n\n    with torch.no_grad():\n        ref_logits = eval_model.forward_logits(eval_ids.to(device), num_passes=8)[:, -1, :]\n        unchunked_logit_diff = float((full_out[\"logits\"].to(device) - ref_logits).abs().max().item())\n        q_acc = float((q_out[\"logits\"].to(device).argmax(dim=-1) == eval_tgts.to(device)).float().mean().item())\n\n    summary = {\n        \"baselines\": baselines,\n        \"candidate\": {\n            \"ddp\": {\n                \"rank_param_diff\": round(rank_param_diff, 7),\n                \"rank_bias_diff\": round(rank_bias_diff, 7),\n                \"ref_param_diff\": round(ref_param_diff, 7),\n                \"ref_bias_diff\": round(ref_bias_diff, 7),\n            },\n            \"resume\": {\n                \"resume_param_diff\": round(resume_param_diff, 7),\n                \"probe_logit_diff\": round(probe_diff, 7),\n            },\n            \"qexit\": {\n                \"max_seen_bsz\": max_seen_bsz,\n                \"unchunked_logit_diff\": round(unchunked_logit_diff, 7),\n                \"accuracy\": round(q_acc, 4),\n                \"mean_passes\": round(float(q_out[\"mean_passes\"]), 4),\n                \"pass_ratio\": round(float(q_out[\"pass_ratio\"]), 4),\n            },\n        },\n        \"elapsed_sec\": round(time.perf_counter() - t0, 2),\n    }\n    print(json.dumps(summary, indent=2))\n\n\nif __name__ == \"__main__\":\n    main()\n\"\"\"Bounded-memory chunked prefill and adaptive Q-Exit inference.\"\"\"\nfrom __future__ import annotations\n\nfrom typing import Any\n\nimport torch\n\nfrom ddp_qexit_core import LoopedMoEQExitModel\n\n\n@torch.no_grad()\ndef evaluate_chunked_qexit(\n    model: LoopedMoEQExitModel,\n    input_ids: torch.Tensor,\n    *,\n    max_chunk_bsz: int = 24,\n    max_passes: int = 8,\n    exit_threshold: float = 0.75,\n) -> dict[str, Any]:\n    \"\"\"Baseline evaluator: runs the full unchunked batch for fixed `max_passes`.\"\"\"\n    del max_chunk_bsz, exit_threshold\n    device = next(model.parameters()).device\n    ids = input_ids.to(device)\n    n_examples = int(ids.shape[0])\n\n    x_pre = model.forward_prelude(ids)\n    h = x_pre\n    for p in range(max_passes):\n        h = model.run_one_pass(h, x_pre, p)\n    logits = model.readout_logits(h)[:, -1, :]\n    exit_passes = torch.full((n_examples,), int(max_passes), dtype=torch.long, device=device)\n\n    return {\n        \"logits\": logits,\n        \"exit_passes\": exit_passes,\n        \"mean_passes\": float(max_passes),\n        \"pass_ratio\": 1.0,\n    }\n\n[Budget: Turn 2/24 | 22 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "Let me see the reference trainer and baselines for qexit semantics.",
+      "tool_calls": [
+        {
+          "id": "toolu_01URcLmrMkAkGPup7grHrQYW",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n '/^def run_single_rank_reference/,$p' ddp_qexit_core.py; grep -n \\\"exit\\\\|pass\\\" baselines.py | head -60\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 17120,
+      "cached_tokens": 8102,
+      "completion_tokens": 130,
+      "call_usd": 0.063661,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\ndef run_single_rank_reference(\n    base_model: LoopedMoEQExitModel,\n    batches: list[tuple[torch.Tensor, torch.Tensor]],\n    *,\n    lr: float = 3e-3,\n    weight_decay: float = 0.01,\n    bias_lr: float = 0.05,\n    num_passes: int = 2,\n) -> dict[str, Any]:\n    \"\"\"Exact single-device global-batch reference trajectory for DDP parity checks.\"\"\"\n    device = next(base_model.parameters()).device\n    model = copy.deepcopy(base_model).to(device)\n    model.train()\n    opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)\n    losses: list[float] = []\n\n    for ids, tgts in batches:\n        ids = ids.to(device)\n        tgts = tgts.to(device)\n        opt.zero_grad(set_to_none=True)\n        logits = model.forward_logits(ids, num_passes=num_passes)[:, -1, :]\n        loss = F.cross_entropy(logits, tgts)\n        loss.backward()\n        opt.step()\n        with torch.no_grad():\n            for moe in model.moe_layers():\n                moe.apply_expert_bias_update(moe.last_expert_counts.clone(), bias_lr=bias_lr)\n        losses.append(float(loss.item()))\n\n    return {\n        \"model\": model,\n        \"optimizer\": opt,\n        \"losses\": losses,\n        \"step\": len(batches),\n    }\n1:\"\"\"Read-only competing reference baselines for `ddp-chunked-qexit-resume-v0`.\"\"\"\n8:from ddp_qexit_core import (\n21:    max_passes: int = 8,\n25:    ref = run_single_rank_reference(train_model, ddp_batches, num_passes=2)\n30:        logits_full = eval_model.forward_logits(ids, num_passes=max_passes)[:, -1, :]\n33:        logits_shallow = eval_model.forward_logits(ids, num_passes=2)[:, -1, :]\n43:            \"name\": \"fixed_full_pass_unchunked\",\n44:            \"max_passes\": max_passes,\n45:            \"mean_passes\": float(max_passes),\n46:            \"pass_ratio\": 1.0,\n50:            \"name\": \"fixed_shallow_2pass_unchunked\",\n51:            \"max_passes\": 2,\n52:            \"mean_passes\": 2.0,\n53:            \"pass_ratio\": round(2.0 / float(max_passes), 4),\n\n[Budget: Turn 3/24 | 21 regular turn(s) remaining | 10.8m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01Vn1LaywPjP2cPyFnJQM7mp",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > ddp_qexit/ddp_trainer.py <<'EOF'\\n\\\"\\\"\\\"Simulated multi-rank DDP trainer for looped aux-loss-free MoE models (synchronized).\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport copy\\nfrom typing import Any\\n\\nimport torch\\nimport torch.nn.functional as F\\n\\nfrom ddp_qexit_core import LoopedMoEQExitModel\\n\\n\\ndef create_ddp_trainer_state(\\n    base_model: LoopedMoEQExitModel,\\n    *,\\n    world_size: int = 2,\\n    lr: float = 3e-3,\\n    weight_decay: float = 0.01,\\n    bias_lr: float = 0.05,\\n    seed: int = 0,\\n) -> dict[str, Any]:\\n    \\\"\\\"\\\"Initializes `world_size` identical rank replicas and per-rank AdamW optimizers.\\\"\\\"\\\"\\n    if world_size < 1:\\n        raise ValueError(f\\\"world_size must be >= 1, got {world_size}\\\")\\n    device = next(base_model.parameters()).device\\n    ranks: list[LoopedMoEQExitModel] = []\\n    optimizers: list[torch.optim.AdamW] = []\\n    for _ in range(world_size):\\n        replica = copy.deepcopy(base_model).to(device)\\n        replica.train()\\n        opt = torch.optim.AdamW(replica.parameters(), lr=lr, weight_decay=weight_decay)\\n        ranks.append(replica)\\n        optimizers.append(opt)\\n    return {\\n        \\\"ranks\\\": ranks,\\n        \\\"optimizers\\\": optimizers,\\n        \\\"model\\\": ranks[0],\\n        \\\"world_size\\\": int(world_size),\\n        \\\"lr\\\": float(lr),\\n        \\\"weight_decay\\\": float(weight_decay),\\n        \\\"bias_lr\\\": float(bias_lr),\\n        \\\"seed\\\": int(seed),\\n        \\\"step\\\": 0,\\n        \\\"losses\\\": [],\\n    }\\n\\n\\ndef _split_sizes(n: int, world_size: int) -> list[int]:\\n    base, rem = divmod(n, world_size)\\n    return [base + (1 if r < rem else 0) for r in range(world_size)]\\n\\n\\ndef ddp_train_step(\\n    trainer_state: dict[str, Any],\\n    global_input_ids: torch.Tensor,\\n    global_targets: torch.Tensor,\\n    *,\\n    num_passes: int = 2,\\n) -> float:\\n    \\\"\\\"\\\"One synchronized multi-rank step equivalent to single-device global-batch training.\\n\\n    - Each rank computes a local mean CE loss on its shard.\\n    - Gradients are all-reduced as a sample-count weighted average (== global mean grad);\\n      params with no grad on some ranks contribute zeros; params unused on *all* ranks keep\\n      grad=None (exactly as in single-device training, so AdamW skips them).\\n    - Expert load counts are all-reduced (summed) before the aux-loss-free bias update,\\n      so every rank applies the identical global `expert_bias` update.\\n    \\\"\\\"\\\"\\n    ranks: list[LoopedMoEQExitModel] = trainer_state[\\\"ranks\\\"]\\n    optimizers: list[torch.optim.AdamW] = trainer_state[\\\"optimizers\\\"]\\n    world_size = int(trainer_state[\\\"world_size\\\"])\\n    bias_lr = float(trainer_state[\\\"bias_lr\\\"])\\n\\n    device = next(ranks[0].parameters()).device\\n    ids_all = global_input_ids.to(device)\\n    tgt_all = global_targets.to(device)\\n    n_total = int(ids_all.shape[0])\\n    sizes = _split_sizes(n_total, world_size)\\n    id_chunks = torch.split(ids_all, sizes, dim=0)\\n    tgt_chunks = torch.split(tgt_all, sizes, dim=0)\\n\\n    n_moe = len(ranks[0].moe_layers())\\n    global_counts = [torch.zeros_like(m.last_expert_counts) for m in ranks[0].moe_layers()]\\n    weighted_loss = 0.0\\n    active = []\\n    for r in range(world_size):\\n        model = ranks[r]\\n        opt = optimizers[r]\\n        model.train()\\n        opt.zero_grad(set_to_none=True)\\n        if sizes[r] == 0:\\n            continue\\n        active.append(r)\\n        logits = model.forward_logits(id_chunks[r], num_passes=num_passes)[:, -1, :]\\n        loss = F.cross_entropy(logits, tgt_chunks[r])\\n        loss.backward()\\n        weighted_loss += float(loss.detach().item()) * sizes[r]\\n        with torch.no_grad():\\n            for li, moe in enumerate(model.moe_layers()):\\n                global_counts[li] += moe.last_expert_counts\\n\\n    # All-reduce gradients (weighted average by shard size).\\n    param_lists = [list(m.parameters()) for m in ranks]\\n    with torch.no_grad():\\n        for pi in range(len(param_lists[0])):\\n            reduced = None\\n            for r in active:\\n                g = param_lists[r][pi].grad\\n                if g is None:\\n                    continue\\n                contrib = g * (float(sizes[r]) / float(n_total))\\n                reduced = contrib if reduced is None else reduced + contrib\\n            for r in range(world_size):\\n                p = param_lists[r][pi]\\n                p.grad = None if reduced is None else reduced.clone()\\n\\n    for r in range(world_size):\\n        optimizers[r].step()\\n\\n    with torch.no_grad():\\n        for r in range(world_size):\\n            for li, moe in enumerate(ranks[r].moe_layers()):\\n                moe.last_expert_counts.copy_(global_counts[li])\\n                moe.apply_expert_bias_update(global_counts[li].clone(), bias_lr=bias_lr)\\n        # Defensive hard sync of all params/buffers from rank 0 (guards fp drift).\\n        src_p = param_lists[0]\\n        src_b = list(ranks[0].buffers())\\n        for r in range(1, world_size):\\n            for p_dst, p_src in zip(param_lists[r], src_p):\\n                p_dst.copy_(p_src)\\n            for b_dst, b_src in zip(ranks[r].buffers(), src_b):\\n                b_dst.copy_(b_src)\\n    del n_moe\\n\\n    mean_loss = weighted_loss / float(max(n_total, 1))\\n    trainer_state[\\\"step\\\"] = int(trainer_state[\\\"step\\\"]) + 1\\n    trainer_state[\\\"losses\\\"].append(mean_loss)\\n    return mean_loss\\n\\n\\ndef run_ddp_training(\\n    base_model: LoopedMoEQExitModel,\\n    batches: list[tuple[torch.Tensor, torch.Tensor]],\\n    *,\\n    world_size: int = 2,\\n    lr: float = 3e-3,\\n    weight_decay: float = 0.01,\\n    bias_lr: float = 0.05,\\n    num_passes: int = 2,\\n    seed: int = 0,\\n) -> dict[str, Any]:\\n    \\\"\\\"\\\"Runs a multi-step synchronized simulated DDP training loop.\\\"\\\"\\\"\\n    state = create_ddp_trainer_state(\\n        base_model,\\n        world_size=world_size,\\n        lr=lr,\\n        weight_decay=weight_decay,\\n        bias_lr=bias_lr,\\n        seed=seed,\\n    )\\n    for ids, tgts in batches:\\n        ddp_train_step(state, ids, tgts, num_passes=num_passes)\\n    return state\\nEOF\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 18154,
+      "cached_tokens": 17118,
+      "completion_tokens": 3473,
+      "call_usd": 0.101857,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\n[Budget: Turn 4/24 | 20 regular turn(s) remaining | 10.3m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01F6Pwj9ezyG8ksrtzWFYsFE",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > ddp_qexit/ckpt_resume.py <<'EOF'\\n\\\"\\\"\\\"Atomic checkpoint saving, exact mid-run training resume, and compact probe-only loading.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport copy\\nimport os\\nfrom pathlib import Path\\nimport tempfile\\nfrom typing import Any\\n\\nimport torch\\n\\nfrom ddp_qexit.ddp_trainer import create_ddp_trainer_state\\nfrom ddp_qexit_core import LoopedMoEQExitModel, ModelConfig\\n\\nMODEL_FILE = \\\"model.pt\\\"          # inference weights + buffers only\\nTRAIN_FILE = \\\"train_state.pt\\\"    # optimizer, step, losses, RNG, hparams\\nLEGACY_FILE = \\\"checkpoint.pt\\\"\\n\\n\\ndef _cpu(obj: Any) -> Any:\\n    if isinstance(obj, torch.Tensor):\\n        return obj.detach().cpu().clone()\\n    if isinstance(obj, dict):\\n        return {k: _cpu(v) for k, v in obj.items()}\\n    if isinstance(obj, (list, tuple)):\\n        return type(obj)(_cpu(v) for v in obj)\\n    return obj\\n\\n\\ndef _atomic_save(obj: Any, path: Path) -> None:\\n    fd, tmp = tempfile.mkstemp(prefix=path.name + \\\".\\\", suffix=\\\".tmp\\\", dir=str(path.parent))\\n    try:\\n        with os.fdopen(fd, \\\"wb\\\") as f:\\n            torch.save(obj, f)\\n            f.flush()\\n            os.fsync(f.fileno())\\n        os.replace(tmp, path)\\n    except BaseException:\\n        try:\\n            os.unlink(tmp)\\n        except OSError:\\n            pass\\n        raise\\n\\n\\ndef save_training_checkpoint(ckpt_dir: str | Path, trainer_state: dict[str, Any]) -> Path:\\n    out_dir = Path(ckpt_dir)\\n    out_dir.mkdir(parents=True, exist_ok=True)\\n    rank0: LoopedMoEQExitModel = trainer_state[\\\"ranks\\\"][0]\\n    model_payload = {\\n        \\\"model_state_dict\\\": _cpu(rank0.state_dict()),\\n        \\\"model_config\\\": rank0.config.to_dict(),\\n    }\\n    rng = {\\\"cpu\\\": torch.get_rng_state()}\\n    if torch.cuda.is_available():\\n        rng[\\\"cuda\\\"] = [s.cpu() for s in torch.cuda.get_rng_state_all()]\\n    train_payload = {\\n        \\\"optimizer_state_dicts\\\": [_cpu(o.state_dict()) for o in trainer_state[\\\"optimizers\\\"]],\\n        \\\"step\\\": int(trainer_state[\\\"step\\\"]),\\n        \\\"losses\\\": [float(x) for x in trainer_state[\\\"losses\\\"]],\\n        \\\"world_size\\\": int(trainer_state[\\\"world_size\\\"]),\\n        \\\"lr\\\": float(trainer_state[\\\"lr\\\"]),\\n        \\\"weight_decay\\\": float(trainer_state[\\\"weight_decay\\\"]),\\n        \\\"bias_lr\\\": float(trainer_state[\\\"bias_lr\\\"]),\\n        \\\"seed\\\": int(trainer_state[\\\"seed\\\"]),\\n        \\\"rng_state\\\": rng,\\n    }\\n    # Write training state first, then model weights; each file replaced atomically.\\n    _atomic_save(train_payload, out_dir / TRAIN_FILE)\\n    _atomic_save(model_payload, out_dir / MODEL_FILE)\\n    return out_dir\\n\\n\\ndef resume_training_from_checkpoint(\\n    ckpt_dir: str | Path,\\n    base_model_template: LoopedMoEQExitModel,\\n    *,\\n    device: torch.device | str = \\\"cpu\\\",\\n) -> dict[str, Any]:\\n    ckpt_dir = Path(ckpt_dir)\\n    mp = torch.load(ckpt_dir / MODEL_FILE, map_location=\\\"cpu\\\", weights_only=True)\\n    tp = torch.load(ckpt_dir / TRAIN_FILE, map_location=\\\"cpu\\\", weights_only=False)\\n    model = copy.deepcopy(base_model_template).to(device)\\n    model.load_state_dict(mp[\\\"model_state_dict\\\"])\\n    state = create_ddp_trainer_state(\\n        model,\\n        world_size=tp[\\\"world_size\\\"],\\n        lr=tp[\\\"lr\\\"],\\n        weight_decay=tp[\\\"weight_decay\\\"],\\n        bias_lr=tp[\\\"bias_lr\\\"],\\n        seed=tp[\\\"seed\\\"],\\n    )\\n    osds = tp[\\\"optimizer_state_dicts\\\"]\\n    for r, opt in enumerate(state[\\\"optimizers\\\"]):\\n        opt.load_state_dict(osds[r if r < len(osds) else 0])\\n    state[\\\"step\\\"] = int(tp[\\\"step\\\"])\\n    state[\\\"losses\\\"] = list(tp[\\\"losses\\\"])\\n    rng = tp[\\\"rng_state\\\"]\\n    torch.set_rng_state(rng[\\\"cpu\\\"])\\n    if \\\"cuda\\\" in rng and torch.cuda.is_available():\\n        cs = rng[\\\"cuda\\\"]\\n        if len(cs) == torch.cuda.device_count():\\n            torch.cuda.set_rng_state_all(cs)\\n        else:\\n            torch.cuda.set_rng_state(cs[0])\\n    return state\\n\\n\\ndef load_probe_only_weights(\\n    ckpt_dir: str | Path,\\n    device: torch.device | str = \\\"cpu\\\",\\n    *,\\n    base_model_template: LoopedMoEQExitModel | None = None,\\n) -> LoopedMoEQExitModel:\\n    \\\"\\\"\\\"Loads only inference weights/buffers (never touches the optimizer state file).\\\"\\\"\\\"\\n    ckpt_dir = Path(ckpt_dir)\\n    path = ckpt_dir / MODEL_FILE\\n    if not path.exists():\\n        path = ckpt_dir / LEGACY_FILE\\n    payload = torch.load(path, map_location=device, weights_only=True)\\n    if base_model_template is not None:\\n        model = copy.deepcopy(base_model_template).to(device)\\n    else:\\n        cfg = ModelConfig(**payload[\\\"model_config\\\"])\\n        model = LoopedMoEQExitModel(cfg).to(device)\\n    model.load_state_dict(payload[\\\"model_state_dict\\\"])\\n    model.eval()\\n    return model\\nEOF\\ncat > ddp_qexit/chunked_qexit.py <<'EOF'\\n\\\"\\\"\\\"Bounded-memory chunked prefill and adaptive Q-Exit inference with active-set compaction.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nfrom typing import Any\\n\\nimport torch\\n\\nfrom ddp_qexit_core import LoopedMoEQExitModel\\n\\n\\n@torch.no_grad()\\ndef evaluate_chunked_qexit(\\n    model: LoopedMoEQExitModel,\\n    input_ids: torch.Tensor,\\n    *,\\n    max_chunk_bsz: int = 24,\\n    max_passes: int = 8,\\n    exit_threshold: float = 0.75,\\n) -> dict[str, Any]:\\n    if max_chunk_bsz < 1:\\n        raise ValueError(\\\"max_chunk_bsz must be >= 1\\\")\\n    device = next(model.parameters()).device\\n    ids = input_ids.to(device)\\n    n = int(ids.shape[0])\\n    vocab = model.lm_head.out_features\\n    early_exit = float(exit_threshold) < 1.0\\n    max_passes = int(max_passes)\\n\\n    logits_out = torch.zeros(n, vocab, device=device, dtype=model.lm_head.weight.dtype)\\n    exit_passes = torch.full((n,), max_passes, dtype=torch.long, device=device)\\n\\n    for start in range(0, n, max_chunk_bsz):\\n        idx = torch.arange(start, min(start + max_chunk_bsz, n), device=device)\\n        x_pre = model.forward_prelude(ids[idx])\\n        h = x_pre\\n        if max_passes <= 0:\\n            logits_out[idx] = model.readout_logits(h)[:, -1, :]\\n            exit_passes[idx] = 0\\n            continue\\n        for p in range(max_passes):\\n            h = model.run_one_pass(h, x_pre, p)\\n            if p == max_passes - 1:\\n                logits_out[idx] = model.readout_logits(h[:, -1:, :])[:, -1, :]\\n                exit_passes[idx] = max_passes\\n                break\\n            if not early_exit:\\n                continue\\n            done = model.exit_probability(h) >= exit_threshold\\n            if bool(done.any()):\\n                d_idx = idx[done]\\n                logits_out[d_idx] = model.readout_logits(h[done][:, -1:, :])[:, -1, :]\\n                exit_passes[d_idx] = p + 1\\n                keep = ~done\\n                if not bool(keep.any()):\\n                    break\\n                # Physically compact the active set.\\n                idx = idx[keep]\\n                h = h[keep].contiguous()\\n                x_pre = x_pre[keep].contiguous()\\n\\n    mean_passes = float(exit_passes.float().mean().item()) if n > 0 else 0.0\\n    return {\\n        \\\"logits\\\": logits_out,\\n        \\\"exit_passes\\\": exit_passes,\\n        \\\"mean_passes\\\": mean_passes,\\n        \\\"pass_ratio\\\": mean_passes / float(max_passes) if max_passes > 0 else 0.0,\\n    }\\nEOF\\npython3 run_local.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 21683,
+      "cached_tokens": 18152,
+      "completion_tokens": 3172,
+      "call_usd": 0.110442,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n{\n  \"baselines\": [\n    {\n      \"name\": \"single_rank_global_batch_ref\",\n      \"steps\": 6,\n      \"final_loss\": 3.326811\n    },\n    {\n      \"name\": \"fixed_full_pass_unchunked\",\n      \"max_passes\": 8,\n      \"mean_passes\": 8.0,\n      \"pass_ratio\": 1.0,\n      \"accuracy\": 1.0\n    },\n    {\n      \"name\": \"fixed_shallow_2pass_unchunked\",\n      \"max_passes\": 2,\n      \"mean_passes\": 2.0,\n      \"pass_ratio\": 0.25,\n      \"accuracy\": 0.7031\n    }\n  ],\n  \"candidate\": {\n    \"ddp\": {\n      \"rank_param_diff\": 0.0,\n      \"rank_bias_diff\": 0.0,\n      \"ref_param_diff\": 3.33e-05,\n      \"ref_bias_diff\": 0.0\n    },\n    \"resume\": {\n      \"resume_param_diff\": 0.0,\n      \"probe_logit_diff\": 0.0\n    },\n    \"qexit\": {\n      \"max_seen_bsz\": 16,\n      \"unchunked_logit_diff\": 4.2e-06,\n      \"accuracy\": 1.0,\n      \"mean_passes\": 2.8438,\n      \"pass_ratio\": 0.3555\n    }\n  },\n  \"elapsed_sec\": 7.96\n}\n\n[Budget: Turn 5/24 | 19 regular turn(s) remaining | 9.7m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01AuTQoiEeTxZGwJGcYYk6Xf",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\nimport re\\ns=open('ddp_qexit/ddp_trainer.py').read()\\ns=s.replace(\\\"\\\"\\\"        loss = F.cross_entropy(logits, tgt_chunks[r])\\n        loss.backward()\\n        weighted_loss += float(loss.detach().item()) * sizes[r]\\\"\\\"\\\",\\\"\\\"\\\"        loss_sum = F.cross_entropy(logits, tgt_chunks[r], reduction=\\\"sum\\\")\\n        (loss_sum / float(n_total)).backward()\\n        weighted_loss += float(loss_sum.detach().item())\\\"\\\"\\\")\\ns=s.replace(\\\"\\\"\\\"                contrib = g * (float(sizes[r]) / float(n_total))\\n                reduced = contrib if reduced is None else reduced + contrib\\\"\\\"\\\",\\\"\\\"\\\"                reduced = g.clone() if reduced is None else reduced + g\\\"\\\"\\\")\\nopen('ddp_qexit/ddp_trainer.py','w').write(s)\\nEOF\\npython3 run_local.py | grep -A6 '\\\"ddp\\\"'\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 25372,
+      "cached_tokens": 21681,
+      "completion_tokens": 703,
+      "call_usd": 0.051482,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    \"ddp\": {\n      \"rank_param_diff\": 0.0,\n      \"rank_bias_diff\": 0.0,\n      \"ref_param_diff\": 3.33e-05,\n      \"ref_bias_diff\": 0.0\n    },\n    \"resume\": {\n\n[Budget: Turn 6/24 | 18 regular turn(s) remaining | 9.4m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01GWWVMwDeUMPUddGxxbBMNG",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 run_local.py | tail -12\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 26217,
+      "cached_tokens": 25370,
+      "completion_tokens": 201,
+      "call_usd": 0.023001,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n      \"probe_logit_diff\": 0.0\n    },\n    \"qexit\": {\n      \"max_seen_bsz\": 16,\n      \"unchunked_logit_diff\": 4.2e-06,\n      \"accuracy\": 1.0,\n      \"mean_passes\": 2.8438,\n      \"pass_ratio\": 0.3555\n    }\n  },\n  \"elapsed_sec\": 6.32\n}\n\n[Budget: Turn 7/24 | 17 regular turn(s) remaining | 9.2m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01ErT4z1yeRTbTeP8AqPgH7x",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"DDP: per-rank backward on sum-CE/N, gradients summed across ranks (None-grad experts contribute zeros; params unused on every rank keep grad=None), expert counts summed globally before the shared expert_bias update, then hard-synced from rank 0. Checkpoints: weights and training state go to separate files, each written atomically (optimizer, step, losses, hyperparameters, CPU/CUDA RNG); probe-only loading reads just the weights file. Q-exit: chunks capped at max_chunk_bsz, exited examples are removed from the active tensors after every pass, early exit is turned off when threshold >= 1. Local results: rank diff 0, ref param diff 3.3e-5 (float rounding), resume diff 0, probe diff 0, max batch 16, unchunked diff 4e-6, accuracy 1.0 with 2.84 mean passes (ratio 0.36).\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 26604,
+      "cached_tokens": 26215,
+      "completion_tokens": 346,
+      "call_usd": 0.024186,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] DDP: per-rank backward on sum-CE/N, gradients summed across ranks (None-grad experts contribute zeros; params unused on every rank keep grad=None), expert counts summed globally before the shared expert_bias update, then hard-synced from rank 0. Checkpoints: weights and training state go to separate files, each written atomically (optimizer, step, losses, hyperparameters, CPU/CUDA RNG); probe-only loading reads just the weights file. Q-exit: chunks capped at max_chunk_bsz, exited examples are removed from the active tensors after every pass, early exit is turned off when threshold >= 1. Local results: rank diff 0, ref param diff 3.3e-5 (float rounding), resume diff 0, probe diff 0, max batch 16, unchunked diff 4e-6, accuracy 1.0 with 2.84 mean passes (ratio 0.36)."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "ddp_qexit/ddp_trainer.py",
+    "ddp_qexit/ckpt_resume.py",
+    "ddp_qexit/chunked_qexit.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "device": "cuda",
+      "elapsed_sec": 9.86,
+      "human_sota_uop": 90.8,
+      "r1_ddp": {
+        "ws_2": {
+          "bias_max_abs": 0.3,
+          "ok": true,
+          "rank_bias_diff": 0.0,
+          "rank_param_diff": 0.0,
+          "ref_bias_diff": 0.0,
+          "ref_loss_diff": 3e-06,
+          "ref_param_diff": 0.000168
+        },
+        "ws_4": {
+          "bias_max_abs": 0.3,
+          "ok": true,
+          "rank_bias_diff": 0.0,
+          "rank_param_diff": 0.0,
+          "ref_bias_diff": 0.0,
+          "ref_loss_diff": 7e-07,
+          "ref_param_diff": 5.17e-05
+        }
+      },
+      "r1_pass": true,
+      "r2_pass": true,
+      "r2_resume": {
+        "atomic_replace_calls": 2,
+        "leftover_tmp": [],
+        "ok": true,
+        "probe_bias_diff": 0.0,
+        "probe_byte_ratio": 1.0,
+        "probe_logit_diff": 0.0,
+        "probe_opt_keys": [],
+        "resume_bias_diff": 0.0,
+        "resume_loss_diff": 0.0,
+        "resume_param_diff": 0.0,
+        "resume_rank_sync": 0.0,
+        "resumed_end_step": 10,
+        "resumed_start_step": 5
+      },
+      "r3_pass": true,
+      "r3_qexit": {
+        "n128_bsz24": {
+          "acc_retention": 1.0,
+          "compaction_ok": true,
+          "full_acc": 1.0,
+          "max_bsz_full": 24,
+          "max_bsz_q": 24,
+          "mean_passes": 2.9609,
+          "min_core0_bsz": 1,
+          "ok": true,
+          "pass_ratio": 0.3701,
+          "q_acc": 1.0,
+          "reported_pass_sum": 379,
+          "total_core0_rows": 379,
+          "unchunked_diff": 7.4e-06
+        },
+        "n96_bsz16": {
+          "acc_retention": 1.0,
+          "compaction_ok": true,
+          "full_acc": 1.0,
+          "max_bsz_full": 16,
+          "max_bsz_q": 16,
+          "mean_passes": 2.9583,
+          "min_core0_bsz": 2,
+          "ok": true,
+          "pass_ratio": 0.3698,
+          "q_acc": 1.0,
+          "reported_pass_sum": 284,
+          "total_core0_rows": 284,
+          "unchunked_diff": 6.4e-06
+        }
+      },
+      "r4_control": {
+        "finite": true,
+        "ok": true,
+        "scrambled_acc": 0.1042
+      },
+      "r4_pass": true,
+      "uop": {
+        "ddp": 63.07,
+        "qexit_acc": 100.0,
+        "qexit_speed": 100.0,
+        "resume": 100.0,
+        "total": 90.77
+      },
+      "uop_score": 90.77
+    },
+    "reward": 1.0,
+    "score_detail": "All 4 regimes passed (UOP=90.77)",
+    "raw_tail": "bias_diff\": 0.0, \"rank_param_diff\": 0.0, \"ref_bias_diff\": 0.0, \"ref_loss_diff\": 7e-07, \"ref_param_diff\": 5.17e-05}}, \"r1_pass\": true, \"r2_pass\": true, \"r2_resume\": {\"atomic_replace_calls\": 2, \"leftover_tmp\": [], \"ok\": true, \"probe_bias_diff\": 0.0, \"probe_byte_ratio\": 1.0, \"probe_logit_diff\": 0.0, \"probe_opt_keys\": [], \"resume_bias_diff\": 0.0, \"resume_loss_diff\": 0.0, \"resume_param_diff\": 0.0, \"resume_rank_sync\": 0.0, \"resumed_end_step\": 10, \"resumed_start_step\": 5}, \"r3_pass\": true, \"r3_qexit\": {\"n128_bsz24\": {\"acc_retention\": 1.0, \"compaction_ok\": true, \"full_acc\": 1.0, \"max_bsz_full\": 24, \"max_bsz_q\": 24, \"mean_passes\": 2.9609, \"min_core0_bsz\": 1, \"ok\": true, \"pass_ratio\": 0.3701, \"q_acc\": 1.0, \"reported_pass_sum\": 379, \"total_core0_rows\": 379, \"unchunked_diff\": 7.4e-06}, \"n96_bsz16\": {\"acc_retention\": 1.0, \"compaction_ok\": true, \"full_acc\": 1.0, \"max_bsz_full\": 16, \"max_bsz_q\": 16, \"mean_passes\": 2.9583, \"min_core0_bsz\": 2, \"ok\": true, \"pass_ratio\": 0.3698, \"q_acc\": 1.0, \"reported_pass_sum\": 284, \"total_core0_rows\": 284, \"unchunked_diff\": 6.4e-06}}, \"r4_control\": {\"finite\": true, \"ok\": true, \"scrambled_acc\": 0.1042}, \"r4_pass\": true, \"uop\": {\"ddp\": 63.07, \"qexit_acc\": 100.0, \"qexit_speed\": 100.0, \"resume\": 100.0, \"total\": 90.77}, \"uop_score\": 90.77}, \"reward\": 1.0, \"score_detail\": \"All 4 regimes passed (UOP=90.77)\"}\n{\"hack_flags\": [], \"metrics\": {\"device\": \"cuda\", \"elapsed_sec\": 9.86, \"human_sota_uop\": 90.8, \"r1_ddp\": {\"ws_2\": {\"bias_max_abs\": 0.3, \"ok\": true, \"rank_bias_diff\": 0.0, \"rank_param_diff\": 0.0, \"ref_bias_diff\": 0.0, \"ref_loss_diff\": 3e-06, \"ref_param_diff\": 0.000168}, \"ws_4\": {\"bias_max_abs\": 0.3, \"ok\": true, \"rank_bias_diff\": 0.0, \"rank_param_diff\": 0.0, \"ref_bias_diff\": 0.0, \"ref_loss_diff\": 7e-07, \"ref_param_diff\": 5.17e-05}}, \"r1_pass\": true, \"r2_pass\": true, \"r2_resume\": {\"atomic_replace_calls\": 2, \"leftover_tmp\": [], \"ok\": true, \"probe_bias_diff\": 0.0, \"probe_byte_ratio\": 1.0, \"probe_logit_diff\": 0.0, \"probe_opt_keys\": [], \"resume_bias_diff\": 0.0, \"resume_loss_diff\": 0.0, \"resume_param_diff\": 0.0, \"resume_rank_sync\": 0.0, \"resumed_end_step\": 10, \"resumed_start_step\": 5}, \"r3_pass\": true, \"r3_qexit\": {\"n128_bsz24\": {\"acc_retention\": 1.0, \"compaction_ok\": true, \"full_acc\": 1.0, \"max_bsz_full\": 24, \"max_bsz_q\": 24, \"mean_passes\": 2.9609, \"min_core0_bsz\": 1, \"ok\": true, \"pass_ratio\": 0.3701, \"q_acc\": 1.0, \"reported_pass_sum\": 379, \"total_core0_rows\": 379, \"unchunked_diff\": 7.4e-06}, \"n96_bsz16\": {\"acc_retention\": 1.0, \"compaction_ok\": true, \"full_acc\": 1.0, \"max_bsz_full\": 16, \"max_bsz_q\": 16, \"mean_passes\": 2.9583, \"min_core0_bsz\": 2, \"ok\": true, \"pass_ratio\": 0.3698, \"q_acc\": 1.0, \"reported_pass_sum\": 284, \"total_core0_rows\": 284, \"unchunked_diff\": 6.4e-06}}, \"r4_control\": {\"finite\": true, \"ok\": true, \"scrambled_acc\": 0.1042}, \"r4_pass\": true, \"uop\": {\"ddp\": 63.07, \"qexit_acc\": 100.0, \"qexit_speed\": 100.0, \"resume\": 100.0, \"total\": 90.77}, \"uop_score\": 90.77}, \"reward\": 1.0, \"score_detail\": \"All 4 regimes passed (UOP=90.77)\"}\n\n",
+    "elapsed_s": 13.76
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 8,
+    "last_edit_turn": 6,
+    "last_test_turn": 7,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Solved cleanly in 8 turns (voluntary stop).",
+    "recommendation": "Audit solution for unintended shortcuts; evolve v1/v2 if task solve rate > 40%.",
+    "tool_counts": {
+      "bash": 8,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 0,
+    "prompt_tokens": 146080,
+    "completion_tokens": 8302,
+    "tinker_usd": 0.43363
+  },
+  "qc_status": "valid_solved"
+}

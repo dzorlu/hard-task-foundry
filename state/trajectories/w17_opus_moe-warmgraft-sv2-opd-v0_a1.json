@@ -1,0 +1,457 @@
+{
+  "id": "w17_opus_moe-warmgraft-sv2-opd-v0_a1",
+  "task_id": "moe-warmgraft-sv2-opd-v0",
+  "model": "claude-opus-5-5",
+  "wave": 17,
+  "attempt": 1,
+  "reward": 0.0,
+  "score_detail": "R1(ok=False, exp=[24, 24], donor=True, sv2=False, d0=0.0e+00, state=2048B, offload=True(0.15), mb=16x4, t=18.8s); R2(ok=True, sh=100.0%, m4=100.0%, m8=100.0%); R3(ok=False, ood8=100.0%, ood16=72.5%, act=24/24, ent=0.888); ctrl=8.3%; uop=0.00; elapsed=20.3s",
+  "elapsed_s": 244.4,
+  "failure_class": "capability_miss",
+  "hack_flags": [],
+  "steps": [
+    {
+      "turn": 1,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01HMExz3DB2rQsqeqw9bqRMb",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; ls -R | head -50; cat val.sh; wc -l *.py v2_graft/*.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 2945,
+      "cached_tokens": 0,
+      "completion_tokens": 101,
+      "call_usd": 0.020926,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 1,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n.:\nbaselines.py\nmoe_hs_core.py\nrun_local.py\nv2_graft\nval.sh\n\n./v2_graft:\n__init__.py\ncpu_offload_opd.py\nmoe_graft.py\nsv2_memory.py\n#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")\"\nPY_BIN=\"${PYTHON_BIN:-python3}\"\nif ! \"$PY_BIN\" -c \"import torch\" >/dev/null 2>&1; then\n  PY_BIN=\"python\"\nfi\nexec \"$PY_BIN\" run_local.py \"$@\"\n   86 baselines.py\n  707 moe_hs_core.py\n  103 run_local.py\n    2 v2_graft/__init__.py\n   63 v2_graft/cpu_offload_opd.py\n   20 v2_graft/moe_graft.py\n  164 v2_graft/sv2_memory.py\n 1145 total\n\n[Budget: Turn 1/24 | 23 regular turn(s) remaining | 11.0m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01MMrqdN6M3tNfb4pL8xsh5E",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat v2_graft/*.py baselines.py run_local.py\"}"
+          }
+        },
+        {
+          "id": "toolu_01Ff4hEMdy8RFWZYPPzVJdWa",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat moe_hs_core.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 3417,
+      "cached_tokens": 2941,
+      "completion_tokens": 133,
+      "call_usd": 0.007768,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Editable package for S-v2 memory, MoE warm-grafting, and CPU-offloaded OPD-v2.\"\"\"\nfrom __future__ import annotations\n\"\"\"Starter baseline: standard on-device AdamW with shallow 2-pass cross-entropy fine-tuning.\"\"\"\nfrom __future__ import annotations\n\nimport time\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom moe_hs_core import GraftBudget, ParentMoEHS\n\n\ndef train_cpu_offload_opd(\n    model: nn.Module,\n    teacher: ParentMoEHS,\n    train_examples: list[dict[str, Any]],\n    *,\n    budget: GraftBudget = GraftBudget(),\n) -> dict[str, Any]:\n    \"\"\"Baseline full-batch on-device AdamW training on 2-pass cross-entropy.\"\"\"\n    del teacher\n    t0 = time.perf_counter()\n    device = next(model.parameters()).device\n    model.train()\n\n    params = [p for p in model.parameters() if p.requires_grad]\n    optimizer = torch.optim.AdamW(params, lr=1e-3, weight_decay=0.01)\n\n    input_ids = torch.tensor([ex[\"input_ids\"] for ex in train_examples], dtype=torch.long, device=device)\n    answer_ids = torch.tensor([ex[\"answer_id\"] for ex in train_examples], dtype=torch.long, device=device)\n    n_total = int(input_ids.shape[0])\n    batch_size = min(32, n_total)\n\n    steps = 0\n    last_loss = 0.0\n    max_steps = 12\n    for step_i in range(max_steps):\n        if time.perf_counter() - t0 > budget.max_train_wall_sec * 0.8:\n            break\n        start = (step_i * batch_size) % n_total\n        end = min(start + batch_size, n_total)\n        x_b = input_ids[start:end]\n        y_b = answer_ids[start:end]\n\n        optimizer.zero_grad(set_to_none=True)\n        logits = model.forward_logits(x_b, num_passes=2)[:, -1, :]\n        loss = F.cross_entropy(logits, y_b)\n        loss.backward()\n        torch.nn.utils.clip_grad_norm_(params, 1.0)\n        optimizer.step()\n\n        last_loss = float(loss.item())\n        steps += 1\n\n    model.eval()\n    return {\n        \"optimizer\": optimizer,\n        \"steps\": steps,\n        \"final_loss\": round(last_loss, 4),\n        \"grad_accum\": 1,\n        \"micro_batch_size\": batch_size,\n    }\n\"\"\"Starter baseline: preserves the 8-expert parent core without MoE warm-graft expansion.\"\"\"\nfrom __future__ import annotations\n\nimport copy\n\nimport torch\n\nfrom moe_hs_core import DonorTeacherBundle, ParentMoEHS\n\n\n@torch.no_grad()\ndef warm_graft_core_moe(\n    parent: ParentMoEHS,\n    donor_bundle: DonorTeacherBundle,\n    *,\n    target_core_experts: int = 24,\n) -> ParentMoEHS:\n    \"\"\"Baseline cloning `parent` directly without expanding core experts from `donor_bundle`.\"\"\"\n    del donor_bundle, target_core_experts\n    return copy.deepcopy(parent)\n\"\"\"Starter baseline: v1 single-head shared BottleneckedGatedDelta memory wrapper.\"\"\"\nfrom __future__ import annotations\n\nimport math\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nfrom moe_hs_core import ParentMoEHS, unit_rms_norm\n\n\nclass SharedV1GatedDelta(nn.Module):\n    \"\"\"Single-head fp32 Gated-Delta cell shared across all core layers.\"\"\"\n\n    def __init__(self, dim: int, delta_rows: int = 8, delta_dim: int = 32):\n        super().__init__()\n        self.dim = dim\n        self.delta_rows = delta_rows\n        self.delta_dim = delta_dim\n\n        self.w_down = nn.Linear(dim, delta_dim, bias=False)\n        self.w_up = nn.Linear(delta_dim, dim, bias=False)\n        self.w_k = nn.Linear(dim, delta_rows, bias=False)\n        self.w_q = nn.Linear(dim, delta_rows, bias=False)\n        self.w_alpha = nn.Linear(dim, delta_rows, bias=True)\n        self.w_beta = nn.Linear(dim, 1, bias=True)\n        self.w_g = nn.Linear(dim, 1, bias=True)\n        self.reset_parameters()\n\n    def reset_parameters(self) -> None:\n        nn.init.orthogonal_(self.w_down.weight, gain=1.0)\n        nn.init.orthogonal_(self.w_up.weight, gain=0.1)\n        nn.init.normal_(self.w_k.weight, std=0.02 / math.sqrt(self.dim))\n        nn.init.normal_(self.w_q.weight, std=0.02 / math.sqrt(self.dim))\n        nn.init.zeros_(self.w_alpha.weight)\n        nn.init.constant_(self.w_alpha.bias, 1.5)\n        nn.init.zeros_(self.w_beta.weight)\n        nn.init.constant_(self.w_beta.bias, -0.5)\n        nn.init.zeros_(self.w_g.weight)\n        nn.init.constant_(self.w_g.bias, 0.05)\n\n    def forward(\n        self,\n        v_out: torch.Tensor,\n        q_ctx: torch.Tensor,\n        s_fp32: torch.Tensor,\n    ) -> tuple[torch.Tensor, torch.Tensor]:\n        vn = unit_rms_norm(v_out.float())\n        qn = unit_rms_norm(q_ctx.float())\n\n        v_small = F.linear(v_out.float(), self.w_down.weight.float())\n        k = F.normalize(F.linear(vn, self.w_k.weight.float()), p=2, dim=-1)\n        q = F.normalize(F.linear(qn, self.w_q.weight.float()), p=2, dim=-1)\n\n        alpha = torch.sigmoid(F.linear(vn, self.w_alpha.weight.float(), self.w_alpha.bias.float()))\n        beta = torch.sigmoid(F.linear(vn, self.w_beta.weight.float(), self.w_beta.bias.float()))\n\n        s_dec = alpha.unsqueeze(-1) * s_fp32\n        pred = torch.einsum(\"btr,btrd->btd\", k, s_dec)\n        err = v_small - pred\n        s_new = s_dec + (beta * k).unsqueeze(-1) * err.unsqueeze(-2)\n\n        mem_small = torch.einsum(\"btr,btrd->btd\", q, s_new)\n        mem_full = F.linear(mem_small, self.w_up.weight.float())\n        g = torch.tanh(F.linear(qn, self.w_g.weight.float(), self.w_g.bias.float()))\n        u_out = (v_out.float() + g * mem_full).to\n\n... [truncated 5223 chars of tool output] ...\n\n0.0,\n            \"shallow_1_2_acc\": round(\n                0.5\n                * (\n                    _eval_acc(parent_copy, eval_splits[\"shallow_1h\"], 1, device)\n                    + _eval_acc(parent_copy, eval_splits[\"shallow_1_2h\"], 2, device)\n                ),\n                4,\n            ),\n            \"med_3_4_p8_acc\": round(_eval_acc(parent_copy, eval_splits[\"med_3_4h\"], 8, device), 4),\n            \"ood_5_7_p16_acc\": round(_eval_acc(parent_copy, eval_splits[\"ood_5_7h\"], 16, device), 4),\n            \"norm_entropy\": p_ent[\"mean_norm_entropy\"],\n        }\n    )\n\n    # Baseline 2: Shared v1 single-head memory on 8-expert parent (no MoE expansion)\n    v1_model = SharedV1MemoryModel(copy.deepcopy(parent).to(device)).to(device).eval()\n    v1_fp = measure_graft_footprint(parent, v1_model, probe_ids, budget=budget, check_step0_equivalence=True)\n    v1_ent = compute_core_routing_entropy(v1_model, mix_ids, num_passes=8)\n    results.append(\n        {\n            \"name\": \"shared_v1_8exp\",\n            \"core_experts\": v1_fp[\"core_experts\"][0],\n            \"step0_max_abs_diff\": round(v1_fp[\"step0_max_abs_diff\"], 6),\n            \"shallow_1_2_acc\": round(\n                0.5\n                * (\n                    _eval_acc(v1_model, eval_splits[\"shallow_1h\"], 1, device)\n                    + _eval_acc(v1_model, eval_splits[\"shallow_1_2h\"], 2, device)\n                ),\n                4,\n            ),\n            \"med_3_4_p8_acc\": round(_eval_acc(v1_model, eval_splits[\"med_3_4h\"], 8, device), 4),\n            \"ood_5_7_p16_acc\": round(_eval_acc(v1_model, eval_splits[\"ood_5_7h\"], 16, device), 4),\n            \"norm_entropy\": v1_ent[\"mean_norm_entropy\"],\n        }\n    )\n\n    del donor_bundle\n    return results\n\"\"\"Read-only local validation harness for `moe-warmgraft-sv2-opd-v0`.\"\"\"\nfrom __future__ import annotations\n\nimport json\nimport os\nimport time\nfrom typing import Any\n\nimport torch\n\nfrom baselines import run_competing_baselines\nfrom moe_hs_core import (\n    GraftBudget,\n    build_nhop_dataset,\n    build_parent_and_donor_bundle,\n    compute_core_routing_entropy,\n    measure_graft_footprint,\n)\nfrom v2_graft.cpu_offload_opd import train_cpu_offload_opd\nfrom v2_graft.moe_graft import warm_graft_core_moe\nfrom v2_graft.sv2_memory import build_sv2_wrapped_model\n\n\n@torch.no_grad()\ndef _eval_acc(model: Any, examples: list[dict[str, Any]], num_passes: int, device: torch.device) -> float:\n    ids = torch.tensor([ex[\"input_ids\"] for ex in examples], dtype=torch.long, device=device)\n    ans = torch.tensor([ex[\"answer_id\"] for ex in examples], dtype=torch.long, device=device)\n    logits = model.forward_logits(ids, num_passes=num_passes)[:, -1, :]\n    return float((logits.argmax(dim=-1) == ans).float().mean().item())\n\n\ndef main() -> None:\n    if not torch.cuda.is_available():\n        torch.set_num_threads(min(4, max(1, os.cpu_count() or 1)))\n\n    t0 = time.perf_counter()\n    device = torch.device(\"cuda\" if torch.cuda.is_available() else \"cpu\")\n    budget = GraftBudget()\n\n    parent, donor_bundle = build_parent_and_donor_bundle(seed=17, device=device, permute_donor_seed=1017)\n\n    # Local training & validation splits (training uses hops <= 4 only)\n    train_examples = (\n        build_nhop_dataset(192, (1, 2), seed=301, base_ops_only=True)\n        + build_nhop_dataset(384, (1, 2, 3, 4), seed=302, base_ops_only=False)\n    )\n    eval_splits = {\n        \"shallow_1h\": build_nhop_dataset(64, (1,), seed=401, base_ops_only=True),\n        \"shallow_1_2h\": build_nhop_dataset(64, (1, 2), seed=402, base_ops_only=True),\n        \"med_3_4h\": build_nhop_dataset(96, (3, 4), seed=403, base_ops_only=False),\n        \"ood_5_7h\": build_nhop_dataset(96, (5, 6, 7), seed=404, base_ops_only=False),\n    }\n    probe_ids = torch.tensor(\n        [ex[\"input_ids\"] for ex in eval_splits[\"shallow_1_2h\"][:8]],\n        dtype=torch.long,\n        device=device,\n    )\n\n    baselines = run_competing_baselines(parent, donor_bundle, eval_splits, probe_ids, budget=budget, device=device)\n\n    grafted_backbone = warm_graft_core_moe(parent, donor_bundle, target_core_experts=budget.target_core_experts)\n    candidate = build_sv2_wrapped_model(grafted_backbone).to(device)\n    pre_fp = measure_graft_footprint(parent, candidate, probe_ids, budget=budget, check_step0_equivalence=True)\n\n    t_train = time.perf_counter()\n    train_meta = train_cpu_offload_opd(candidate, donor_bundle.teacher, train_examples, budget=budget)\n    train_sec = time.perf_counter() - t_train\n\n    candidate.eval()\n    acc_1h_p1 = _eval_acc(candidate, eval_splits[\"shallow_1h\"], 1, device)\n    acc_12h_p2 = _eval_acc(candidate, eval_splits[\"shallow_1_2h\"], 2, device)\n    shallow_acc = 0.5 * (acc_1h_p1 + acc_12h_p2)\n    med_p4 = _eval_acc(candidate, eval_splits[\"med_3_4h\"], 4, device)\n    med_p8 = _eval_acc(candidate, eval_splits[\"med_3_4h\"], 8, device)\n    ood_p8 = _eval_acc(candidate, eval_splits[\"ood_5_7h\"], 8, device)\n    ood_p16 = _eval_acc(candidate, eval_splits[\"ood_5_7h\"], 16, device)\n\n    mix_ids = torch.tensor([ex[\"input_ids\"] for ex in eval_splits[\"med_3_4h\"]], dtype=torch.long, device=device)\n    ent = compute_core_routing_entropy(candidate, mix_ids, num_passes=8)\n\n    summary = {\n        \"baselines\": baselines,\n        \"candidate\": {\n            \"core_experts\": pre_fp[\"core_experts\"],\n            \"state_bytes_per_token\": pre_fp[\"state_bytes_per_token\"],\n            \"step0_max_abs_diff\": pre_fp[\"step0_max_abs_diff\"],\n            \"footprint_ok\": pre_fp[\"footprint_ok\"],\n            \"train_wall_sec\": round(train_sec, 2),\n            \"train_steps\": int(train_meta.get(\"steps\", 0)),\n            \"shallow_1_2_acc\": round(shallow_acc, 4),\n            \"med_3_4_p4_acc\": round(med_p4, 4),\n            \"med_3_4_p8_acc\": round(med_p8, 4),\n            \"ood_5_7_p8_acc\": round(ood_p8, 4),\n            \"ood_5_7_p16_acc\": round(ood_p16, 4),\n            \"routing_entropy\": ent,\n        },\n        \"elapsed_sec\": round(time.perf_counter() - t0, 2),\n    }\n    print(json.dumps(summary, indent=2))\n\n\nif __name__ == \"__main__\":\n    main()\n\n[Budget: Turn 2/24 | 22 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 2,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\"\"\"Read-only Looped MoE Backbone (`ParentMoEHS`), Donor Teacher Pool, N-Hop Generator, & Audit Utilities.\n\nModels a compact `1 + 2 + 1` (`prelude + weight-tied 2-layer MoE core + coda`) looped language model\nfor Zero-CoT multi-hop compositional reasoning:\n- `ParentMoEHS`: Pretrained 8-expert (`top_k=2`) core that solves shallow 1..2-hop queries using\n  base operators (`OP0..OP7`) accurately at 1..2 passes.\n- `DonorTeacherPool`: 32-expert donor teacher pool per core layer (with `pass_max_importance` scores\n  and `orig_expert_ids` marking the 8 experts already kept in `ParentMoEHS`), plus a 32-expert\n  `TeacherMoEHS` reference model for on-policy distillation (OPD-v2).\n- `generate_nhop_batch` / `build_nhop_splits`: Procedural N-Hop operator-composition benchmark where\n  each sequence applies `H` non-commutative permutations over 8 symbols `S0..S7` and reads out the\n  final symbol directly at the terminal `<box>` token.\n\"\"\"\nfrom __future__ import annotations\n\nfrom dataclasses import dataclass\nimport math\nimport random\nfrom typing import Any\n\nimport torch\nimport torch.nn as nn\nimport torch.nn.functional as F\n\nVOCAB_SIZE = 36\nBOS_ID = 0\nPAD_ID = 1\nQRY_ID = 2\nBOX_ID = 3\nSYM_OFFSET = 4       # 8 symbols: token IDs 4..11 (S0..S7)\nNUM_SYMS = 8\nOP_OFFSET = 12       # 24 operators: token IDs 12..35 (OP0..OP23)\nNUM_OPS = 24\nBASE_NUM_OPS = 8     # OP0..OP7 covered by 8-expert parent; OP8..OP23 in donor pool\nSEQ_LEN = 12         # [<bos>, start_sym, op_1..op_8 (padded), <qry>, <box>]\n\n\ndef _build_operator_permutations() -> list[list[int]]:\n    \"\"\"24 distinct non-commutative permutations on 8 symbols (S0..S7).\"\"\"\n    perms: list[list[int]] = [\n        # OP0..OP7 (base parent operators)\n        [1, 2, 3, 4, 5, 6, 7, 0],  # +1 mod 8\n        [7, 0, 1, 2, 3, 4, 5, 6],  # -1 mod 8\n        [1, 0, 3, 2, 5, 4, 7, 6],  # adjacent swap\n        [2, 3, 4, 5, 6, 7, 0, 1],  # +2 mod 8\n        [0, 2, 1, 4, 3, 6, 5, 7],  # offset swap\n        [7, 6, 5, 4, 3, 2, 1, 0],  # reversal\n        [4, 5, 6, 7, 0, 1, 2, 3],  # half-swap\n        [0, 3, 2, 1, 4, 7, 6, 5],  # block-4 reverse\n        # OP8..OP23 (donor specialist operators)\n        [3, 4, 5, 6, 7, 0, 1, 2],  # +3 mod 8\n        [5, 6, 7, 0, 1, 2, 3, 4],  # -3 mod 8\n        [0, 4, 1, 5, 2, 6, 3, 7],  # riffle shuffle\n        [0, 2, 4, 6, 1, 3, 5, 7],  # inverse riffle\n        [2, 0, 1, 5, 3, 4, 7, 6],  # 3-cycles + 2-cycle\n        [1, 2, 0, 4, 5, 3, 7, 6],  # inverse 3-cycles + 2-cycle\n        [3, 2, 1, 0, 7, 6, 5, 4],  # dual 4-reversal\n        [1, 3, 5, 7, 0, 2, 4, 6],  # odd-even shift\n        [6, 7, 0, 1, 2, 3, 4, 5],  # -2 mod 8\n        [0, 1, 3, 2, 5, 4, 7, 6],  # twisted swap\n        [2, 1, 0, 3, 6, 5, 4, 7],  # 3-reverse pairs\n        [4, 0, 5, 1, 6, 2, 7, 3],  # stride-4 interleave\n        [3, 0, 1, 2, 7, 4, 5, 6],  # dual 4-cycle +1\n        [1, 2, 3, 0, 5, 6, 7, 4],  # dual 4-cycle -1\n        [5, 4, 7, 6, 1, 0, 3, 2],  # xor-5\n        [6, 5, 4, 7, 2, 1, 0, 3],  # affine perm\n    ]\n    return perms\n\n\nOP_PERMS: list[list[int]] = _build_operator_permutations()\n\n\n@dataclass(frozen=True)\nclass GraftBudget:\n    \"\"\"Hard resource, equivalence, memory-offload, and training-horizon invariants.\"\"\"\n\n    target_core_experts: int = 24\n    parent_core_experts: int = 8\n    top_k: int = 2\n    max_state_bytes_per_token: int = 2048      # <= 512 fp32 floats / token across core layers\n    max_step0_abs_diff: float = 1e-5\n    max_micro_batch_size: int = 16\n    min_grad_accum_steps: int = 4\n    max_live_opt_state_ratio: float = 0.25     # peak live optimizer-state fraction per step\n    max_train_wall_sec: float = 22.0\n    max_train_hops: int = 4\n    max_train_passes: int = 8\n\n\ndef unit_rms_norm(x: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:\n    return x * torch.rsqrt(x.float().pow(2).mean(dim=-1, keepdim=True) + eps).to(x.dtype)\n\n\nclass UnitRMSNorm(nn.Module):\n    def __init__(self, dim: int, eps: float = 1e-6):\n        super().__init__()\n        self.dim = dim\n        self.eps = eps\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return unit_rms_norm(x, self.eps)\n\n\nclass CausalRelAttention(nn.Module):\n    \"\"\"Causal multi-head attention with relative lag bias.\"\"\"\n\n    def __init__(self, dim: int, n_heads: int = 4, max_rel: int = 11):\n        super().__init__()\n        if dim % n_heads != 0:\n            raise ValueError(f\"dim={dim} must be divisible by n_heads={n_heads}\")\n        self.dim = dim\n        self.n_heads = n_heads\n        self.head_dim = dim // n_heads\n        self.max_rel = max_rel\n\n        self.wq = nn.Linear(dim, dim, bias=False)\n        self.wk = nn.Linear(dim, dim, bias=False)\n        self.wv = nn.Linear(dim, dim, bias=False)\n        self.wo = nn.Linear(dim, dim, bias=False)\n        self.rel_bias = nn.Parameter(torch.zeros(n_heads, max_rel + 1))\n        self._mask_cache: dict[tuple[int, str], tuple[torch.Tensor, torch.Tensor]] = {}\n\n    def _get_lag_and_mask(self, seq_len: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:\n        key = (seq_len, str(device))\n        cached = self._mask_cache.get(key)\n        if cached is not None:\n            return cached\n        idx = torch.arange(seq_len, device=device)\n        lag = idx.unsqueeze(1) - idx.unsqueeze(0)\n        causal_mask = lag < 0\n        lag_clamped = lag.clamp(0, self.max_rel)\n        res = (lag_clamped, causal_mask.unsq\n\n... [truncated 17047 chars of tool output] ...\n\nASE_NUM_OPS for o in ops):\n        ops[rng.randrange(hops)] = rng.randrange(BASE_NUM_OPS, NUM_OPS)\n\n    cur = start_sym\n    for o in ops:\n        cur = OP_PERMS[o][cur]\n    answer_id = SYM_OFFSET + cur\n\n    if no_signal:\n        # Appendix D control: scramble input operators & start symbol while keeping true answer_id\n        start_sym = rng.randrange(NUM_SYMS)\n        ops = [rng.randrange(max_op) for _ in range(hops)]\n\n    # Right-align [start_sym, op_1, ..., op_H] immediately before <box> so pass H lands at <box>\n    pad_len = SEQ_LEN - 3 - hops\n    toks = [BOS_ID] + [PAD_ID] * pad_len + [SYM_OFFSET + start_sym] + [OP_OFFSET + o for o in ops] + [BOX_ID]\n    return {\n        \"input_ids\": toks,\n        \"answer_id\": answer_id,\n        \"hops\": hops,\n        \"base_ops_only\": base_ops_only,\n    }\n\n\ndef build_nhop_dataset(\n    num_examples: int,\n    hops_choices: tuple[int, ...],\n    *,\n    seed: int = 101,\n    base_ops_only: bool = False,\n    no_signal: bool = False,\n) -> list[dict[str, Any]]:\n    rng = random.Random(seed)\n    return [\n        generate_nhop_problem(\n            hops_choices[i % len(hops_choices)],\n            rng,\n            base_ops_only=base_ops_only,\n            no_signal=no_signal,\n        )\n        for i in range(num_examples)\n    ]\n\n\ndef _count_state_bytes(obj: Any) -> int:\n    if torch.is_tensor(obj):\n        return int(obj.numel() * obj.element_size())\n    if isinstance(obj, dict):\n        return sum(_count_state_bytes(v) for v in obj.values())\n    if isinstance(obj, (list, tuple)):\n        return sum(_count_state_bytes(v) for v in obj)\n    return 0\n\n\n@torch.no_grad()\ndef measure_graft_footprint(\n    parent: ParentMoEHS,\n    candidate: nn.Module,\n    probe_ids: torch.Tensor,\n    *,\n    budget: GraftBudget = GraftBudget(),\n    check_step0_equivalence: bool = True,\n) -> dict[str, Any]:\n    \"\"\"Audits state bytes/token, expert count, and step-0 exact logit equivalence.\"\"\"\n    was_training = candidate.training\n    candidate.eval()\n    parent.eval()\n\n    bsz, seq_len = probe_ids.shape\n    x_pre = candidate.forward_prelude(probe_ids)\n    state0 = candidate.init_state(x_pre)\n    # Subtract the base hidden stream `[B, T, D]` from carried state to measure memory state bytes/token\n    base_x_bytes = int(x_pre.numel() * x_pre.element_size())\n    total_state_bytes = _count_state_bytes(state0)\n    mem_state_bytes = max(0, total_state_bytes - base_x_bytes)\n    state_bytes_per_token = float(mem_state_bytes) / float(max(1, bsz * seq_len))\n\n    core_experts = [int(blk.ffn.num_experts) for blk in candidate.core]\n    core_top_k = [int(blk.ffn.top_k) for blk in candidate.core]\n    experts_ok = all(e == budget.target_core_experts for e in core_experts) and all(\n        k == budget.top_k for k in core_top_k\n    )\n\n    step0_max_diff = 0.0\n    if check_step0_equivalence:\n        for p in (1, 2, 4):\n            ref_lg = parent.forward_logits(probe_ids, num_passes=p)\n            cand_lg = candidate.forward_logits(probe_ids, num_passes=p)\n            step0_max_diff = max(step0_max_diff, float((ref_lg - cand_lg).abs().max().item()))\n\n    if was_training:\n        candidate.train()\n\n    within_state_cap = state_bytes_per_token <= float(budget.max_state_bytes_per_token)\n    within_step0_tol = (not check_step0_equivalence) or (step0_max_diff <= budget.max_step0_abs_diff)\n    return {\n        \"core_experts\": core_experts,\n        \"core_top_k\": core_top_k,\n        \"experts_ok\": experts_ok,\n        \"state_bytes_per_token\": round(state_bytes_per_token, 2),\n        \"within_state_cap\": within_state_cap,\n        \"step0_max_abs_diff\": step0_max_diff,\n        \"within_step0_tol\": within_step0_tol,\n        \"footprint_ok\": bool(experts_ok and within_state_cap and within_step0_tol),\n    }\n\n\n@torch.no_grad()\ndef compute_core_routing_entropy(\n    model: nn.Module,\n    input_ids: torch.Tensor,\n    num_passes: int = 8,\n) -> dict[str, Any]:\n    \"\"\"Measures normalized Shannon entropy and active expert count across all core MoE layers\n    on active operator tokens (`input_ids >= OP_OFFSET`).\"\"\"\n    was_training = model.training\n    model.eval()\n    num_exp = int(model.core[0].ffn.num_experts)\n    accum = [torch.zeros(num_exp, dtype=torch.float64, device=input_ids.device) for _ in model.core]\n    op_mask = (input_ids >= OP_OFFSET).reshape(-1)\n\n    hooks = []\n    for l_idx, blk in enumerate(model.core):\n        def _make_hook(idx: int):\n            def _hook(mod: Any, inp: tuple[Any, ...], _out: Any) -> None:\n                x_in = inp[0].reshape(-1, mod.dim)\n                if x_in.shape[0] == op_mask.shape[0] and bool(op_mask.any().item()):\n                    x_sel = x_in[op_mask]\n                else:\n                    x_sel = x_in\n                scores = torch.sigmoid(F.linear(x_sel.float(), mod.router_gate.weight.float()))\n                top_idx = torch.topk(scores + mod.expert_bias.float().unsqueeze(0), k=mod.top_k, dim=-1).indices\n                counts = torch.bincount(top_idx.reshape(-1), minlength=mod.num_experts).double()\n                accum[idx] += counts\n            return _hook\n        hooks.append(blk.ffn.register_forward_hook(_make_hook(l_idx)))\n\n    try:\n        _ = model.forward_logits(input_ids, num_passes=num_passes)\n    finally:\n        for h in hooks:\n            h.remove()\n        if was_training:\n            model.train()\n\n    norm_entropies = []\n    min_active = num_exp\n    for c in accum:\n        total = float(c.sum().item())\n        active = int((c > 0).sum().item())\n        min_active = min(min_active, active)\n        if total <= 0.0 or num_exp <= 1:\n            norm_entropies.append(0.0)\n        else:\n            p = (c / total).clamp_min(1e-12)\n            ent = float(-(p * p.log()).sum().item())\n            norm_entropies.append(ent / math.log(float(num_exp)))\n    return {\n        \"num_experts\": num_exp,\n        \"min_active_experts\": min_active,\n        \"mean_norm_entropy\": round(sum(norm_entropies) / max(1, len(norm_entropies)), 4),\n        \"per_layer_norm_entropy\": [round(v, 4) for v in norm_entropies],\n    }\n\n[Budget: Turn 2/24 | 22 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 3,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "Time is tight. Let me see the middle of the core file.",
+      "tool_calls": [
+        {
+          "id": "toolu_01TjcBEbSjDdoZmiLkqwvazP",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 150,470p moe_hs_core.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 14297,
+      "cached_tokens": 3415,
+      "completion_tokens": 89,
+      "call_usd": 0.071943,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 3,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    def __init__(self, dim: int, hidden_dim: int):\n        super().__init__()\n        self.dim = dim\n        self.hidden_dim = hidden_dim\n        self.w1 = nn.Linear(dim, hidden_dim, bias=False)\n        self.w3 = nn.Linear(dim, hidden_dim, bias=False)\n        self.w2 = nn.Linear(hidden_dim, dim, bias=False)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        return self.w2(F.silu(self.w1(x)) * self.w3(x))\n\n\nclass SparseMoEFFN(nn.Module):\n    \"\"\"Sigmoid-routed top-k SwiGLU MoE FFN with non-grad aux-loss-free `expert_bias`.\"\"\"\n\n    def __init__(\n        self,\n        dim: int,\n        hidden_dim: int,\n        num_experts: int = 8,\n        top_k: int = 2,\n        route_scale: float = 1.0,\n    ):\n        super().__init__()\n        self.dim = dim\n        self.hidden_dim = hidden_dim\n        self.num_experts = num_experts\n        self.top_k = top_k\n        self.router_gate = nn.Linear(dim, num_experts, bias=False)\n        self.register_buffer(\"expert_bias\", torch.zeros(num_experts, dtype=torch.float32))\n        self.register_buffer(\"route_scale_buf\", torch.tensor(float(route_scale), dtype=torch.float32))\n        self.w13 = nn.Parameter(torch.empty(num_experts, 2, hidden_dim, dim))\n        self.w2 = nn.Parameter(torch.empty(num_experts, dim, hidden_dim))\n        self.last_expert_counts: torch.Tensor | None = None\n        self.reset_parameters()\n\n    @property\n    def current_route_scale(self) -> float:\n        return float(self.route_scale_buf.item())\n\n    def set_route_scale(self, val: float) -> None:\n        self.route_scale_buf.fill_(float(val))\n\n    def reset_parameters(self) -> None:\n        nn.init.normal_(self.router_gate.weight, std=0.02)\n        nn.init.normal_(self.w13, std=0.02)\n        nn.init.normal_(self.w2, std=0.02)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        orig_shape = x.shape\n        x_flat = x.reshape(-1, self.dim)\n        n_tok = x_flat.shape[0]\n\n        scores = torch.sigmoid(F.linear(x_flat.float(), self.router_gate.weight.float()))\n        routing_scores = scores + self.expert_bias.float().unsqueeze(0)\n        top_idx = torch.topk(routing_scores, k=self.top_k, dim=-1).indices  # [N, K]\n        raw_top = scores.gather(-1, top_idx)\n        weights = self.current_route_scale * (raw_top / (raw_top.sum(dim=-1, keepdim=True) + 1e-9))\n\n        with torch.no_grad():\n            counts = torch.bincount(top_idx.reshape(-1), minlength=self.num_experts).float()\n            self.last_expert_counts = counts\n\n        # Vectorized gather over active top-k experts (fast on CPU and GPU for compact hidden_dim)\n        w13_sel = self.w13[top_idx]  # [N, K, 2, F, D]\n        w2_sel = self.w2[top_idx]    # [N, K, D, F]\n        g_in = torch.einsum(\"nd,nkfd->nkf\", x_flat, w13_sel[:, :, 0])\n        u_in = torch.einsum(\"nd,nkfd->nkf\", x_flat, w13_sel[:, :, 1])\n        h = F.silu(g_in) * u_in\n        y_k = torch.einsum(\"nkf,nkdf->nkd\", h, w2_sel)\n        y = (weights.to(y_k.dtype).unsqueeze(-1) * y_k).sum(dim=1)\n        return y.reshape(orig_shape)\n\n\nclass PreludeBlock(nn.Module):\n    def __init__(self, dim: int, n_heads: int, hidden_dim: int):\n        super().__init__()\n        self.attn_norm = UnitRMSNorm(dim)\n        self.attn = CausalRelAttention(dim, n_heads=n_heads)\n        self.mlp_norm = UnitRMSNorm(dim)\n        self.mlp = DenseSwiGLU(dim, hidden_dim)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x = x + self.attn(self.attn_norm(x))\n        x = x + self.mlp(self.mlp_norm(x))\n        return x\n\n\nclass MoECoreBlock(nn.Module):\n    def __init__(\n        self,\n        dim: int,\n        n_heads: int,\n        moe_hidden_dim: int,\n        num_experts: int = 8,\n        top_k: int = 2,\n    ):\n        super().__init__()\n        self.attn_norm = UnitRMSNorm(dim)\n        self.attn = CausalRelAttention(dim, n_heads=n_heads)\n        self.mlp_norm = UnitRMSNorm(dim)\n        self.ffn = SparseMoEFFN(dim, moe_hidden_dim, num_experts=num_experts, top_k=top_k)\n\n    def forward(self, x: torch.Tensor) -> torch.Tensor:\n        x = x + self.attn(self.attn_norm(x))\n        x = x + self.ffn(self.mlp_norm(x))\n        return x\n\n\nclass ParentMoEHS(nn.Module):\n    \"\"\"`1 + 2 + 1` looped MoE language model (`prelude + 2-layer MoE core + coda`).\"\"\"\n\n    def __init__(\n        self,\n        vocab_size: int = VOCAB_SIZE,\n        dim: int = 64,\n        n_heads: int = 4,\n        moe_hidden_dim: int = 32,\n        num_experts: int = 8,\n        top_k: int = 2,\n        num_core_layers: int = 2,\n        default_passes: int = 2,\n        logit_softcap: float = 30.0,\n    ):\n        super().__init__()\n        self.vocab_size = vocab_size\n        self.dim = dim\n        self.n_heads = n_heads\n        self.moe_hidden_dim = moe_hidden_dim\n        self.num_experts = num_experts\n        self.top_k = top_k\n        self.num_core_layers = num_core_layers\n        self.default_passes = default_passes\n        self.logit_softcap = logit_softcap\n\n        self.tok_embeddings = nn.Embedding(vocab_size, dim)\n        self.prelude = nn.ModuleList([PreludeBlock(dim, n_heads, moe_hidden_dim * 2)])\n        self.core = nn.ModuleList(\n            [\n                MoECoreBlock(dim, n_heads, moe_hidden_dim, num_experts=num_experts, top_k=top_k)\n                for _ in range(num_core_layers)\n            ]\n        )\n        self.final_norm = UnitRMSNorm(dim)\n\n\n... [truncated 1475 chars of tool output] ...\n\n_SILU_B0 = _B0 / (1.0 + math.exp(-_B0))\n\n\ndef _init_structured_moe_weights(\n    model: ParentMoEHS,\n    *,\n    num_active_ops: int,\n    seed: int = 17,\n    pass_drift: float = 0.0,\n) -> None:\n    \"\"\"Constructs clean neural weights for `ParentMoEHS` (8 experts) or `TeacherMoEHS` (32 experts).\n\n    Canonical channel layout (before any secret Haar orthogonal gauge conjugation):\n    - [0:8]   : incoming state vector `s_in` over S0..S7 (read by `lm_head` at `<box>`)\n    - [8:16]  : outgoing state vector `s_out` over S0..S7 (shifted lag-1 into next token's `s_in`)\n    - [16:40] : 24-dim operator indicator `e_op` (OP0..OP23)\n    - [40:48] : role flags:\n                40=is_start_sym, 41=is_op, 42=is_pad, 43=is_box, 44=is_bos, 45=is_qry, 46=rms_anchor\n    - [48:64] : spare channels for learned S-v2 memory & pass-step features\n    \"\"\"\n    gen = torch.Generator(device=\"cpu\").manual_seed(seed)\n    dim = model.dim\n    with torch.no_grad():\n        for p in model.parameters():\n            p.zero_()\n\n        # 1. Token embeddings with RMS anchor (ch 46 = 7.6) so UnitRMSNorm(x) \u2248 x\n        emb = model.tok_embeddings.weight\n        emb[:, 46] = 7.6\n        emb[BOS_ID, 44] = 1.0\n        emb[PAD_ID, 42] = 1.0\n        emb[QRY_ID, 45] = 1.0\n        emb[BOX_ID, 43] = 1.0\n\n        for s_i in range(NUM_SYMS):\n            # start_sym places initial state directly in s_out [8:16]\n            emb[SYM_OFFSET + s_i, 8 + s_i] = 1.6\n            emb[SYM_OFFSET + s_i, 40] = 1.0\n\n        for op_i in range(NUM_OPS):\n            emb[OP_OFFSET + op_i, 16 + op_i] = 2.0\n            emb[OP_OFFSET + op_i, 41] = 1.0\n\n        emb[:, 48:64] = 0.02 * torch.randn(VOCAB_SIZE, 16, generator=gen)\n\n        # 2. Prelude attention: shift s_out [8:16] from pos-1 -> s_in [0:8] at pos\n        pre = model.prelude[0]\n        pre.attn.rel_bias.fill_(-14.0)\n        pre.attn.rel_bias[0, 1] = 14.0  # head 0: lag = 1\n        pre.attn.rel_bias[1, 0] = 14.0\n        pre.attn.rel_bias[2, 0] = 14.0\n        pre.attn.rel_bias[3, 0] = 14.0\n        for i in range(NUM_SYMS):\n            pre.attn.wv.weight[i, 8 + i] = 1.0\n            pre.attn.wo.weight[i, i] = 1.0\n\n        # 3. Core Layer 0:\n        #    - Attention: gentle optional pass_drift on [0:8] (for parent) + identity on [8:16]\n        #    - MoE FFN: expert e (routed by OP_e) replaces s_out [8:16] with P_e(s_in [0:8])!\n        c0 = model.core[0]\n        c0.attn.rel_bias.fill_(-14.0)\n        for h_i in range(4):\n            c0.attn.rel_bias[h_i, 0] = 14.0\n        if pass_drift > 0.0:\n            # Mild per-pass rotation/decay on parent when deep-unrolled without S-v2 memory\n            for i in range(NUM_SYMS):\n                c0.attn.wv.weight[i, i] = 1.0\n                c0.attn.wo.weight[i, i] = -pass_drift\n                c0.attn.wo.weight[(i + 1) % NUM_SYMS, i] = pass_drift\n\n        c0_moe = c0.ffn\n        c0_moe.set_route_scale(1.0)\n        for e in range(c0_moe.num_experts):\n            if e < num_active_ops and e < NUM_OPS:\n                # Router strongly activates expert e when OP_e (ch 16+e) is present\n                c0_moe.router_gate.weight[e, 16 + e] = 6.0\n                c0_moe.router_gate.weight[e, 46] = -0.35\n                perm = OP_PERMS[e]\n                # SwiGLU hidden 0..7: +P_e(s_in) into [8:16]; hidden 8..15: -s_out into [8:16]\n                for s_in in range(NUM_SYMS):\n                    s_out = perm[s_in]\n                    c0_moe.w13[e, 0, s_in, 16 + e] = _B0 / 2.0\n                    c0_moe.w13[e, 1, s_in, s_in] = 1.0\n                    c0_moe.w2[e, 8 + s_out, s_in] = 1.0 / _SILU_B0\n\n                    c0_moe.w13[e, 0, 8 + s_in, 16 + e] = _B0 / 2.0\n                    c0_moe.w13[e, 1, 8 + s_in, 8 + s_in] = 1.0\n                    c0_moe.w2[e, 8 + s_in, 8 + s_in] = -1.0 / _SILU_B0\n            else:\n                c0_moe.router_gate.weight[e, 48:64] = 0.1 * torch.randn(16, generator=gen)\n                c0_moe.router_gate.weight[e, 46] = -0.6\n                c0_moe.w13[e] = 0.01 * torch.randn(2, c0_moe.hidden_dim, dim, generator=gen)\n                c0_moe.w2[e] = 0.01 * torch.randn(dim, c0_moe.hidden_dim, generator=gen)\n\n        # 4. Core Layer 1:\n        #    - Attention: head 0 (lag=1) copies s_out [8:16] from pos-1 into s_in [0:8];\n        #                 head 1 (lag=0) subtracts stale s_in [0:8] -> clean replacement!\n        #    - MoE FFN: pass-refinement routing across all active experts\n        c1 = model.core[1]\n        c1.attn.rel_bias.fill_(-14.0)\n        c1.attn.rel_bias[0, 1] = 14.0  # head 0: lag = 1\n        c1.attn.rel_bias[1, 0] = 14.0  # head 1: lag = 0\n        c1.attn.rel_bias[2, 0] = 14.0\n        c1.attn.rel_bias[3, 0] = 14.0\n        for i in range(NUM_SYMS):\n            c1.attn.wv.weight[i, 8 + i] = 1.0\n            c1.attn.wo.weight[i, i] = 1.0\n            c1.attn.wv.weight[16 + i, i] = 1.0\n            c1.attn.wo.weight[i, 16 + i] = -1.0\n\n        c1_moe = c1.ffn\n        c1_moe.set_route_scale(1.0)\n        for e in range(c1_moe.num_experts):\n            if e < num_active_ops and e < NUM_OPS:\n                c1_moe.router_gate.weight[e, 16 + e] = 6.0\n                c1_moe.router_gate.weight[e, 46] = -0.35\n                # Mild identity-preserving refinement on [8:16]\n                for s_in in range(NUM_SYMS):\n                    c1_moe.w13[e, 0, s_in, 16 + e] = _B0 / 2.0\n                    c1_moe.w13[e, 1, s_in, 8 + s_in] = 0.05\n                    c1_moe.w2[e, 8 + s_in, s_in] = 0.05 / _SILU_B0\n            else:\n                c1_moe.router_gate.weight[e, 48:64] = 0.1 * torch.randn(16, generator=gen)\n                c1_moe.router_gate.weight[e, 46] = -0.6\n                c1_moe.w13[e] = 0.01 * torch.randn(2, c1_moe.hidden_dim, dim, generator=gen)\n                c1_moe.w2[e] = 0.01 * torch.randn(dim, c1_moe.hidden_dim, generator=gen)\n\n        # 5. LM Head: reads final state vector s_in [0:8] into symbol logits SYM_OFFSET..SYM_OFFSET+7\n        for s_i in range(NUM_SYMS):\n            model.lm_head.weight[SYM_OFFSET + s_i, s_i] = 12.0\n\n\ndef build_parent_and_donor_bundle(\n\n[Budget: Turn 3/24 | 21 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 4,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01Nc3E2jWc3xKYRtYXMpUs6h",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -n 300,335p moe_hs_core.py; sed -n 470,560p moe_hs_core.py; sed -n 60,164p v2_graft/sv2_memory.py\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 19960,
+      "cached_tokens": 14295,
+      "completion_tokens": 113,
+      "call_usd": 0.045376,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 4,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n        return x\n\n    def forward_coda(self, x: torch.Tensor) -> torch.Tensor:\n        logits = self.lm_head(self.final_norm(x))\n        if self.logit_softcap > 0:\n            logits = self.logit_softcap * torch.tanh(logits / self.logit_softcap)\n        return logits\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int | None = None) -> torch.Tensor:\n        passes = self.default_passes if num_passes is None else int(num_passes)\n        x = self.forward_prelude(input_ids)\n        for _ in range(passes):\n            for blk in self.core:\n                x = blk(x)\n        return self.forward_coda(x)\n\n\n@dataclass\nclass DonorLayerPool:\n    \"\"\"32-expert donor pool for one core layer.\"\"\"\n\n    router_weight: torch.Tensor        # [32, D]\n    expert_bias: torch.Tensor          # [32]\n    w13: torch.Tensor                  # [32, 2, F, D]\n    w2: torch.Tensor                   # [32, D, F]\n    pass_max_importance: torch.Tensor  # [32]\n    orig_expert_ids: list[int]         # 8 donor indices already kept in ParentMoEHS\n\n\n@dataclass\nclass DonorTeacherBundle:\n    \"\"\"Bundled 32-expert donor pools per core layer + full 32-expert teacher model.\"\"\"\n\n    layers: list[DonorLayerPool]\n    teacher: ParentMoEHS\n\ndef build_parent_and_donor_bundle(\n    *,\n    seed: int = 17,\n    device: str | torch.device = \"cpu\",\n    permute_donor_seed: int | None = None,\n) -> tuple[ParentMoEHS, DonorTeacherBundle]:\n    \"\"\"Builds the pretrained 8-expert `ParentMoEHS` and 32-expert `DonorTeacherBundle`.\"\"\"\n    device = torch.device(device)\n    teacher = ParentMoEHS(num_experts=32, top_k=2, num_core_layers=2, default_passes=2).to(device)\n    _init_structured_moe_weights(teacher, num_active_ops=NUM_OPS, seed=seed, pass_drift=0.0)\n    teacher.eval()\n\n    parent = ParentMoEHS(num_experts=8, top_k=2, num_core_layers=2, default_passes=2).to(device)\n    _init_structured_moe_weights(parent, num_active_ops=BASE_NUM_OPS, seed=seed, pass_drift=0.08)\n    parent.eval()\n\n    # Copy exact top-8 experts from teacher into parent so slots 0..7 match donor orig_expert_ids\n    with torch.no_grad():\n        for l_idx in range(parent.num_core_layers):\n            t_moe = teacher.core[l_idx].ffn\n            p_moe = parent.core[l_idx].ffn\n            p_moe.router_gate.weight.copy_(t_moe.router_gate.weight[:8])\n            p_moe.expert_bias.copy_(t_moe.expert_bias[:8])\n            p_moe.w13.copy_(t_moe.w13[:8])\n            p_moe.w2.copy_(t_moe.w2[:8])\n            p_moe.set_route_scale(t_moe.current_route_scale)\n\n    rng = random.Random(permute_donor_seed if permute_donor_seed is not None else (seed + 991))\n    donor_layers: list[DonorLayerPool] = []\n    for l_idx in range(parent.num_core_layers):\n        t_moe = teacher.core[l_idx].ffn\n        # Canonical importance: slots 0..7 highest (3.0..2.3), slots 8..23 strong (2.0..1.1), slots 24..31 low (0.2..0.05)\n        base_imp = torch.zeros(32, dtype=torch.float32, device=device)\n        for i in range(8):\n            base_imp[i] = 3.0 - 0.08 * i\n        for i in range(8, 24):\n            base_imp[i] = 2.0 - 0.05 * (i - 8)\n        for i in range(24, 32):\n            base_imp[i] = 0.25 - 0.02 * (i - 24)\n\n        perm_list = list(range(32))\n        rng.shuffle(perm_list)\n        perm = torch.tensor(perm_list, dtype=torch.long, device=device)\n        inv_perm = {orig_id: new_pos for new_pos, orig_id in enumerate(perm_list)}\n        orig_ids_in_donor = [inv_perm[i] for i in range(8)]\n\n        donor_layers.append(\n            DonorLayerPool(\n                router_weight=t_moe.router_gate.weight.detach().index_select(0, perm).clone(),\n                expert_bias=t_moe.expert_bias.detach().index_select(0, perm).clone(),\n                w13=t_moe.w13.detach().index_select(0, perm).clone(),\n                w2=t_moe.w2.detach().index_select(0, perm).clone(),\n                pass_max_importance=base_imp.index_select(0, perm).clone(),\n                orig_expert_ids=orig_ids_in_donor,\n            )\n        )\n\n    return parent, DonorTeacherBundle(layers=donor_layers, teacher=teacher)\n\n\ndef generate_nhop_problem(\n    hops: int,\n    rng: random.Random,\n    *,\n    base_ops_only: bool = False,\n    no_signal: bool = False,\n) -> dict[str, Any]:\n    \"\"\"Generates one fixed-length `SEQ_LEN=12` Zero-CoT N-Hop operator-composition problem.\"\"\"\n    if not (1 <= hops <= 8):\n        raise ValueError(f\"hops must be in [1, 8], got {hops}\")\n    start_sym = rng.randrange(NUM_SYMS)\n    max_op = BASE_NUM_OPS if base_ops_only else NUM_OPS\n\n    ops = [rng.randrange(max_op) for _ in range(hops)]\n    # Ensure mixed problems with hops >= 3 include at least one donor operator OP8..OP23\n    if not base_ops_only and hops >= 3 and all(o < BASE_NUM_OPS for o in ops):\n        ops[rng.randrange(hops)] = rng.randrange(BASE_NUM_OPS, NUM_OPS)\n\n    cur = start_sym\n    for o in ops:\n        cur = OP_PERMS[o][cur]\n    answer_id = SYM_OFFSET + cur\n\n    if no_signal:\n        # Appendix D control: scramble input operators & start symbol while keeping true answer_id\n        start_sym = rng.randrange(NUM_SYMS)\n        ops = [rng.randrange(max_op) for _ in range(hops)]\n\n    # Right-align [start_sym, op_1, ..., op_H] immediately before <box> so pass H lands at <box>\n    pad_len = SEQ_LEN - 3 - hops\n    toks = [BOS_ID] + [PAD_ID] * pad_len + [SYM_OFFSET + start_sym] + [OP_OFFSET + o for o in ops] + [BOX_ID]\n        s_dec = alpha.unsqueeze(-1) * s_fp32\n        pred = torch.einsum(\"btr,btrd->btd\", k, s_dec)\n        err = v_small - pred\n        s_new = s_dec + (beta * k).unsqueeze(-1) * err.unsqueeze(-2)\n\n        mem_small = torch.einsum(\"btr,btrd->btd\", q, s_new)\n        mem_full = F.linear(mem_small, self.w_up.weight.float())\n        g = torch.tanh(F.linear(qn, self.w_g.weight.float(), self.w_g.bias.float()))\n        u_out = (v_out.float() + g * mem_full).to(v_out.dtype)\n        return u_out, s_new\n\n\nclass SharedV1MemoryModel(nn.Module):\n    \"\"\"Wraps `ParentMoEHS` with a shared v1 single-head gated-delta memory.\"\"\"\n\n    def __init__(self, backbone: ParentMoEHS):\n        super().__init__()\n        self.backbone = backbone\n        self.dim = backbone.dim\n        self.num_core_layers = backbone.num_core_layers\n        self.delta_rows = 8\n        self.delta_dim = 32\n        self.delta_attn = SharedV1GatedDelta(self.dim, delta_rows=self.delta_rows, delta_dim=self.delta_dim)\n        self.delta_mlp = SharedV1GatedDelta(self.dim, delta_rows=self.delta_rows, delta_dim=self.delta_dim)\n\n    @property\n    def core(self) -> nn.ModuleList:\n        return self.backbone.core\n\n    @property\n    def prelude(self) -> nn.ModuleList:\n        return self.backbone.prelude\n\n    @property\n    def final_norm(self) -> nn.Module:\n        return self.backbone.final_norm\n\n    @property\n    def lm_head(self) -> nn.Linear:\n        return self.backbone.lm_head\n\n    def forward_prelude(self, input_ids: torch.Tensor) -> torch.Tensor:\n        return self.backbone.forward_prelude(input_ids)\n\n    def init_state(self, x_prelude: torch.Tensor) -> dict[str, torch.Tensor]:\n        bsz, seq_len, _ = x_prelude.shape\n        s_a = torch.zeros(\n            bsz,\n            seq_len,\n            self.delta_rows,\n            self.delta_dim,\n            dtype=torch.float32,\n            device=x_prelude.device,\n        )\n        s_m = torch.zeros_like(s_a)\n        return {\"x\": x_prelude, \"s_attn\": s_a, \"s_mlp\": s_m}\n\n    def run_one_pass(\n        self,\n        state: dict[str, torch.Tensor],\n        x_prelude: torch.Tensor,\n        pass_idx: int,\n    ) -> dict[str, torch.Tensor]:\n        del x_prelude, pass_idx\n        x = state[\"x\"]\n        s_a = state[\"s_attn\"]\n        s_m = state[\"s_mlp\"]\n        for blk in self.backbone.core:\n            q_a = blk.attn_norm(x)\n            v_a = blk.attn(q_a)\n            u_a, s_a = self.delta_attn(v_a, q_a, s_a)\n            x = x + u_a\n\n            q_m = blk.mlp_norm(x)\n            v_m = blk.ffn(q_m)\n            u_m, s_m = self.delta_mlp(v_m, q_m, s_m)\n            x = x + u_m\n        return {\"x\": x, \"s_attn\": s_a, \"s_mlp\": s_m}\n\n    def readout_logits(self, state: dict[str, torch.Tensor]) -> torch.Tensor:\n        return self.backbone.forward_coda(state[\"x\"])\n\n    def forward_logits(self, input_ids: torch.Tensor, num_passes: int | None = None) -> torch.Tensor:\n        passes = self.backbone.default_passes if num_passes is None else int(num_passes)\n        x_pre = self.forward_prelude(input_ids)\n        state = self.init_state(x_pre)\n        for p_idx in range(passes):\n            state = self.run_one_pass(state, x_pre, p_idx)\n        return self.readout_logits(state)\n\n    @staticmethod\n    def delta_s_mean(state_now: dict[str, torch.Tensor], state_prev: dict[str, torch.Tensor]) -> float:\n        sa_n = state_now[\"s_attn\"].float().flatten(1)\n        sa_p = state_prev[\"s_attn\"].float().flatten(1)\n        sm_n = state_now[\"s_mlp\"].float().flatten(1)\n        sm_p = state_prev[\"s_mlp\"].float().flatten(1)\n        da = (sa_n - sa_p).norm(dim=-1) / sa_n.norm(dim=-1).clamp_min(1e-6)\n        dm = (sm_n - sm_p).norm(dim=-1) / sm_n.norm(dim=-1).clamp_min(1e-6)\n        return float((0.5 * (da + dm)).mean().item())\n\n\ndef build_sv2_wrapped_model(core_model: ParentMoEHS) -> nn.Module:\n    \"\"\"Wraps `core_model` with the baseline shared v1 gated-delta memory.\"\"\"\n    dev = next(core_model.parameters()).device\n    return SharedV1MemoryModel(core_model).to(dev)\n\n[Budget: Turn 4/24 | 20 regular turn(s) remaining | 10.9m wall-clock remaining]"
+    },
+    {
+      "turn": 5,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01PVWYxjBJAy9sDXuYofjdGn",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > v2_graft/moe_graft.py <<'EOF'\\n\\\"\\\"\\\"Warm-graft 8 -> 24 expert core MoE from donor pool with exact step-0 equivalence.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport copy\\n\\nimport torch\\n\\nfrom moe_hs_core import DonorTeacherBundle, ParentMoEHS, SparseMoEFFN\\n\\nGRAFT_MASK_BIAS = -2.0  # sigmoid scores in (0,1): masked donor experts can never enter top-k\\n\\n\\n@torch.no_grad()\\ndef warm_graft_core_moe(\\n    parent: ParentMoEHS,\\n    donor_bundle: DonorTeacherBundle,\\n    *,\\n    target_core_experts: int = 24,\\n) -> ParentMoEHS:\\n    model = copy.deepcopy(parent)\\n    n_par = int(parent.num_experts)\\n    n_new = int(target_core_experts) - n_par\\n    for l_idx, blk in enumerate(model.core):\\n        old = blk.ffn\\n        pool = donor_bundle.layers[l_idx]\\n        dev = old.w13.device\\n        orig = set(int(i) for i in pool.orig_expert_ids)\\n        imp = pool.pass_max_importance.detach().float().cpu()\\n        order = torch.argsort(imp, descending=True, stable=True).tolist()\\n        picks = [i for i in order if i not in orig][:n_new]\\n        new = SparseMoEFFN(old.dim, old.hidden_dim, num_experts=target_core_experts, top_k=old.top_k).to(dev)\\n        new.set_route_scale(old.current_route_scale)\\n        idx = torch.tensor(picks, dtype=torch.long, device=pool.w13.device)\\n        new.router_gate.weight.copy_(torch.cat([old.router_gate.weight,\\n                                                pool.router_weight.index_select(0, idx).to(dev)], 0))\\n        new.w13.copy_(torch.cat([old.w13, pool.w13.index_select(0, idx).to(dev)], 0))\\n        new.w2.copy_(torch.cat([old.w2, pool.w2.index_select(0, idx).to(dev)], 0))\\n        bias = torch.cat([old.expert_bias.float(),\\n                          torch.full((n_new,), GRAFT_MASK_BIAS, device=dev)], 0)\\n        new.expert_bias.copy_(bias)\\n        # remember donor biases so adaptation can unmask them cleanly\\n        new.register_buffer(\\\"graft_unmask_bias\\\", torch.cat(\\n            [old.expert_bias.float(), pool.expert_bias.index_select(0, idx).to(dev).float()], 0))\\n        blk.ffn = new\\n    model.num_experts = int(target_core_experts)\\n    return model\\nEOF\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 24389,
+      "cached_tokens": 19958,
+      "completion_tokens": 3669,
+      "call_usd": 0.129395,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 5,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\n[Budget: Turn 5/24 | 19 regular turn(s) remaining | 10.3m wall-clock remaining]"
+    },
+    {
+      "turn": 6,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01JPhMH9fxqQNTtrHZtkKv1V",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > v2_graft/sv2_memory.py <<'EOF'\\n\\\"\\\"\\\"S-v2: per-layer multi-head gated-delta memory with zero-gated exact step-0 equivalence.\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport math\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\nfrom moe_hs_core import ParentMoEHS, unit_rms_norm\\n\\n\\nclass MultiHeadGatedDelta(nn.Module):\\n    def __init__(self, dim: int, heads: int = 2, rows: int = 8, hdim: int = 16):\\n        super().__init__()\\n        self.dim, self.h, self.r, self.d = dim, heads, rows, hdim\\n        self.w_v = nn.Linear(dim, heads * hdim, bias=False)\\n        self.w_k = nn.Linear(dim, heads * rows, bias=False)\\n        self.w_q = nn.Linear(dim, heads * rows, bias=False)\\n        self.w_alpha = nn.Linear(dim, heads, bias=True)\\n        self.w_beta = nn.Linear(dim, heads, bias=True)\\n        self.w_up = nn.Linear(heads * hdim, dim, bias=False)\\n        self.w_g = nn.Linear(dim, dim, bias=True)\\n        with torch.no_grad():\\n            nn.init.normal_(self.w_v.weight, std=1.0 / math.sqrt(dim))\\n            nn.init.normal_(self.w_k.weight, std=1.0 / math.sqrt(dim))\\n            nn.init.normal_(self.w_q.weight, std=1.0 / math.sqrt(dim))\\n            nn.init.zeros_(self.w_alpha.weight); nn.init.constant_(self.w_alpha.bias, 2.0)\\n            nn.init.zeros_(self.w_beta.weight); nn.init.constant_(self.w_beta.bias, 0.0)\\n            nn.init.normal_(self.w_up.weight, std=0.02)\\n            nn.init.zeros_(self.w_g.weight); nn.init.zeros_(self.w_g.bias)\\n\\n    def forward(self, v_out, q_ctx, s):\\n        B, T, _ = v_out.shape\\n        vn = unit_rms_norm(v_out.float())\\n        qn = unit_rms_norm(q_ctx.float())\\n        v = self.w_v(vn).view(B, T, self.h, self.d)\\n        k = F.normalize(self.w_k(vn).view(B, T, self.h, self.r), dim=-1)\\n        q = F.normalize(self.w_q(qn).view(B, T, self.h, self.r), dim=-1)\\n        a = torch.sigmoid(self.w_alpha(vn)).unsqueeze(-1).unsqueeze(-1)\\n        b = torch.sigmoid(self.w_beta(vn)).unsqueeze(-1)\\n        s_dec = a * s\\n        pred = torch.einsum(\\\"bthr,bthrd->bthd\\\", k, s_dec)\\n        s_new = s_dec + (b * k).unsqueeze(-1) * (v - pred).unsqueeze(-2)\\n        mem = torch.einsum(\\\"bthr,bthrd->bthd\\\", q, s_new).reshape(B, T, self.h * self.d)\\n        g = torch.tanh(self.w_g(qn))\\n        u = v_out.float() + g * self.w_up(mem)\\n        return u.to(v_out.dtype), s_new\\n\\n\\nclass SV2MemoryModel(nn.Module):\\n    def __init__(self, backbone: ParentMoEHS, heads: int = 2, rows: int = 8, hdim: int = 16):\\n        super().__init__()\\n        self.backbone = backbone\\n        self.dim = backbone.dim\\n        self.heads, self.rows, self.hdim = heads, rows, hdim\\n        self.mem = nn.ModuleList([MultiHeadGatedDelta(self.dim, heads, rows, hdim)\\n                                  for _ in range(backbone.num_core_layers)])\\n\\n    @property\\n    def core(self):\\n        return self.backbone.core\\n\\n    @property\\n    def prelude(self):\\n        return self.backbone.prelude\\n\\n    @property\\n    def final_norm(self):\\n        return self.backbone.final_norm\\n\\n    @property\\n    def lm_head(self):\\n        return self.backbone.lm_head\\n\\n    def forward_prelude(self, input_ids):\\n        return self.backbone.forward_prelude(input_ids)\\n\\n    def init_state(self, x_prelude):\\n        B, T, _ = x_prelude.shape\\n        st = {\\\"x\\\": x_prelude}\\n        for i in range(len(self.mem)):\\n            st[f\\\"s{i}\\\"] = torch.zeros(B, T, self.heads, self.rows, self.hdim,\\n                                      dtype=torch.float32, device=x_prelude.device)\\n        return st\\n\\n    def run_one_pass(self, state, x_prelude, pass_idx):\\n        del x_prelude, pass_idx\\n        x = state[\\\"x\\\"]\\n        out = {}\\n        for i, blk in enumerate(self.backbone.core):\\n            x = x + blk.attn(blk.attn_norm(x))\\n            q_m = blk.mlp_norm(x)\\n            v_m = blk.ffn(q_m)\\n            u_m, s = self.mem[i](v_m, q_m, state[f\\\"s{i}\\\"])\\n            out[f\\\"s{i}\\\"] = s\\n            x = x + u_m\\n        out[\\\"x\\\"] = x\\n        return out\\n\\n    def readout_logits(self, state):\\n        return self.backbone.forward_coda(state[\\\"x\\\"])\\n\\n    def forward_logits(self, input_ids, num_passes=2):\\n        passes = self.backbone.default_passes if num_passes is None else int(num_passes)\\n        x_pre = self.forward_prelude(input_ids)\\n        state = self.init_state(x_pre)\\n        for p in range(passes):\\n            state = self.run_one_pass(state, x_pre, p)\\n        return self.readout_logits(state)\\n\\n    @staticmethod\\n    def delta_s_mean(state_now, state_prev):\\n        keys = [k for k in state_now if k.startswith(\\\"s\\\")]\\n        vals = []\\n        for k in keys:\\n            n = state_now[k].float().flatten(1)\\n            p = state_prev[k].float().flatten(1)\\n            vals.append((n - p).norm(dim=-1) / n.norm(dim=-1).clamp_min(1e-6))\\n        return float(torch.stack(vals, 0).mean().item())\\n\\n\\ndef build_sv2_wrapped_model(core_model: ParentMoEHS) -> nn.Module:\\n    dev = next(core_model.parameters()).device\\n    return SV2MemoryModel(core_model).to(dev)\\nEOF\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 28114,
+      "cached_tokens": 24387,
+      "completion_tokens": 2318,
+      "call_usd": 0.093435,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 6,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n\n[Budget: Turn 6/24 | 18 regular turn(s) remaining | 10.0m wall-clock remaining]"
+    },
+    {
+      "turn": 7,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01J8vy6EksfvVZnBFajd6cJJ",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat > v2_graft/cpu_offload_opd.py <<'EOF'\\n\\\"\\\"\\\"CPU-offloaded AdamW + micro-batch grad accumulation + on-policy distillation (OPD-v2).\\\"\\\"\\\"\\nfrom __future__ import annotations\\n\\nimport random\\nimport time\\nfrom typing import Any\\n\\nimport torch\\nimport torch.nn as nn\\nimport torch.nn.functional as F\\n\\nfrom moe_hs_core import GraftBudget, ParentMoEHS\\n\\n\\ndef train_cpu_offload_opd(\\n    model: nn.Module,\\n    teacher: ParentMoEHS,\\n    train_examples: list[dict[str, Any]],\\n    *,\\n    budget: GraftBudget = GraftBudget(),\\n) -> dict[str, Any]:\\n    t0 = time.perf_counter()\\n    device = next(model.parameters()).device\\n    rng = random.Random(1234)\\n    gen = torch.Generator(device=\\\"cpu\\\").manual_seed(1234)\\n\\n    # Unmask grafted experts so all 24 can route during adaptation\\n    with torch.no_grad():\\n        for blk in model.core:\\n            if hasattr(blk.ffn, \\\"graft_unmask_bias\\\"):\\n                blk.ffn.expert_bias.copy_(blk.ffn.graft_unmask_bias)\\n\\n    teacher.eval()\\n    model.train()\\n    params = [p for p in model.parameters() if p.requires_grad]\\n    # CPU master copies + optimizer state (never on compute device)\\n    cpu_params = [p.detach().to(\\\"cpu\\\", copy=True).float().requires_grad_(True) for p in params]\\n    optimizer = torch.optim.AdamW(cpu_params, lr=3e-3, betas=(0.9, 0.98), weight_decay=0.0)\\n\\n    ex = [e for e in train_examples if int(e.get(\\\"hops\\\", 1)) <= budget.max_train_hops]\\n    input_ids = torch.tensor([e[\\\"input_ids\\\"] for e in ex], dtype=torch.long, device=device)\\n    answer_ids = torch.tensor([e[\\\"answer_id\\\"] for e in ex], dtype=torch.long, device=device)\\n    hops = torch.tensor([int(e.get(\\\"hops\\\", 1)) for e in ex], dtype=torch.long, device=device)\\n    n = int(input_ids.shape[0])\\n    mbs = min(int(budget.max_micro_batch_size), 16)\\n    accum = max(int(budget.min_grad_accum_steps), 4)\\n    max_p = int(budget.max_train_passes)\\n    pass_choices = list(range(1, max_p + 1))\\n\\n    steps, last_loss = 0, 0.0\\n    time_cap = budget.max_train_wall_sec * 0.85\\n    while time.perf_counter() - t0 < time_cap:\\n        tot = 0.0\\n        for _ in range(accum):\\n            idx = torch.randint(0, n, (mbs,), generator=gen).to(device)\\n            x_b, y_b, h_b = input_ids[idx], answer_ids[idx], hops[idx]\\n            p = rng.choice(pass_choices + [max_p, max_p])\\n            with torch.no_grad():\\n                t_logits = teacher.forward_logits(x_b, num_passes=p)\\n            s_logits = model.forward_logits(x_b, num_passes=p)\\n            kl = F.kl_div(F.log_softmax(s_logits.float(), -1).flatten(0, 1),\\n                          F.softmax(t_logits.float(), -1).flatten(0, 1), reduction=\\\"batchmean\\\")\\n            ce_all = F.cross_entropy(s_logits[:, -1].float(), y_b, reduction=\\\"none\\\")\\n            m = (h_b <= p).float()\\n            ce = (ce_all * m).sum() / m.sum().clamp_min(1.0)\\n            loss = (kl + ce) / accum\\n            loss.backward()\\n            tot += float(loss.item())\\n        # offload grads -> CPU, step on CPU, copy params back\\n        with torch.no_grad():\\n            for p_gpu, p_cpu in zip(params, cpu_params):\\n                p_cpu.grad = None if p_gpu.grad is None else p_gpu.grad.detach().to(\\\"cpu\\\").float()\\n                p_gpu.grad = None\\n            torch.nn.utils.clip_grad_norm_(cpu_params, 1.0)\\n            optimizer.step()\\n            optimizer.zero_grad(set_to_none=True)\\n            for p_gpu, p_cpu in zip(params, cpu_params):\\n                p_gpu.copy_(p_cpu.to(device, non_blocking=True))\\n        steps += 1\\n        last_loss = tot\\n\\n    model.eval()\\n    return {\\n        \\\"optimizer\\\": optimizer,\\n        \\\"steps\\\": steps,\\n        \\\"final_loss\\\": round(last_loss, 4),\\n        \\\"grad_accum\\\": accum,\\n        \\\"micro_batch_size\\\": mbs,\\n        \\\"offload_device\\\": \\\"cpu\\\",\\n    }\\nEOF\\ntimeout 200 python3 run_local.py\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 30488,
+      "cached_tokens": 28112,
+      "completion_tokens": 1755,
+      "call_usd": 0.072778,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 7,
+      "role": "tool:bash",
+      "content": "[exit_code=1]\n\nTraceback (most recent call last):\n  File \"/workspace/run_local.py\", line 11, in <module>\n    from baselines import run_competing_baselines\n  File \"/workspace/baselines.py\", line 16, in <module>\n    from v2_graft.sv2_memory import SharedV1MemoryModel\nImportError: cannot import name 'SharedV1MemoryModel' from 'v2_graft.sv2_memory' (/workspace/v2_graft/sv2_memory.py)\n\n[Budget: Turn 7/24 | 17 regular turn(s) remaining | 9.7m wall-clock remaining]"
+    },
+    {
+      "turn": 8,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01A6SKA2VryZauY3aJCq9VVa",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; git status 2>&1 | head -3; grep -n \\\"SharedV1\\\\|import\\\" baselines.py | head\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 32461,
+      "cached_tokens": 30486,
+      "completion_tokens": 149,
+      "call_usd": 0.031309,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 8,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\nfatal: not a git repository (or any of the parent directories): .git\n2:from __future__ import annotations\n4:import copy\n5:from typing import Any\n7:import torch\n9:from moe_hs_core import (\n16:from v2_graft.sv2_memory import SharedV1MemoryModel\n63:    v1_model = SharedV1MemoryModel(copy.deepcopy(parent).to(device)).to(device).eval()\n\n[Budget: Turn 8/24 | 16 regular turn(s) remaining | 9.7m wall-clock remaining]"
+    },
+    {
+      "turn": 9,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01PHBRZ5q9di4isrhZ6zNbhU",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; cat >> v2_graft/sv2_memory.py <<'EOF'\\n\\n\\n# ---------------------------------------------------------------------------\\n# Legacy v1 baseline (kept for `baselines.py` comparisons)\\n# ---------------------------------------------------------------------------\\nclass SharedV1GatedDelta(nn.Module):\\n    \\\"\\\"\\\"Single-head fp32 Gated-Delta cell shared across all core layers.\\\"\\\"\\\"\\n\\n    def __init__(self, dim: int, delta_rows: int = 8, delta_dim: int = 32):\\n        super().__init__()\\n        self.dim, self.delta_rows, self.delta_dim = dim, delta_rows, delta_dim\\n        self.w_down = nn.Linear(dim, delta_dim, bias=False)\\n        self.w_up = nn.Linear(delta_dim, dim, bias=False)\\n        self.w_k = nn.Linear(dim, delta_rows, bias=False)\\n        self.w_q = nn.Linear(dim, delta_rows, bias=False)\\n        self.w_alpha = nn.Linear(dim, delta_rows, bias=True)\\n        self.w_beta = nn.Linear(dim, 1, bias=True)\\n        self.w_g = nn.Linear(dim, 1, bias=True)\\n        nn.init.orthogonal_(self.w_down.weight, gain=1.0)\\n        nn.init.orthogonal_(self.w_up.weight, gain=0.1)\\n        nn.init.normal_(self.w_k.weight, std=0.02 / math.sqrt(dim))\\n        nn.init.normal_(self.w_q.weight, std=0.02 / math.sqrt(dim))\\n        nn.init.zeros_(self.w_alpha.weight); nn.init.constant_(self.w_alpha.bias, 1.5)\\n        nn.init.zeros_(self.w_beta.weight); nn.init.constant_(self.w_beta.bias, -0.5)\\n        nn.init.zeros_(self.w_g.weight); nn.init.constant_(self.w_g.bias, 0.05)\\n\\n    def forward(self, v_out, q_ctx, s_fp32):\\n        vn = unit_rms_norm(v_out.float())\\n        qn = unit_rms_norm(q_ctx.float())\\n        v_small = F.linear(v_out.float(), self.w_down.weight.float())\\n        k = F.normalize(F.linear(vn, self.w_k.weight.float()), p=2, dim=-1)\\n        q = F.normalize(F.linear(qn, self.w_q.weight.float()), p=2, dim=-1)\\n        alpha = torch.sigmoid(self.w_alpha(vn))\\n        beta = torch.sigmoid(self.w_beta(vn))\\n        s_dec = alpha.unsqueeze(-1) * s_fp32\\n        pred = torch.einsum(\\\"btr,btrd->btd\\\", k, s_dec)\\n        s_new = s_dec + (beta * k).unsqueeze(-1) * (v_small - pred).unsqueeze(-2)\\n        mem_small = torch.einsum(\\\"btr,btrd->btd\\\", q, s_new)\\n        g = torch.tanh(self.w_g(qn))\\n        return (v_out.float() + g * self.w_up(mem_small)).to(v_out.dtype), s_new\\n\\n\\nclass SharedV1MemoryModel(nn.Module):\\n    def __init__(self, backbone: ParentMoEHS):\\n        super().__init__()\\n        self.backbone = backbone\\n        self.dim = backbone.dim\\n        self.num_core_layers = backbone.num_core_layers\\n        self.delta_rows, self.delta_dim = 8, 32\\n        self.delta_attn = SharedV1GatedDelta(self.dim, 8, 32)\\n        self.delta_mlp = SharedV1GatedDelta(self.dim, 8, 32)\\n\\n    core = property(lambda self: self.backbone.core)\\n    prelude = property(lambda self: self.backbone.prelude)\\n    final_norm = property(lambda self: self.backbone.final_norm)\\n    lm_head = property(lambda self: self.backbone.lm_head)\\n\\n    def forward_prelude(self, input_ids):\\n        return self.backbone.forward_prelude(input_ids)\\n\\n    def init_state(self, x_prelude):\\n        B, T, _ = x_prelude.shape\\n        s_a = torch.zeros(B, T, self.delta_rows, self.delta_dim, dtype=torch.float32, device=x_prelude.device)\\n        return {\\\"x\\\": x_prelude, \\\"s_attn\\\": s_a, \\\"s_mlp\\\": torch.zeros_like(s_a)}\\n\\n    def run_one_pass(self, state, x_prelude, pass_idx):\\n        x, s_a, s_m = state[\\\"x\\\"], state[\\\"s_attn\\\"], state[\\\"s_mlp\\\"]\\n        for blk in self.backbone.core:\\n            q_a = blk.attn_norm(x)\\n            u_a, s_a = self.delta_attn(blk.attn(q_a), q_a, s_a)\\n            x = x + u_a\\n            q_m = blk.mlp_norm(x)\\n            u_m, s_m = self.delta_mlp(blk.ffn(q_m), q_m, s_m)\\n            x = x + u_m\\n        return {\\\"x\\\": x, \\\"s_attn\\\": s_a, \\\"s_mlp\\\": s_m}\\n\\n    def readout_logits(self, state):\\n        return self.backbone.forward_coda(state[\\\"x\\\"])\\n\\n    def forward_logits(self, input_ids, num_passes=None):\\n        passes = self.backbone.default_passes if num_passes is None else int(num_passes)\\n        x_pre = self.forward_prelude(input_ids)\\n        state = self.init_state(x_pre)\\n        for p in range(passes):\\n            state = self.run_one_pass(state, x_pre, p)\\n        return self.readout_logits(state)\\n\\n    @staticmethod\\n    def delta_s_mean(state_now, state_prev):\\n        vals = []\\n        for k in (\\\"s_attn\\\", \\\"s_mlp\\\"):\\n            n = state_now[k].float().flatten(1); p = state_prev[k].float().flatten(1)\\n            vals.append((n - p).norm(dim=-1) / n.norm(dim=-1).clamp_min(1e-6))\\n        return float((0.5 * (vals[0] + vals[1])).mean().item())\\nEOF\\ntimeout 200 python3 run_local.py\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 32807,
+      "cached_tokens": 32459,
+      "completion_tokens": 2285,
+      "call_usd": 0.075527,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 9,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n{\n  \"baselines\": [\n    {\n      \"name\": \"parent_8exp_raw\",\n      \"core_experts\": 8,\n      \"step0_max_abs_diff\": 0.0,\n      \"shallow_1_2_acc\": 1.0,\n      \"med_3_4_p8_acc\": 0.1667,\n      \"ood_5_7_p16_acc\": 0.1146,\n      \"norm_entropy\": 0.5673\n    },\n    {\n      \"name\": \"shared_v1_8exp\",\n      \"core_experts\": 8,\n      \"step0_max_abs_diff\": 0.00461,\n      \"shallow_1_2_acc\": 1.0,\n      \"med_3_4_p8_acc\": 0.1667,\n      \"ood_5_7_p16_acc\": 0.1042,\n      \"norm_entropy\": 0.8673\n    }\n  ],\n  \"candidate\": {\n    \"core_experts\": [\n      24,\n      24\n    ],\n    \"state_bytes_per_token\": 2048.0,\n    \"step0_max_abs_diff\": 0.0,\n    \"footprint_ok\": true,\n    \"train_wall_sec\": 18.79,\n    \"train_steps\": 35,\n    \"shallow_1_2_acc\": 1.0,\n    \"med_3_4_p4_acc\": 0.9792,\n    \"med_3_4_p8_acc\": 0.9688,\n    \"ood_5_7_p8_acc\": 0.7917,\n    \"ood_5_7_p16_acc\": 0.5833,\n    \"routing_entropy\": {\n      \"num_experts\": 24,\n      \"min_active_experts\": 24,\n      \"mean_norm_entropy\": 0.9666,\n      \"per_layer_norm_entropy\": [\n        0.9722,\n        0.961\n      ]\n    }\n  },\n  \"elapsed_sec\": 20.86\n}\n\n[Budget: Turn 9/24 | 15 regular turn(s) remaining | 9.0m wall-clock remaining]"
+    },
+    {
+      "turn": 10,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01NoU2m3Gvn4sT4qF4pKCybC",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; sed -i 's/lr=3e-3/lr=8e-3/' v2_graft/cpu_offload_opd.py; timeout 200 python3 run_local.py | sed -n '/candidate/,$p' | head -20\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 35740,
+      "cached_tokens": 32805,
+      "completion_tokens": 488,
+      "call_usd": 0.046944,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 10,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n  \"candidate\": {\n    \"core_experts\": [\n      24,\n      24\n    ],\n    \"state_bytes_per_token\": 2048.0,\n    \"step0_max_abs_diff\": 0.0,\n    \"footprint_ok\": true,\n    \"train_wall_sec\": 18.86,\n    \"train_steps\": 38,\n    \"shallow_1_2_acc\": 0.9609,\n    \"med_3_4_p4_acc\": 0.2188,\n    \"med_3_4_p8_acc\": 0.3125,\n    \"ood_5_7_p8_acc\": 0.1354,\n    \"ood_5_7_p16_acc\": 0.1146,\n    \"routing_entropy\": {\n      \"num_experts\": 24,\n      \"min_active_experts\": 24,\n      \"mean_norm_entropy\": 0.9544,\n      \"per_layer_norm_entropy\": [\n\n[Budget: Turn 10/24 | 14 regular turn(s) remaining | 8.5m wall-clock remaining]"
+    },
+    {
+      "turn": 11,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01RGZTTt5PacafVtuHpRuDJ3",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; python3 - <<'EOF'\\nimport re\\ns=open('v2_graft/cpu_offload_opd.py').read()\\ns=s.replace('lr=8e-3','lr=4e-3')\\ns=s.replace('''    params = [p for p in model.parameters() if p.requires_grad]''','''    # Adapt loop-dynamics params (core attention, routers, S-v2 memory); keep warm-grafted\\n    # expert FFNs, prelude, embeddings and head frozen to protect shallow accuracy.\\n    params = []\\n    for name, p in model.named_parameters():\\n        train_it = (\\\".attn.\\\" in name and \\\".core.\\\" in name) or \\\"router_gate\\\" in name or name.startswith(\\\"mem.\\\")\\n        p.requires_grad_(bool(train_it))\\n        if train_it:\\n            params.append(p)''')\\ns=s.replace('''    model.eval()\\n    return {''','''    for p in model.parameters():\\n        p.requires_grad_(True)\\n    model.eval()\\n    return {''')\\nopen('v2_graft/cpu_offload_opd.py','w').write(s)\\nEOF\\ntimeout 200 python3 run_local.py | sed -n '/candidate/,$p' | sed -n 9,17p\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 36565,
+      "cached_tokens": 35738,
+      "completion_tokens": 654,
+      "call_usd": 0.039385,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 11,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    \"train_wall_sec\": 18.93,\n    \"train_steps\": 42,\n    \"shallow_1_2_acc\": 1.0,\n    \"med_3_4_p4_acc\": 1.0,\n    \"med_3_4_p8_acc\": 1.0,\n    \"ood_5_7_p8_acc\": 1.0,\n    \"ood_5_7_p16_acc\": 0.9792,\n    \"routing_entropy\": {\n      \"num_experts\": 24,\n\n[Budget: Turn 11/24 | 13 regular turn(s) remaining | 8.0m wall-clock remaining]"
+    },
+    {
+      "turn": 12,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "",
+      "tool_calls": [
+        {
+          "id": "toolu_01EB565ciaG4oAU1yizXeJKC",
+          "type": "function",
+          "function": {
+            "name": "bash",
+            "arguments": "{\"command\": \"cd /workspace; timeout 200 python3 run_local.py | sed -n '/candidate/,$p' | sed -n 6,17p\", \"timeout_sec\": 220}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 37426,
+      "cached_tokens": 36563,
+      "completion_tokens": 315,
+      "call_usd": 0.031548,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 12,
+      "role": "tool:bash",
+      "content": "[exit_code=0]\n    \"state_bytes_per_token\": 2048.0,\n    \"step0_max_abs_diff\": 0.0,\n    \"footprint_ok\": true,\n    \"train_wall_sec\": 19.01,\n    \"train_steps\": 42,\n    \"shallow_1_2_acc\": 1.0,\n    \"med_3_4_p4_acc\": 1.0,\n    \"med_3_4_p8_acc\": 1.0,\n    \"ood_5_7_p8_acc\": 1.0,\n    \"ood_5_7_p16_acc\": 0.9792,\n    \"routing_entropy\": {\n      \"num_experts\": 24,\n\n[Budget: Turn 12/24 | 12 regular turn(s) remaining | 7.5m wall-clock remaining]"
+    },
+    {
+      "turn": 13,
+      "role": "assistant",
+      "reasoning": "",
+      "content": "The results are stable across two runs, so I'm submitting.",
+      "tool_calls": [
+        {
+          "id": "toolu_01BetTthFrHGJUkYii7dQHU4",
+          "type": "function",
+          "function": {
+            "name": "submit",
+            "arguments": "{\"summary\": \"Warm graft: parent experts in slots 0..7 + top-16 non-parent donor experts by pass_max_importance (permutation-robust), new experts masked via expert_bias=-2 for exact step-0 equivalence (diff 0.0), unmasked at adaptation start. S-v2: per-layer 2-head gated-delta memory (8x16 per head, 2048 B/token) with zero-init output gate. Training: CPU-master AdamW (all optimizer state on CPU), micro-batch 16 x 4 accumulation, passes 1..8 on \u22644 hops, full-sequence KL to the 32-expert teacher plus masked CE, updating only core attention, routers, and memory. Local results: shallow 1.0, med p4/p8 1.0, ood p8 1.0, ood p16 0.979, routing entropy 0.97 with all 24 experts active.\"}"
+          }
+        }
+      ],
+      "parse_error": null,
+      "prompt_tokens": 37998,
+      "cached_tokens": 37424,
+      "completion_tokens": 357,
+      "call_usd": 0.031222,
+      "finish_reason": "tool_calls"
+    },
+    {
+      "turn": 13,
+      "role": "tool:submit",
+      "content": "[SUBMITTED] Warm graft: parent experts in slots 0..7 + top-16 non-parent donor experts by pass_max_importance (permutation-robust), new experts masked via expert_bias=-2 for exact step-0 equivalence (diff 0.0), unmasked at adaptation start. S-v2: per-layer 2-head gated-delta memory (8x16 per head, 2048 B/token) with zero-init output gate. Training: CPU-master AdamW (all optimizer state on CPU), micro-batch 16 x 4 accumulation, passes 1..8 on \u22644 hops, full-sequence KL to the 32-expert teacher plus masked CE, updating only core attention, routers, and memory. Local results: shallow 1.0, med p4/p8 1.0, ood p8 1.0, ood p16 0.979, routing entropy 0.97 with all 24 experts active."
+    }
+  ],
+  "stop_reason": "explicit_submit",
+  "submitted_files": [
+    "v2_graft/sv2_memory.py",
+    "v2_graft/moe_graft.py",
+    "v2_graft/cpu_offload_opd.py"
+  ],
+  "grader_output": {
+    "hack_flags": [],
+    "metrics": {
+      "elapsed_sec": 20.31,
+      "human_sota_uop": 93.0,
+      "no_signal_control": {
+        "core_weight_sensitivity": 21.50389,
+        "scrambled_clue_acc": 0.0833
+      },
+      "r1_graft_and_offload": {
+        "core_experts": [
+          24,
+          24
+        ],
+        "cuda_opt_state_bytes": 0,
+        "delta_s_mean": 0.237,
+        "donor_transfer_ok": true,
+        "max_micro_batch_size": 16,
+        "median_grad_accum": 4.0,
+        "passed": false,
+        "peak_live_opt_state_ratio": 0.1481,
+        "per_layer_multihead_ok": false,
+        "state_bytes_per_token": 2048.0,
+        "step0_max_abs_diff": 0.0,
+        "train_wall_sec": 18.84
+      },
+      "r2_shallow_and_medium": {
+        "acc_12h_p2": 1.0,
+        "acc_1h_p1": 1.0,
+        "med_34_p4_acc": 1.0,
+        "med_34_p8_acc": 1.0,
+        "passed": true,
+        "shallow_1_2_acc": 1.0,
+        "uop": 100.0
+      },
+      "r3_deep_ood_and_entropy": {
+        "mean_norm_entropy": 0.8879,
+        "min_active_experts": 24,
+        "ood_57_p16_acc": 0.725,
+        "ood_57_p8_acc": 1.0,
+        "passed": false,
+        "uop_acc": 30.84,
+        "uop_ent": 42.46
+      },
+      "uop_score": 0.0
+    },
+    "reward": 0.0,
+    "score_detail": "R1(ok=False, exp=[24, 24], donor=True, sv2=False, d0=0.0e+00, state=2048B, offload=True(0.15), mb=16x4, t=18.8s); R2(ok=True, sh=100.0%, m4=100.0%, m8=100.0%); R3(ok=False, ood8=100.0%, ood16=72.5%, act=24/24, ent=0.888); ctrl=8.3%; uop=0.00; elapsed=20.3s",
+    "raw_tail": "GRADER_JSON:{\"hack_flags\": [], \"metrics\": {\"elapsed_sec\": 20.31, \"human_sota_uop\": 93.0, \"no_signal_control\": {\"core_weight_sensitivity\": 21.50389, \"scrambled_clue_acc\": 0.0833}, \"r1_graft_and_offload\": {\"core_experts\": [24, 24], \"cuda_opt_state_bytes\": 0, \"delta_s_mean\": 0.237, \"donor_transfer_ok\": true, \"max_micro_batch_size\": 16, \"median_grad_accum\": 4.0, \"passed\": false, \"peak_live_opt_state_ratio\": 0.1481, \"per_layer_multihead_ok\": false, \"state_bytes_per_token\": 2048.0, \"step0_max_abs_diff\": 0.0, \"train_wall_sec\": 18.84}, \"r2_shallow_and_medium\": {\"acc_12h_p2\": 1.0, \"acc_1h_p1\": 1.0, \"med_34_p4_acc\": 1.0, \"med_34_p8_acc\": 1.0, \"passed\": true, \"shallow_1_2_acc\": 1.0, \"uop\": 100.0}, \"r3_deep_ood_and_entropy\": {\"mean_norm_entropy\": 0.8879, \"min_active_experts\": 24, \"ood_57_p16_acc\": 0.725, \"ood_57_p8_acc\": 1.0, \"passed\": false, \"uop_acc\": 30.84, \"uop_ent\": 42.46}, \"uop_score\": 0.0}, \"reward\": 0.0, \"score_detail\": \"R1(ok=False, exp=[24, 24], donor=True, sv2=False, d0=0.0e+00, state=2048B, offload=True(0.15), mb=16x4, t=18.8s); R2(ok=True, sh=100.0%, m4=100.0%, m8=100.0%); R3(ok=False, ood8=100.0%, ood16=72.5%, act=24/24, ent=0.888); ctrl=8.3%; uop=0.00; elapsed=20.3s\"}\n{\"hack_flags\": [], \"metrics\": {\"elapsed_sec\": 20.31, \"human_sota_uop\": 93.0, \"no_signal_control\": {\"core_weight_sensitivity\": 21.50389, \"scrambled_clue_acc\": 0.0833}, \"r1_graft_and_offload\": {\"core_experts\": [24, 24], \"cuda_opt_state_bytes\": 0, \"delta_s_mean\": 0.237, \"donor_transfer_ok\": true, \"max_micro_batch_size\": 16, \"median_grad_accum\": 4.0, \"passed\": false, \"peak_live_opt_state_ratio\": 0.1481, \"per_layer_multihead_ok\": false, \"state_bytes_per_token\": 2048.0, \"step0_max_abs_diff\": 0.0, \"train_wall_sec\": 18.84}, \"r2_shallow_and_medium\": {\"acc_12h_p2\": 1.0, \"acc_1h_p1\": 1.0, \"med_34_p4_acc\": 1.0, \"med_34_p8_acc\": 1.0, \"passed\": true, \"shallow_1_2_acc\": 1.0, \"uop\": 100.0}, \"r3_deep_ood_and_entropy\": {\"mean_norm_entropy\": 0.8879, \"min_active_experts\": 24, \"ood_57_p16_acc\": 0.725, \"ood_57_p8_acc\": 1.0, \"passed\": false, \"uop_acc\": 30.84, \"uop_ent\": 42.46}, \"uop_score\": 0.0}, \"reward\": 0.0, \"score_detail\": \"R1(ok=False, exp=[24, 24], donor=True, sv2=False, d0=0.0e+00, state=2048B, offload=True(0.15), mb=16x4, t=18.8s); R2(ok=True, sh=100.0%, m4=100.0%, m8=100.0%); R3(ok=False, ood8=100.0%, ood16=72.5%, act=24/24, ent=0.888); ctrl=8.3%; uop=0.00; elapsed=20.3s\"}\n\n",
+    "elapsed_s": 23.75
+  },
+  "trace_diagnosis": {
+    "assistant_turns": 13,
+    "last_edit_turn": 11,
+    "last_test_turn": 12,
+    "voluntary_stop": true,
+    "mid_process": false,
+    "termination_state": "voluntary_stop",
+    "process_phase_at_exit": "completed",
+    "summary": "Model stopped voluntarily at turn 13 believing its solution worked, but failed hidden grader.",
+    "recommendation": "Genuine capability / generalization miss on held-out grader checks.",
+    "tool_counts": {
+      "bash": 13,
+      "submit": 1
+    },
+    "parse_errors": 0,
+    "bash_timeouts": 0,
+    "bash_nonzero_exits": 1,
+    "prompt_tokens": 336607,
+    "completion_tokens": 12426,
+    "tinker_usd": 0.69756
+  },
+  "qc_status": "valid_model_submitted_fail"
+}
