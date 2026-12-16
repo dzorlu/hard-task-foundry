@@ -1,0 +1,57 @@
+{
+  "total_calibrated_htf_tasks": 34,
+  "train_htf_28": [
+    "ablation-matrix-planner-v0",
+    "acl-samedomain-forgetting-v1",
+    "autorl-counterfactual-sup-v0",
+    "baby-inkling-surgery-distill-v0",
+    "cl-hybrid-poison-gate-v0",
+    "cl-symbolic-world-drift-v0",
+    "compressed-pbvf-v0",
+    "ddp-chunked-qexit-resume-v0",
+    "deltattt-triton-bwd-v1",
+    "fastweight-overload-sync-v1",
+    "fsdp-offload-shard-sync-v0",
+    "glimmer-self-edit-loop-v0",
+    "inkling-hs-settled-cache-v0",
+    "inkling2-packed-ops-v0",
+    "inkling2-varloop-delta-v0",
+    "looped-halting-pareto-v0",
+    "looped-hc-arch-v0",
+    "mdlarc-hs-mtp-cache-v0",
+    "miniarc-d4-mdl-squeeze-v0",
+    "packed-gpu-scheduler-v0",
+    "patronus-stateful-verifier-v0",
+    "routed-moe-lora-bwd-v1",
+    "score-centering-tim-v0",
+    "srwm-cuda-grad-v0",
+    "swarm-discovery-credit-v0",
+    "tito-multiturn-align-v0",
+    "triton-ssa-deltanet-v0",
+    "verl-async-agent-loop-v0"
+  ],
+  "held_out_htf_6": [
+    "baby-inkling-nocot-deep-hs-v0",
+    "moe-warmgraft-sv2-opd-v0",
+    "cl-online-feedback-plasticity-v0",
+    "weight-edit-midlayer-ttt-v1",
+    "scaling-laws-discovery-v0",
+    "inkling2-cp-tp-fsdp2-v1"
+  ],
+  "online_rl_train_8": [
+    "ablation-matrix-planner-v0",
+    "cl-hybrid-poison-gate-v0",
+    "ddp-chunked-qexit-resume-v0",
+    "packed-gpu-scheduler-v0",
+    "swarm-discovery-credit-v0",
+    "inkling-hs-settled-cache-v0",
+    "miniarc-d4-mdl-squeeze-v0",
+    "verl-async-agent-loop-v0"
+  ],
+  "counts": {
+    "family_a_real_winning_trajectories": 26,
+    "family_b_oracle_research_loops": 28,
+    "family_c_htf_method_comparisons": 112,
+    "total_sft_examples": 166
+  }
+}

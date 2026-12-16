@@ -32,6 +32,12 @@ state/foundry_config.json
 state/quarantined_trajectories/
 state/cache/
 state/*.tmp
+state/external_rsi_benchmarks/
+state/training_data/*.jsonl
+state/rsi_campaign/eval_full_*.json
+state/rsi_campaign/eval_summary_*.json
+state/rsi_campaign/eval_alchemy_*.json
+state/rsi_campaign/fanml_alchemy/
 
 # Python / OS artifacts
 __pycache__/

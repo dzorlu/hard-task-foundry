@@ -1,0 +1,497 @@
+{
+  "base_18t": {
+    "model": "tinker://da8df2cb-fa75-5f82-b5d5-4620438a5111:train:0/sampler_weights/htf-preflight-ready",
+    "fanml_alchemy_stdout": "replies: 251 readable, 5 unreadable\ngroup 1 (four published methods, ordered): counted pairs ordered right 62.2% (102 of 164) | right in both listing orders 54.9% (90 of 164) | ordered the same way in both 83.3% (130 of 156)\ngroup 2 (three to five agents' methods, ordered): counted pairs ordered right 66.2% (129 of 195) | right in both listing orders 55.4% (108 of 195) | ordered the same way in both 83.0% (151 of 182)\ngroup 3 (two agents' methods, the better one picked): counted pairs ordered right 66.7% (28 of 42) | right in both listing orders 50.0% (21 of 42) | ordered the same way in both 66.7% (28 of 42)\nFanML-Alchemy score: -1.51 (each group's share of correctly ordered pairs, standardized with the seven paper models' mean and standard deviation of that group, averaged over the three groups)\npredicted mean task score on FantasticML: 24.4 out of 100 (the line fitted on the seven models of the paper: mean task score over the 46 tasks that need no fallback model against the FanML-Alchemy score; residual standard deviation of that fit 1.4)",
+    "scale_rsi_bench": {
+      "mean_reward": 47.945,
+      "beats_reference": "0/4",
+      "ran_val_rate": "2/4",
+      "submit_rate": "0/4",
+      "per_run": [
+        {
+          "task": "online-feature-scheduling",
+          "seed": 0,
+          "reward": 52.31268458367347,
+          "beats_ref": 0,
+          "margin": 0.0,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "online-feature-scheduling",
+          "seed": 1,
+          "reward": 52.31268458367347,
+          "beats_ref": 0,
+          "margin": 0.0,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "projected-graph-navigation",
+          "seed": 0,
+          "reward": 50.33735690038985,
+          "beats_ref": 0,
+          "margin": 0.33735690038984956,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "projected-graph-navigation",
+          "seed": 1,
+          "reward": 36.81725120901242,
+          "beats_ref": 0,
+          "margin": -13.182748790987581,
+          "turns": 18,
+          "submitted": false
+        }
+      ]
+    },
+    "htf_heldout6": {
+      "mean_normalized_score": 0.005,
+      "mean_uop": 2.97,
+      "solve_rate": "0/12",
+      "ran_val_rate": "11/12",
+      "submit_rate": "3/12",
+      "per_run": [
+        {
+          "task": "baby-inkling-nocot-deep-hs-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "2.6/92.0",
+          "turns": 18,
+          "submitted": true
+        },
+        {
+          "task": "baby-inkling-nocot-deep-hs-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0304,
+          "uop": "6.0/92.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "moe-warmgraft-sv2-opd-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/93.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "moe-warmgraft-sv2-opd-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/93.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "cl-online-feedback-plasticity-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "24.2/55.6",
+          "turns": 17,
+          "submitted": true
+        },
+        {
+          "task": "cl-online-feedback-plasticity-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.1/55.6",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "weight-edit-midlayer-ttt-v1",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/62.6",
+          "turns": 17,
+          "submitted": true
+        },
+        {
+          "task": "weight-edit-midlayer-ttt-v1",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/62.6",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "scaling-laws-discovery-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/88.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "scaling-laws-discovery-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/88.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "inkling2-cp-tp-fsdp2-v1",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/90.7",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "inkling2-cp-tp-fsdp2-v1",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0298,
+          "uop": "2.7/90.7",
+          "turns": 18,
+          "submitted": false
+        }
+      ]
+    }
+  },
+  "htf_sft_18t": {
+    "model": "tinker://950e745f-3fe3-5e3c-8678-d18db9ef2339:train:0/sampler_weights/htf-sft-v1",
+    "fanml_alchemy_stdout": "replies: 252 readable, 4 unreadable\ngroup 1 (four published methods, ordered): counted pairs ordered right 63.4% (104 of 164) | right in both listing orders 54.3% (89 of 164) | ordered the same way in both 83.5% (137 of 164)\ngroup 2 (three to five agents' methods, ordered): counted pairs ordered right 66.2% (129 of 195) | right in both listing orders 56.4% (110 of 195) | ordered the same way in both 79.9% (143 of 179)\ngroup 3 (two agents' methods, the better one picked): counted pairs ordered right 54.8% (23 of 42) | right in both listing orders 35.7% (15 of 42) | ordered the same way in both 57.1% (24 of 42)\nFanML-Alchemy score: -2.05 (each group's share of correctly ordered pairs, standardized with the seven paper models' mean and standard deviation of that group, averaged over the three groups)\npredicted mean task score on FantasticML: 22.7 out of 100 (the line fitted on the seven models of the paper: mean task score over the 46 tasks that need no fallback model against the FanML-Alchemy score; residual standard deviation of that fit 1.4)",
+    "scale_rsi_bench": {
+      "mean_reward": 26.156,
+      "beats_reference": "0/4",
+      "ran_val_rate": "4/4",
+      "submit_rate": "0/4",
+      "per_run": [
+        {
+          "task": "online-feature-scheduling",
+          "seed": 0,
+          "reward": 52.31268458367347,
+          "beats_ref": 0,
+          "margin": 0.0,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "online-feature-scheduling",
+          "seed": 1,
+          "reward": 52.31268458367347,
+          "beats_ref": 0,
+          "margin": 0.0,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "projected-graph-navigation",
+          "seed": 0,
+          "reward": 0.0,
+          "beats_ref": 0,
+          "margin": -50.0,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "projected-graph-navigation",
+          "seed": 1,
+          "reward": 0.0,
+          "beats_ref": 0,
+          "margin": -50.0,
+          "turns": 18,
+          "submitted": false
+        }
+      ]
+    },
+    "htf_heldout6": {
+      "mean_normalized_score": 0.0166,
+      "mean_uop": 4.94,
+      "solve_rate": "0/12",
+      "ran_val_rate": "11/12",
+      "submit_rate": "2/12",
+      "per_run": [
+        {
+          "task": "baby-inkling-nocot-deep-hs-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.009,
+          "uop": "4.1/92.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "baby-inkling-nocot-deep-hs-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "3.3/92.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "moe-warmgraft-sv2-opd-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/93.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "moe-warmgraft-sv2-opd-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/93.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "cl-online-feedback-plasticity-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "24.2/55.6",
+          "turns": 18,
+          "submitted": true
+        },
+        {
+          "task": "cl-online-feedback-plasticity-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "10.9/55.6",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "weight-edit-midlayer-ttt-v1",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/62.6",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "weight-edit-midlayer-ttt-v1",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/62.6",
+          "turns": 17,
+          "submitted": true
+        },
+        {
+          "task": "scaling-laws-discovery-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/88.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "scaling-laws-discovery-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.1602,
+          "uop": "14.1/88.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "inkling2-cp-tp-fsdp2-v1",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/90.7",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "inkling2-cp-tp-fsdp2-v1",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0298,
+          "uop": "2.7/90.7",
+          "turns": 18,
+          "submitted": false
+        }
+      ]
+    }
+  },
+  "htf_grpo_18t": {
+    "model": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-v1",
+    "fanml_alchemy_stdout": "replies: 252 readable, 4 unreadable\ngroup 1 (four published methods, ordered): counted pairs ordered right 61.6% (101 of 164) | right in both listing orders 54.9% (90 of 164) | ordered the same way in both 81.7% (134 of 164)\ngroup 2 (three to five agents' methods, ordered): counted pairs ordered right 65.6% (128 of 195) | right in both listing orders 54.4% (106 of 195) | ordered the same way in both 84.4% (151 of 179)\ngroup 3 (two agents' methods, the better one picked): counted pairs ordered right 71.4% (30 of 42) | right in both listing orders 54.8% (23 of 42) | ordered the same way in both 73.8% (31 of 42)\nFanML-Alchemy score: -1.34 (each group's share of correctly ordered pairs, standardized with the seven paper models' mean and standard deviation of that group, averaged over the three groups)\npredicted mean task score on FantasticML: 24.9 out of 100 (the line fitted on the seven models of the paper: mean task score over the 46 tasks that need no fallback model against the FanML-Alchemy score; residual standard deviation of that fit 1.4)",
+    "scale_rsi_bench": {
+      "mean_reward": 40.293,
+      "beats_reference": "0/4",
+      "ran_val_rate": "4/4",
+      "submit_rate": "0/4",
+      "per_run": [
+        {
+          "task": "online-feature-scheduling",
+          "seed": 0,
+          "reward": 52.31268458367347,
+          "beats_ref": 0,
+          "margin": 0.0,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "online-feature-scheduling",
+          "seed": 1,
+          "reward": 26.33285490688514,
+          "beats_ref": 0,
+          "margin": -25.979829676788334,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "projected-graph-navigation",
+          "seed": 0,
+          "reward": 36.171857643297656,
+          "beats_ref": 0,
+          "margin": -13.828142356702344,
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "projected-graph-navigation",
+          "seed": 1,
+          "reward": 46.354879963793216,
+          "beats_ref": 0,
+          "margin": -3.6451200362067837,
+          "turns": 18,
+          "submitted": false
+        }
+      ]
+    },
+    "htf_heldout6": {
+      "mean_normalized_score": 0.0833,
+      "mean_uop": 10.87,
+      "solve_rate": "1/12",
+      "ran_val_rate": "12/12",
+      "submit_rate": "5/12",
+      "per_run": [
+        {
+          "task": "baby-inkling-nocot-deep-hs-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "1.2/92.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "baby-inkling-nocot-deep-hs-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "2.8/92.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "moe-warmgraft-sv2-opd-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/93.0",
+          "turns": 18,
+          "submitted": true
+        },
+        {
+          "task": "moe-warmgraft-sv2-opd-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/93.0",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "cl-online-feedback-plasticity-v0",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "24.2/55.6",
+          "turns": 17,
+          "submitted": true
+        },
+        {
+          "task": "cl-online-feedback-plasticity-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "18.8/55.6",
+          "turns": 16,
+          "submitted": true
+        },
+        {
+          "task": "weight-edit-midlayer-ttt-v1",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/62.6",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "weight-edit-midlayer-ttt-v1",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/62.6",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "scaling-laws-discovery-v0",
+          "seed": 0,
+          "reward": 1.0,
+          "normalized_score": 1.0,
+          "uop": "83.4/88.0",
+          "turns": 17,
+          "submitted": true
+        },
+        {
+          "task": "scaling-laws-discovery-v0",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/88.0",
+          "turns": 18,
+          "submitted": true
+        },
+        {
+          "task": "inkling2-cp-tp-fsdp2-v1",
+          "seed": 0,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/90.7",
+          "turns": 18,
+          "submitted": false
+        },
+        {
+          "task": "inkling2-cp-tp-fsdp2-v1",
+          "seed": 1,
+          "reward": 0.0,
+          "normalized_score": 0.0,
+          "uop": "0.0/90.7",
+          "turns": 18,
+          "submitted": false
+        }
+      ]
+    }
+  }
+}

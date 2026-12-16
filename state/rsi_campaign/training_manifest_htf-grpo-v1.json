@@ -1,0 +1,91 @@
+{
+  "base_model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "init_sampler": "tinker://da8df2cb-fa75-5f82-b5d5-4620438a5111:train:0/sampler_weights/htf-preflight-ready",
+  "lora_rank": 16,
+  "grpo_steps": 8,
+  "ckpt_grpo": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-step-6",
+  "step_logs": [
+    {
+      "step": 1,
+      "lr": 2e-05,
+      "judgment_pair_acc": 0.6667,
+      "readable_frac": 0.9583,
+      "coding_task": "ablation-matrix-planner-v0",
+      "coding_rewards": [
+        0.12,
+        0.12,
+        0.12,
+        0.12
+      ],
+      "ppo_datums": 8,
+      "trained_tokens": 3484,
+      "step_ckpt": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-step-1",
+      "sec": 479.7
+    },
+    {
+      "step": 2,
+      "lr": 1.936e-05,
+      "judgment_pair_acc": 0.8889,
+      "readable_frac": 1.0,
+      "coding_task": null,
+      "coding_rewards": null,
+      "ppo_datums": 0,
+      "trained_tokens": 0,
+      "step_ckpt": "",
+      "sec": 10.75
+    },
+    {
+      "step": 3,
+      "lr": 1.755e-05,
+      "judgment_pair_acc": 0.5903,
+      "readable_frac": 1.0,
+      "coding_task": null,
+      "coding_rewards": null,
+      "ppo_datums": 8,
+      "trained_tokens": 6763,
+      "step_ckpt": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-step-3",
+      "sec": 33.23
+    },
+    {
+      "step": 4,
+      "lr": 1.495e-05,
+      "judgment_pair_acc": 0.7431,
+      "readable_frac": 1.0,
+      "coding_task": null,
+      "coding_rewards": null,
+      "ppo_datums": 8,
+      "trained_tokens": 5459,
+      "step_ckpt": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-step-4",
+      "sec": 968.1
+    },
+    {
+      "step": 5,
+      "lr": 1.205e-05,
+      "judgment_pair_acc": 0.625,
+      "readable_frac": 1.0,
+      "coding_task": "cl-hybrid-poison-gate-v0",
+      "coding_rewards": [
+        0.12,
+        0.12,
+        0.12,
+        0.12
+      ],
+      "ppo_datums": 8,
+      "trained_tokens": 6329,
+      "step_ckpt": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-step-5",
+      "sec": 92.78
+    },
+    {
+      "step": 6,
+      "lr": 9.45e-06,
+      "judgment_pair_acc": 0.7847,
+      "readable_frac": 1.0,
+      "coding_task": null,
+      "coding_rewards": null,
+      "ppo_datums": 16,
+      "trained_tokens": 14982,
+      "step_ckpt": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-step-6",
+      "sec": 46.7
+    }
+  ]
+}
