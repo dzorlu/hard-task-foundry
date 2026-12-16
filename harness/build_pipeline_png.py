@@ -100,10 +100,10 @@ def build_png() -> Path:
     draw.rounded_rectangle([pad_o, pad_o, W - pad_o, H - pad_o], radius=22 * S, fill="#FAF9F5", outline="#DCD8CC", width=2 * S)
 
     # Top header
-    draw.text((48 * S, 36 * S), "Hard-Task Foundry: Multi-Loop & Compositional Task Pipeline", fill="#18181B", font=f_hdr)
+    draw.text((48 * S, 36 * S), "Hard-Task Foundry: Turning Research Sessions Into GPU Benchmarks", fill="#18181B", font=f_hdr)
     draw.text(
         (48 * S, 80 * S),
-        "Three signal loops feed a coupled multi-module bundler, clean-room L4 dual calibration, and model-agnostic Tier-1 -> Tier-2 probing.",
+        "Three extraction loops feed a multi-file task bundler, fresh-GPU reference verification, and configurable two-tier probing.",
         fill="#52525B",
         font=f_sub,
     )
@@ -175,40 +175,40 @@ def build_png() -> Path:
     draw.text((lx + 8 * S, in_y0 + 84 * S), "• Executable val.sh (zero BUG hints)", fill="#134E4A", font=f_inner_b)
     draw.text((lx + 8 * S, in_y0 + 114 * S), "• Open goal: zero recipes or cutoffs", fill="#134E4A", font=f_inner_b)
 
-    # Stage 2: Clean-Room L4 Gate
+    # Stage 2: Fresh GPU Reference Verification
     c3_x0, c3_x1 = 1274 * S, 1794 * S
     card_with_accent(c3_x0, st_y0, c3_x1, st_y1, "#059669")
     lx = c3_x0 + 28 * S
-    draw.text((lx, st_y0 + 24 * S), "2. CLEAN-ROOM L4 GATE", fill="#047857", font=f_kicker)
-    draw.text((lx, st_y0 + 58 * S), "Fresh GPU Dual Calibration", fill="#18181B", font=f_title)
-    draw.text((lx, st_y0 + 104 * S), "• Untouched starter (nop) = 0.00", fill="#27272A", font=f_body_b)
-    draw.text((lx, st_y0 + 140 * S), "• Reference commit (oracle) = 1.00", fill="#27272A", font=f_body_b)
-    draw.text((lx, st_y0 + 176 * S), "• 2-of-3 partial ablations = 0.00", fill="#3F3F46", font=f_body)
-    draw.text((lx, st_y0 + 212 * S), "• Copy editable files only to new box", fill="#52525B", font=f_body)
+    draw.text((lx, st_y0 + 24 * S), "2. FRESH GPU VERIFIER GATE", fill="#047857", font=f_kicker)
+    draw.text((lx, st_y0 + 58 * S), "Verify Starter & Reference", fill="#18181B", font=f_title)
+    draw.text((lx, st_y0 + 104 * S), "• Starter workspace = 0.00", fill="#27272A", font=f_body_b)
+    draw.text((lx, st_y0 + 140 * S), "• 2-of-3 partial files = 0.00", fill="#3F3F46", font=f_body)
+    draw.text((lx, st_y0 + 176 * S), "• Reference commit = 1.00 (reachable)", fill="#27272A", font=f_body_b)
+    draw.text((lx, st_y0 + 212 * S), "• If ref fails -> htf fixes or rejects", fill="#52525B", font=f_body)
 
     draw.rounded_rectangle([c3_x0 + 22 * S, in_y0, c3_x1 - 22 * S, in_y1], radius=12 * S, fill="#ECFDF5", outline="#A7F3D0", width=2 * S)
-    draw.text((lx + 8 * S, in_y0 + 18 * S), "Scale Ladder & Runtime Traps", fill="#065F46", font=f_inner_t)
-    draw.text((lx + 8 * S, in_y0 + 54 * S), "• Unseen seeds & larger test scales", fill="#064E3B", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 84 * S), "• Triton profiler & memory-byte hooks", fill="#064E3B", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 114 * S), "• Haar rotation & scrambled controls", fill="#064E3B", font=f_inner_b)
+    draw.text((lx + 8 * S, in_y0 + 18 * S), "Isolated Clean-Room Grader", fill="#065F46", font=f_inner_t)
+    draw.text((lx + 8 * S, in_y0 + 54 * S), "• Copies editable files to fresh GPU", fill="#064E3B", font=f_inner_b)
+    draw.text((lx + 8 * S, in_y0 + 84 * S), "• Unseen seeds & larger test scales", fill="#064E3B", font=f_inner_b)
+    draw.text((lx + 8 * S, in_y0 + 114 * S), "• Speed, memory & anti-cheat hooks", fill="#064E3B", font=f_inner_b)
 
-    # Stage 3: Two-Tier Probe & Export
+    # Stage 3: Configurable Two-Tier Probe & Export
     c4_x0, c4_x1 = 1884 * S, 2352 * S
     card_with_accent(c4_x0, st_y0, c4_x1, st_y1, "#D97706")
     lx = c4_x0 + 28 * S
-    draw.text((lx, st_y0 + 24 * S), "3. IDENTICAL-HARNESS PROBE", fill="#B45309", font=f_kicker)
-    draw.text((lx, st_y0 + 58 * S), "Tier 1: Target Model", fill="#18181B", font=f_title)
-    draw.text((lx, st_y0 + 98 * S), "<provider>:<model> on air-gapped L4", fill="#52525B", font=f_mono)
+    draw.text((lx, st_y0 + 24 * S), "3. CONFIGURABLE 2-TIER PROBE", fill="#B45309", font=f_kicker)
+    draw.text((lx, st_y0 + 58 * S), "Tier 1: Fast / Cheap Model", fill="#18181B", font=f_title)
+    draw.text((lx, st_y0 + 98 * S), "Configurable model + offline GPU box", fill="#52525B", font=f_mono)
     draw_arrow(draw, (lx + 10 * S, st_y0 + 136 * S), (lx + 10 * S, st_y0 + 165 * S), "#B45309", 4 * S, 13 * S)
-    draw.text((lx + 28 * S, st_y0 + 138 * S), "If Tier 1 < threshold: auto-probe", fill="#B45309", font=f_body_b)
-    draw.text((lx, st_y0 + 178 * S), "Tier 2: Frontier Validator", fill="#18181B", font=f_title)
-    draw.text((lx, st_y0 + 218 * S), "Same tools, limits & L4 verifier", fill="#3F3F46", font=f_body)
+    draw.text((lx + 28 * S, st_y0 + 138 * S), "Only if Tier 1 = 0 (saves cost)", fill="#B45309", font=f_body_b)
+    draw.text((lx, st_y0 + 178 * S), "Tier 2: Stronger Validator", fill="#18181B", font=f_title)
+    draw.text((lx, st_y0 + 218 * S), "Same GPU container, tools & grader", fill="#3F3F46", font=f_body)
 
     draw.rounded_rectangle([c4_x0 + 22 * S, in_y0, c4_x1 - 22 * S, in_y1], radius=12 * S, fill="#FFFBEB", outline="#FDE68A", width=2 * S)
-    draw.text((lx + 8 * S, in_y0 + 18 * S), "7/7 Harbor Benchmark Bundle", fill="#92400E", font=f_inner_t)
-    draw.text((lx + 8 * S, in_y0 + 54 * S), "• Continuous 0.00 to 1.00+ progress", fill="#78350F", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 84 * S), "• Model-failure-only QC trace gate", fill="#78350F", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 114 * S), "• Portable Harbor / RSI-Bench export", fill="#78350F", font=f_inner_b)
+    draw.text((lx + 8 * S, in_y0 + 18 * S), "Portable Benchmark Export", fill="#92400E", font=f_inner_t)
+    draw.text((lx + 8 * S, in_y0 + 54 * S), "• Uncapped 0.00 -> 1.00+ scoring", fill="#78350F", font=f_inner_b)
+    draw.text((lx + 8 * S, in_y0 + 84 * S), "• Quarantines API / token cutoffs", fill="#78350F", font=f_inner_b)
+    draw.text((lx + 8 * S, in_y0 + 114 * S), "• Self-contained Harbor packages", fill="#78350F", font=f_inner_b)
 
     # ---------------- ARROWS ----------------
     arr_col = "#0F766E"

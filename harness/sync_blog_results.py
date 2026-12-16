@@ -670,7 +670,7 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
             "capability_miss": "Below Bar",
         }
         opus_lines = [
-            "| Zero-Solve Task | Tier 1 | Tier 2 | Tier 2 / Ref | Verdict |",
+            "| Escalated Task | Tier 1 | Tier 2 | Tier 2 / Ref | Verdict |",
             "|---|---:|---:|---:|---|",
         ]
         for tid in sorted(opus_by_task.keys()):
@@ -678,11 +678,12 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
             opr = opus_by_task[tid]
             fc = "solved" if opr["wins"] > 0 else (opr["fcs"][0] if opr["fcs"] else "capability_miss")
             verdict_lbl = outcome_map.get(fc, "Below Bar")
+            t1_txt = f"`{mr['wins']}/{mr['n']}`" if mr["n"] else "`—`"
             opus_lines.append(
-                f"| `{tid}` | `{mr['wins']}/{mr['n']}` | `{opr['wins']}/{opr['n']}` | `{max(opr['refs']):.2f} / 1.00` | {verdict_lbl} |"
+                f"| `{tid}` | {t1_txt} | `{opr['wins']}/{opr['n']}` | `{max(opr['refs']):.2f} / 1.00` | {verdict_lbl} |"
             )
         opus_lines.append("")
-        opus_lines.append(": **Table 3.** Same-harness `claude-opus-5-5` escalation across zero-solve Tier-1 tasks.")
+        opus_lines.append(": **Table 3.** Same-harness Tier-2 (`claude-opus-5-5`) escalation across hard and newly calibrated tasks.")
 
     widget_html = build_sampled_widget_html(ov, uop_map, by_task)
     tables = {
@@ -735,7 +736,7 @@ def commit_gh_pages() -> str:
     if tree == parent_tree:
         os.remove(idx)
         return parent
-    commit = git("commit-tree", tree, "-p", parent, "-m", "Move hard-task-foundry back under drafts/ and sync live suite results")
+    commit = git("commit-tree", tree, "-p", parent, "-m", "Sync drafts/hard-task-foundry page, diagram, and live suite results")
     subprocess.run(["git", "-C", str(BLOG_REPO), "update-ref", "refs/heads/gh-pages", commit, parent], check=True)
     os.remove(idx)
     return commit
