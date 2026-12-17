@@ -1,0 +1,10 @@
+{
+  "task_id": "rsi-shape-budgeted-selfcheck-loop-v0",
+  "track": "Autoresearch Harness",
+  "editable_files": [
+    "exp_loop/fidelity_rung.py",
+    "exp_loop/regression_guard.py",
+    "exp_loop/commit_manager.py"
+  ],
+  "hardware": "cpu"
+}

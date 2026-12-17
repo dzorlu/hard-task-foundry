@@ -1,0 +1,1826 @@
+{
+  "base_model": "thinkingmachines/Inkling-2-Mini:peft:65536:free",
+  "tinker_cost_usd": 0.0,
+  "sandbox_isolation": {
+    "agent_uid": 1000,
+    "split_agent_and_verifier_images": true,
+    "zero_teval_feedback_to_router": true,
+    "pure_binary_submission_reward": true,
+    "mixed_group_only_ppo": true
+  },
+  "session_auto_enrollment": {
+    "miner_counts": {},
+    "enrolled": [
+      "ablation-matrix-planner-v0",
+      "ddp-chunked-qexit-resume-v0",
+      "packed-gpu-scheduler-v0",
+      "swarm-discovery-credit-v0"
+    ],
+    "rejected": {
+      "cl-hybrid-poison-gate-v0": "single_file_skipped",
+      "inkling-hs-settled-cache-v0": "13-gram contamination detected (10 overlaps): ['self w_up weight float g torch tanh f linear qn self w_g weight', 'f linear vn self w_k weight float p 2 dim 1 q f']"
+    }
+  },
+  "config": {
+    "rounds": 2,
+    "steps_per_round": 3,
+    "tasks_per_step": 2,
+    "group_size": 6,
+    "rl_max_turns": 12,
+    "k_eval": 1
+  },
+  "decontamination": {
+    "ngram_n": 13,
+    "suites_indexed": [
+      "rsi_exam_1_0",
+      "frontier_rsi_l4",
+      "scale_rsi_bench",
+      "heldout_htf_6"
+    ],
+    "benchmark_files_indexed": 390,
+    "unique_13grams_indexed": 181081,
+    "zero_overlap_verified": true
+  },
+  "models": {
+    "artrl_round_1": {
+      "tag": "artrl_round_1",
+      "checkpoint": "tinker://8f3ae8fb-57f1-529c-a54a-8e6e2c985a5e:train:0/sampler_weights/htf-artrl-v3-r1",
+      "total_tasks": 14,
+      "total_tasks_solved_pass_at_k": 4,
+      "overall_mean_score_pct": 12.1,
+      "submit_rate_pct": 57.1,
+      "suites": {
+        "rsi_exam": {
+          "num_tasks": 4,
+          "tasks_solved_pass_at_k": 3,
+          "mean_score_pct": 17.34,
+          "tasks": {
+            "bbo_noisy_continuous": {
+              "avg_score": 0.0825,
+              "max_score": 0.0825,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0825
+              ]
+            },
+            "ems_causal_strategy": {
+              "avg_score": 0.5447,
+              "max_score": 0.5447,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.5447
+              ]
+            },
+            "johnson1991_leighton_graph_coloring": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "population_structure_robust_amr_prediction": {
+              "avg_score": 0.0666,
+              "max_score": 0.0666,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0666
+              ]
+            }
+          }
+        },
+        "frontier_rsi_l4": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 1,
+          "mean_score_pct": 50.0,
+          "tasks": {
+            "kernel-causal-attention": {
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                1.0
+              ]
+            },
+            "kernel-masked-attention": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "scale_rsi": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "online-feature-scheduling": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "projected-graph-navigation": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "htf_heldout6": {
+          "num_tasks": 6,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "baby-inkling-nocot-deep-hs-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "cl-online-feedback-plasticity-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "inkling2-cp-tp-fsdp2-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "moe-warmgraft-sv2-opd-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "scaling-laws-discovery-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "weight-edit-midlayer-ttt-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        }
+      }
+    },
+    "artrl_round_2": {
+      "tag": "artrl_round_2",
+      "checkpoint": "tinker://f1e496fb-4702-5ae2-ba3a-c0e9f82aa727:train:0/sampler_weights/htf-artrl-v3-r2",
+      "total_tasks": 14,
+      "total_tasks_solved_pass_at_k": 2,
+      "overall_mean_score_pct": 11.01,
+      "submit_rate_pct": 35.7,
+      "suites": {
+        "rsi_exam": {
+          "num_tasks": 4,
+          "tasks_solved_pass_at_k": 1,
+          "mean_score_pct": 13.52,
+          "tasks": {
+            "bbo_noisy_continuous": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "ems_causal_strategy": {
+              "avg_score": 0.5288,
+              "max_score": 0.5288,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.5288
+              ]
+            },
+            "johnson1991_leighton_graph_coloring": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "population_structure_robust_amr_prediction": {
+              "avg_score": 0.012,
+              "max_score": 0.012,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.012
+              ]
+            }
+          }
+        },
+        "frontier_rsi_l4": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 1,
+          "mean_score_pct": 50.0,
+          "tasks": {
+            "kernel-causal-attention": {
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                1.0
+              ]
+            },
+            "kernel-masked-attention": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "scale_rsi": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "online-feature-scheduling": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "projected-graph-navigation": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "htf_heldout6": {
+          "num_tasks": 6,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "baby-inkling-nocot-deep-hs-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "cl-online-feedback-plasticity-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "inkling2-cp-tp-fsdp2-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "moe-warmgraft-sv2-opd-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "scaling-laws-discovery-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "weight-edit-midlayer-ttt-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        }
+      }
+    },
+    "base_inkling2_mini": {
+      "tag": "base_inkling2_mini",
+      "checkpoint": "tinker://da8df2cb-fa75-5f82-b5d5-4620438a5111:train:0/sampler_weights/htf-preflight-ready",
+      "total_tasks": 14,
+      "total_tasks_solved_pass_at_k": 3,
+      "overall_mean_score_pct": 11.87,
+      "submit_rate_pct": 42.9,
+      "suites": {
+        "rsi_exam": {
+          "num_tasks": 4,
+          "tasks_solved_pass_at_k": 2,
+          "mean_score_pct": 16.54,
+          "tasks": {
+            "bbo_noisy_continuous": {
+              "avg_score": 0.0817,
+              "max_score": 0.0817,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0817
+              ]
+            },
+            "ems_causal_strategy": {
+              "avg_score": 0.5798,
+              "max_score": 0.5798,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.5798
+              ]
+            },
+            "johnson1991_leighton_graph_coloring": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "population_structure_robust_amr_prediction": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "frontier_rsi_l4": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 1,
+          "mean_score_pct": 50.0,
+          "tasks": {
+            "kernel-causal-attention": {
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                1.0
+              ]
+            },
+            "kernel-masked-attention": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "scale_rsi": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "online-feature-scheduling": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "projected-graph-navigation": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "htf_heldout6": {
+          "num_tasks": 6,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "baby-inkling-nocot-deep-hs-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "cl-online-feedback-plasticity-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "inkling2-cp-tp-fsdp2-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "moe-warmgraft-sv2-opd-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "scaling-laws-discovery-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "weight-edit-midlayer-ttt-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        }
+      }
+    },
+    "fixed_task_rl": {
+      "tag": "fixed_task_rl",
+      "checkpoint": "tinker://ecc00058-9959-5b0b-944d-dd0d9d5a34c0:train:0/sampler_weights/htf-grpo-v1",
+      "total_tasks": 14,
+      "total_tasks_solved_pass_at_k": 4,
+      "overall_mean_score_pct": 13.75,
+      "submit_rate_pct": 57.1,
+      "suites": {
+        "rsi_exam": {
+          "num_tasks": 4,
+          "tasks_solved_pass_at_k": 3,
+          "mean_score_pct": 23.14,
+          "tasks": {
+            "bbo_noisy_continuous": {
+              "avg_score": 0.0412,
+              "max_score": 0.0412,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0412
+              ]
+            },
+            "ems_causal_strategy": {
+              "avg_score": 0.576,
+              "max_score": 0.576,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.576
+              ]
+            },
+            "johnson1991_leighton_graph_coloring": {
+              "avg_score": 0.2551,
+              "max_score": 0.2551,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.2551
+              ]
+            },
+            "population_structure_robust_amr_prediction": {
+              "avg_score": 0.0534,
+              "max_score": 0.0534,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0534
+              ]
+            }
+          }
+        },
+        "frontier_rsi_l4": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 1,
+          "mean_score_pct": 50.0,
+          "tasks": {
+            "kernel-causal-attention": {
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                1.0
+              ]
+            },
+            "kernel-masked-attention": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "scale_rsi": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "online-feature-scheduling": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "projected-graph-navigation": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "htf_heldout6": {
+          "num_tasks": 6,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "baby-inkling-nocot-deep-hs-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "cl-online-feedback-plasticity-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "inkling2-cp-tp-fsdp2-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "moe-warmgraft-sv2-opd-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "scaling-laws-discovery-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "weight-edit-midlayer-ttt-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
+  "train_only_shape_routing": {
+    "step_0_uniform_init": {
+      "unsubmitted_budget_overrun": 0.2,
+      "proxy_overfit_generalization_gap": 0.2,
+      "autograd_numerical_mask_failure": 0.2,
+      "coupled_module_partial_edit": 0.2,
+      "baseline_inertia_local_tweak": 0.2
+    },
+    "step_5_train_only": {
+      "total_rollouts": 12,
+      "passed_rollouts": 4,
+      "failed_rollouts": 8,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 3,
+        "proxy_overfit_generalization_gap": 2,
+        "autograd_numerical_mask_failure": 3,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 0
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.3436,
+        "proxy_overfit_generalization_gap": 0.241,
+        "autograd_numerical_mask_failure": 0.3436,
+        "coupled_module_partial_edit": 0.0359,
+        "baseline_inertia_local_tweak": 0.0359
+      },
+      "dominant_shapes": [
+        "unsubmitted_budget_overrun",
+        "autograd_numerical_mask_failure",
+        "proxy_overfit_generalization_gap"
+      ],
+      "per_benchmark": {
+        "train_pool": {
+          "total": 12,
+          "passed": 4
+        }
+      }
+    },
+    "step_6_train_only": {
+      "total_rollouts": 24,
+      "passed_rollouts": 9,
+      "failed_rollouts": 15,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 4,
+        "proxy_overfit_generalization_gap": 5,
+        "autograd_numerical_mask_failure": 6,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 0
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.2597,
+        "proxy_overfit_generalization_gap": 0.3194,
+        "autograd_numerical_mask_failure": 0.3791,
+        "coupled_module_partial_edit": 0.0209,
+        "baseline_inertia_local_tweak": 0.0209
+      },
+      "dominant_shapes": [
+        "autograd_numerical_mask_failure",
+        "proxy_overfit_generalization_gap",
+        "unsubmitted_budget_overrun"
+      ],
+      "per_benchmark": {
+        "train_pool": {
+          "total": 24,
+          "passed": 9
+        }
+      }
+    }
+  },
+  "blind_eval_failure_diagnostics": {
+    "artrl_round_1": {
+      "total_rollouts": 14,
+      "passed_rollouts": 4,
+      "failed_rollouts": 10,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 6,
+        "proxy_overfit_generalization_gap": 1,
+        "autograd_numerical_mask_failure": 2,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 1
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.5404,
+        "proxy_overfit_generalization_gap": 0.1149,
+        "autograd_numerical_mask_failure": 0.2,
+        "coupled_module_partial_edit": 0.0298,
+        "baseline_inertia_local_tweak": 0.1149
+      },
+      "dominant_shapes": [
+        "unsubmitted_budget_overrun",
+        "autograd_numerical_mask_failure",
+        "proxy_overfit_generalization_gap",
+        "baseline_inertia_local_tweak"
+      ],
+      "per_benchmark": {
+        "rsi_exam": {
+          "total": 4,
+          "passed": 3
+        },
+        "scale_rsi": {
+          "total": 2,
+          "passed": 0
+        },
+        "htf_heldout6": {
+          "total": 6,
+          "passed": 0
+        },
+        "frontier_rsi_l4": {
+          "total": 2,
+          "passed": 1
+        }
+      }
+    },
+    "artrl_round_2": {
+      "total_rollouts": 14,
+      "passed_rollouts": 2,
+      "failed_rollouts": 12,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 9,
+        "proxy_overfit_generalization_gap": 1,
+        "autograd_numerical_mask_failure": 2,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 0
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.68,
+        "proxy_overfit_generalization_gap": 0.0982,
+        "autograd_numerical_mask_failure": 0.1709,
+        "coupled_module_partial_edit": 0.0255,
+        "baseline_inertia_local_tweak": 0.0255
+      },
+      "dominant_shapes": [
+        "unsubmitted_budget_overrun",
+        "autograd_numerical_mask_failure",
+        "proxy_overfit_generalization_gap"
+      ],
+      "per_benchmark": {
+        "htf_heldout6": {
+          "total": 6,
+          "passed": 0
+        },
+        "scale_rsi": {
+          "total": 2,
+          "passed": 0
+        },
+        "rsi_exam": {
+          "total": 4,
+          "passed": 1
+        },
+        "frontier_rsi_l4": {
+          "total": 2,
+          "passed": 1
+        }
+      }
+    },
+    "base_inkling2_mini": {
+      "total_rollouts": 14,
+      "passed_rollouts": 3,
+      "failed_rollouts": 11,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 8,
+        "proxy_overfit_generalization_gap": 1,
+        "autograd_numerical_mask_failure": 2,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 0
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.6549,
+        "proxy_overfit_generalization_gap": 0.1059,
+        "autograd_numerical_mask_failure": 0.1843,
+        "coupled_module_partial_edit": 0.0275,
+        "baseline_inertia_local_tweak": 0.0275
+      },
+      "dominant_shapes": [
+        "unsubmitted_budget_overrun",
+        "autograd_numerical_mask_failure",
+        "proxy_overfit_generalization_gap"
+      ],
+      "per_benchmark": {
+        "rsi_exam": {
+          "total": 4,
+          "passed": 2
+        },
+        "scale_rsi": {
+          "total": 2,
+          "passed": 0
+        },
+        "htf_heldout6": {
+          "total": 6,
+          "passed": 0
+        },
+        "frontier_rsi_l4": {
+          "total": 2,
+          "passed": 1
+        }
+      }
+    },
+    "fixed_task_rl": {
+      "total_rollouts": 14,
+      "passed_rollouts": 4,
+      "failed_rollouts": 10,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 6,
+        "proxy_overfit_generalization_gap": 0,
+        "autograd_numerical_mask_failure": 2,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 2
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.5404,
+        "proxy_overfit_generalization_gap": 0.0298,
+        "autograd_numerical_mask_failure": 0.2,
+        "coupled_module_partial_edit": 0.0298,
+        "baseline_inertia_local_tweak": 0.2
+      },
+      "dominant_shapes": [
+        "unsubmitted_budget_overrun",
+        "autograd_numerical_mask_failure",
+        "baseline_inertia_local_tweak"
+      ],
+      "per_benchmark": {
+        "htf_heldout6": {
+          "total": 6,
+          "passed": 0
+        },
+        "scale_rsi": {
+          "total": 2,
+          "passed": 0
+        },
+        "rsi_exam": {
+          "total": 4,
+          "passed": 3
+        },
+        "frontier_rsi_l4": {
+          "total": 2,
+          "passed": 1
+        }
+      }
+    }
+  },
+  "training_steps": [
+    {
+      "round": 1,
+      "step": 1,
+      "lr": 2.2e-05,
+      "ppo_datums": 63,
+      "trained_tokens": 25225,
+      "groups": [
+        {
+          "rev_id": "ablation-matrix-planner-v0__r0",
+          "base_task_id": "ablation-matrix-planner-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 0,
+          "submitted": 3,
+          "group_size": 6,
+          "in_band": false,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "queued_easier_rewrite"
+        },
+        {
+          "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+          "base_task_id": "rsi-shape-surrogate-trust-opt-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 1,
+          "submitted": 5,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "keep_in_band"
+        }
+      ],
+      "rewrites": [
+        {
+          "step_idx": 1,
+          "base_task_id": "ablation-matrix-planner-v0",
+          "from_rev": "ablation-matrix-planner-v0__r0",
+          "direction": "easier",
+          "accepted": true,
+          "to_rev": "ablation-matrix-planner-v0__r1",
+          "edit_summary": "Pre-built 1/3 coupled module(s) (ablation_lab/scheduler.py), isolating bottleneck `ablation_lab/attribution.py, ablation_lab/pareto_select.py`; added `unsubmitted_budget_overrun` diagnostic focus",
+          "gate_report": {
+            "accepted": true,
+            "errors": [],
+            "prompt_words": 355,
+            "nop_reward": 0.0,
+            "oracle_reward": 1.0,
+            "decontamination": {
+              "clean": true,
+              "n": 13,
+              "overlap_count": 0,
+              "sample_overlaps": []
+            },
+            "repair_round": 0
+          }
+        }
+      ],
+      "peer_memory": {
+        "evaluated_peers": 1,
+        "in_band_peers": 1,
+        "in_band_share": 1.0,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 11.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+            "target_shape": "baseline_inertia_local_tweak",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "1/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.3412,
+        "proxy_overfit_generalization_gap": 0.4196,
+        "autograd_numerical_mask_failure": 0.1843,
+        "coupled_module_partial_edit": 0.0275,
+        "baseline_inertia_local_tweak": 0.0275
+      },
+      "sec": 1533.32
+    },
+    {
+      "round": 1,
+      "step": 2,
+      "lr": 2.07e-05,
+      "ppo_datums": 118,
+      "trained_tokens": 66446,
+      "groups": [
+        {
+          "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+          "base_task_id": "rsi-shape-invariant-group-erm-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 2,
+          "submitted": 5,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "keep_in_band"
+        },
+        {
+          "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+          "base_task_id": "rsi-shape-tiled-logsumexp-autograd-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 5,
+          "submitted": 5,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "pool_action": "keep_in_band"
+        }
+      ],
+      "rewrites": [],
+      "peer_memory": {
+        "evaluated_peers": 3,
+        "in_band_peers": 3,
+        "in_band_share": 1.0,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 11.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+            "target_shape": "baseline_inertia_local_tweak",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "1/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.3577,
+        "proxy_overfit_generalization_gap": 0.4141,
+        "autograd_numerical_mask_failure": 0.1887,
+        "coupled_module_partial_edit": 0.0197,
+        "baseline_inertia_local_tweak": 0.0197
+      },
+      "sec": 959.78
+    },
+    {
+      "round": 1,
+      "step": 3,
+      "lr": 1.72e-05,
+      "ppo_datums": 0,
+      "trained_tokens": 0,
+      "groups": [
+        {
+          "rev_id": "ablation-matrix-planner-v0__r1",
+          "base_task_id": "ablation-matrix-planner-v0",
+          "difficulty_tier": -1,
+          "active_editable_count": 2,
+          "passes": 0,
+          "submitted": 3,
+          "group_size": 6,
+          "in_band": false,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "queued_easier_rewrite"
+        },
+        {
+          "rev_id": "rsi-shape-budgeted-selfcheck-loop-v0__r0",
+          "base_task_id": "rsi-shape-budgeted-selfcheck-loop-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 0,
+          "submitted": 6,
+          "group_size": 6,
+          "in_band": false,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "queued_easier_rewrite"
+        }
+      ],
+      "rewrites": [],
+      "peer_memory": {
+        "evaluated_peers": 5,
+        "in_band_peers": 3,
+        "in_band_share": 0.6,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 11.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+            "target_shape": "baseline_inertia_local_tweak",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "1/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.3143,
+        "proxy_overfit_generalization_gap": 0.4824,
+        "autograd_numerical_mask_failure": 0.1798,
+        "coupled_module_partial_edit": 0.0118,
+        "baseline_inertia_local_tweak": 0.0118
+      },
+      "sec": 1267.29
+    },
+    {
+      "round": 2,
+      "step": 4,
+      "lr": 1.28e-05,
+      "ppo_datums": 0,
+      "trained_tokens": 0,
+      "groups": [
+        {
+          "rev_id": "packed-gpu-scheduler-v0__r0",
+          "base_task_id": "packed-gpu-scheduler-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 0,
+          "submitted": 0,
+          "group_size": 6,
+          "in_band": false,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "queued_easier_rewrite"
+        },
+        {
+          "rev_id": "rsi-shape-causal-mpc-governor-v0__r0",
+          "base_task_id": "rsi-shape-causal-mpc-governor-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 0,
+          "submitted": 3,
+          "group_size": 6,
+          "in_band": false,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "queued_easier_rewrite"
+        }
+      ],
+      "rewrites": [],
+      "peer_memory": {
+        "evaluated_peers": 5,
+        "in_band_peers": 3,
+        "in_band_share": 0.6,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 11.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+            "target_shape": "baseline_inertia_local_tweak",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "1/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.4395,
+        "proxy_overfit_generalization_gap": 0.4156,
+        "autograd_numerical_mask_failure": 0.1281,
+        "coupled_module_partial_edit": 0.0084,
+        "baseline_inertia_local_tweak": 0.0084
+      },
+      "sec": 2509.24
+    },
+    {
+      "round": 2,
+      "step": 5,
+      "lr": 9.3e-06,
+      "ppo_datums": 122,
+      "trained_tokens": 61574,
+      "groups": [
+        {
+          "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+          "base_task_id": "rsi-shape-invariant-group-erm-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 2,
+          "submitted": 5,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "keep_in_band"
+        },
+        {
+          "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+          "base_task_id": "rsi-shape-causal-mpc-governor-v0",
+          "difficulty_tier": -1,
+          "active_editable_count": 2,
+          "passes": 2,
+          "submitted": 4,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0
+          ],
+          "pool_action": "keep_in_band"
+        }
+      ],
+      "rewrites": [],
+      "peer_memory": {
+        "evaluated_peers": 4,
+        "in_band_peers": 4,
+        "in_band_share": 1.0,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 11.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+            "target_shape": "baseline_inertia_local_tweak",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "1/6"
+          },
+          {
+            "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+            "target_shape": "coupled_module_partial_edit",
+            "active_editable_count": 2,
+            "difficulty_tier": -1,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.3436,
+        "proxy_overfit_generalization_gap": 0.241,
+        "autograd_numerical_mask_failure": 0.3436,
+        "coupled_module_partial_edit": 0.0359,
+        "baseline_inertia_local_tweak": 0.0359
+      },
+      "sec": 1250.48
+    },
+    {
+      "round": 2,
+      "step": 6,
+      "lr": 8e-06,
+      "ppo_datums": 128,
+      "trained_tokens": 67326,
+      "groups": [
+        {
+          "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+          "base_task_id": "rsi-shape-causal-mpc-governor-v0",
+          "difficulty_tier": -1,
+          "active_editable_count": 2,
+          "passes": 2,
+          "submitted": 5,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0
+          ],
+          "pool_action": "keep_in_band"
+        },
+        {
+          "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+          "base_task_id": "rsi-shape-invariant-group-erm-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 3,
+          "submitted": 6,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "keep_in_band"
+        }
+      ],
+      "rewrites": [],
+      "peer_memory": {
+        "evaluated_peers": 4,
+        "in_band_peers": 4,
+        "in_band_share": 1.0,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 11.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+            "target_shape": "baseline_inertia_local_tweak",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "1/6"
+          },
+          {
+            "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+            "target_shape": "coupled_module_partial_edit",
+            "active_editable_count": 2,
+            "difficulty_tier": -1,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "3/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.2597,
+        "proxy_overfit_generalization_gap": 0.3194,
+        "autograd_numerical_mask_failure": 0.3791,
+        "coupled_module_partial_edit": 0.0209,
+        "baseline_inertia_local_tweak": 0.0209
+      },
+      "sec": 1088.73
+    }
+  ],
+  "rewrite_events": [
+    {
+      "step_idx": 1,
+      "base_task_id": "ablation-matrix-planner-v0",
+      "from_rev": "ablation-matrix-planner-v0__r0",
+      "direction": "easier",
+      "accepted": true,
+      "to_rev": "ablation-matrix-planner-v0__r1",
+      "edit_summary": "Pre-built 1/3 coupled module(s) (ablation_lab/scheduler.py), isolating bottleneck `ablation_lab/attribution.py, ablation_lab/pareto_select.py`; added `unsubmitted_budget_overrun` diagnostic focus",
+      "gate_report": {
+        "accepted": true,
+        "errors": [],
+        "prompt_words": 355,
+        "nop_reward": 0.0,
+        "oracle_reward": 1.0,
+        "decontamination": {
+          "clean": true,
+          "n": 13,
+          "overlap_count": 0,
+          "sample_overlaps": []
+        },
+        "repair_round": 0
+      }
+    },
+    {
+      "step_idx": 3,
+      "base_task_id": "ablation-matrix-planner-v0",
+      "from_rev": "ablation-matrix-planner-v0__r1",
+      "direction": "easier",
+      "accepted": true,
+      "to_rev": "ablation-matrix-planner-v0__r2",
+      "edit_summary": "Pre-built 2/3 coupled module(s) (ablation_lab/scheduler.py, ablation_lab/attribution.py), isolating bottleneck `ablation_lab/pareto_select.py`; added `unsubmitted_budget_overrun` diagnostic focus",
+      "gate_report": {
+        "accepted": true,
+        "errors": [],
+        "prompt_words": 355,
+        "nop_reward": 0.0,
+        "oracle_reward": 1.0,
+        "decontamination": {
+          "clean": true,
+          "n": 13,
+          "overlap_count": 0,
+          "sample_overlaps": []
+        },
+        "repair_round": 0
+      }
+    },
+    {
+      "step_idx": 3,
+      "base_task_id": "rsi-shape-budgeted-selfcheck-loop-v0",
+      "from_rev": "rsi-shape-budgeted-selfcheck-loop-v0__r0",
+      "direction": "easier",
+      "accepted": true,
+      "to_rev": "rsi-shape-budgeted-selfcheck-loop-v0__r1",
+      "edit_summary": "Pre-built 1/3 coupled module(s) (exp_loop/fidelity_rung.py), isolating bottleneck `exp_loop/regression_guard.py, exp_loop/commit_manager.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+      "gate_report": {
+        "accepted": true,
+        "errors": [],
+        "prompt_words": 138,
+        "nop_reward": 0.0,
+        "oracle_reward": 1.0,
+        "decontamination": {
+          "clean": true,
+          "n": 13,
+          "overlap_count": 0,
+          "sample_overlaps": []
+        },
+        "repair_round": 0
+      }
+    },
+    {
+      "step_idx": 4,
+      "base_task_id": "rsi-shape-causal-mpc-governor-v0",
+      "from_rev": "rsi-shape-causal-mpc-governor-v0__r0",
+      "direction": "easier",
+      "accepted": true,
+      "to_rev": "rsi-shape-causal-mpc-governor-v0__r1",
+      "edit_summary": "Pre-built 1/3 coupled module(s) (causal_gov/observer.py), isolating bottleneck `causal_gov/cost_to_go.py, causal_gov/actuator.py`; added `coupled_module_partial_edit` diagnostic focus",
+      "gate_report": {
+        "accepted": true,
+        "errors": [],
+        "prompt_words": 145,
+        "nop_reward": 0.0,
+        "oracle_reward": 1.0,
+        "decontamination": {
+          "clean": true,
+          "n": 13,
+          "overlap_count": 0,
+          "sample_overlaps": []
+        },
+        "repair_round": 0
+      }
+    },
+    {
+      "step_idx": 4,
+      "base_task_id": "packed-gpu-scheduler-v0",
+      "from_rev": "packed-gpu-scheduler-v0__r0",
+      "direction": "easier",
+      "accepted": true,
+      "to_rev": "packed-gpu-scheduler-v0__r1",
+      "edit_summary": "Pre-built 1/3 coupled module(s) (packed_exec/slot_queue.py), isolating bottleneck `packed_exec/isolation.py, packed_exec/reward_bridge.py`; added `coupled_module_partial_edit` diagnostic focus",
+      "gate_report": {
+        "accepted": true,
+        "errors": [],
+        "prompt_words": 398,
+        "nop_reward": 0.0,
+        "oracle_reward": 1.0,
+        "decontamination": {
+          "clean": true,
+          "n": 13,
+          "overlap_count": 0,
+          "sample_overlaps": []
+        },
+        "repair_round": 0
+      }
+    }
+  ],
+  "task_lineages": {
+    "ablation-matrix-planner-v0": [
+      {
+        "rev_id": "ablation-matrix-planner-v0__r0",
+        "rev_num": 0,
+        "direction": "seed",
+        "difficulty_tier": 0,
+        "active_editable_files": [
+          "ablation_lab/scheduler.py",
+          "ablation_lab/attribution.py",
+          "ablation_lab/pareto_select.py"
+        ],
+        "scaffolded_modules": [],
+        "scaffolded_functions": {},
+        "edit_summary": "Initial composite seed task",
+        "pass_rate": "0/6",
+        "in_band": false,
+        "mean_reward": 0.0
+      },
+      {
+        "rev_id": "ablation-matrix-planner-v0__r1",
+        "rev_num": 1,
+        "direction": "easier",
+        "difficulty_tier": -1,
+        "active_editable_files": [
+          "ablation_lab/attribution.py",
+          "ablation_lab/pareto_select.py"
+        ],
+        "scaffolded_modules": [
+          "ablation_lab/scheduler.py"
+        ],
+        "scaffolded_functions": {},
+        "edit_summary": "Pre-built 1/3 coupled module(s) (ablation_lab/scheduler.py), isolating bottleneck `ablation_lab/attribution.py, ablation_lab/pareto_select.py`; added `unsubmitted_budget_overrun` diagnostic focus",
+        "pass_rate": "0/6",
+        "in_band": false,
+        "mean_reward": 0.0
+      },
+      {
+        "rev_id": "ablation-matrix-planner-v0__r2",
+        "rev_num": 2,
+        "direction": "easier",
+        "difficulty_tier": -2,
+        "active_editable_files": [
+          "ablation_lab/pareto_select.py"
+        ],
+        "scaffolded_modules": [
+          "ablation_lab/scheduler.py",
+          "ablation_lab/attribution.py"
+        ],
+        "scaffolded_functions": {},
+        "edit_summary": "Pre-built 2/3 coupled module(s) (ablation_lab/scheduler.py, ablation_lab/attribution.py), isolating bottleneck `ablation_lab/pareto_select.py`; added `unsubmitted_budget_overrun` diagnostic focus",
+        "pass_rate": "untested",
+        "in_band": false,
+        "mean_reward": null
+      }
+    ],
+    "packed-gpu-scheduler-v0": [
+      {
+        "rev_id": "packed-gpu-scheduler-v0__r0",
+        "rev_num": 0,
+        "direction": "seed",
+        "difficulty_tier": 0,
+        "active_editable_files": [
+          "packed_exec/slot_queue.py",
+          "packed_exec/isolation.py",
+          "packed_exec/reward_bridge.py"
+        ],
+        "scaffolded_modules": [],
+        "scaffolded_functions": {},
+        "edit_summary": "Initial composite seed task",
+        "pass_rate": "0/6",
+        "in_band": false,
+        "mean_reward": 0.0
+      },
+      {
+        "rev_id": "packed-gpu-scheduler-v0__r1",
+        "rev_num": 1,
+        "direction": "easier",
+        "difficulty_tier": -1,
+        "active_editable_files": [
+          "packed_exec/isolation.py",
+          "packed_exec/reward_bridge.py"
+        ],
+        "scaffolded_modules": [
+          "packed_exec/slot_queue.py"
+        ],
+        "scaffolded_functions": {},
+        "edit_summary": "Pre-built 1/3 coupled module(s) (packed_exec/slot_queue.py), isolating bottleneck `packed_exec/isolation.py, packed_exec/reward_bridge.py`; added `coupled_module_partial_edit` diagnostic focus",
+        "pass_rate": "untested",
+        "in_band": false,
+        "mean_reward": null
+      }
+    ],
+    "rsi-shape-budgeted-selfcheck-loop-v0": [
+      {
+        "rev_id": "rsi-shape-budgeted-selfcheck-loop-v0__r0",
+        "rev_num": 0,
+        "direction": "seed",
+        "difficulty_tier": 0,
+        "active_editable_files": [
+          "exp_loop/fidelity_rung.py",
+          "exp_loop/regression_guard.py",
+          "exp_loop/commit_manager.py"
+        ],
+        "scaffolded_modules": [],
+        "scaffolded_functions": {},
+        "edit_summary": "Initial composite seed task",
+        "pass_rate": "0/6",
+        "in_band": false,
+        "mean_reward": 0.0
+      },
+      {
+        "rev_id": "rsi-shape-budgeted-selfcheck-loop-v0__r1",
+        "rev_num": 1,
+        "direction": "easier",
+        "difficulty_tier": -1,
+        "active_editable_files": [
+          "exp_loop/regression_guard.py",
+          "exp_loop/commit_manager.py"
+        ],
+        "scaffolded_modules": [
+          "exp_loop/fidelity_rung.py"
+        ],
+        "scaffolded_functions": {},
+        "edit_summary": "Pre-built 1/3 coupled module(s) (exp_loop/fidelity_rung.py), isolating bottleneck `exp_loop/regression_guard.py, exp_loop/commit_manager.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+        "pass_rate": "untested",
+        "in_band": false,
+        "mean_reward": null
+      }
+    ],
+    "rsi-shape-causal-mpc-governor-v0": [
+      {
+        "rev_id": "rsi-shape-causal-mpc-governor-v0__r0",
+        "rev_num": 0,
+        "direction": "seed",
+        "difficulty_tier": 0,
+        "active_editable_files": [
+          "causal_gov/observer.py",
+          "causal_gov/cost_to_go.py",
+          "causal_gov/actuator.py"
+        ],
+        "scaffolded_modules": [],
+        "scaffolded_functions": {},
+        "edit_summary": "Initial composite seed task",
+        "pass_rate": "0/6",
+        "in_band": false,
+        "mean_reward": 0.0
+      },
+      {
+        "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+        "rev_num": 1,
+        "direction": "easier",
+        "difficulty_tier": -1,
+        "active_editable_files": [
+          "causal_gov/cost_to_go.py",
+          "causal_gov/actuator.py"
+        ],
+        "scaffolded_modules": [
+          "causal_gov/observer.py"
+        ],
+        "scaffolded_functions": {},
+        "edit_summary": "Pre-built 1/3 coupled module(s) (causal_gov/observer.py), isolating bottleneck `causal_gov/cost_to_go.py, causal_gov/actuator.py`; added `coupled_module_partial_edit` diagnostic focus",
+        "pass_rate": "2/6",
+        "in_band": true,
+        "mean_reward": 0.3333
+      }
+    ],
+    "rsi-shape-invariant-group-erm-v0": [
+      {
+        "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+        "rev_num": 0,
+        "direction": "seed",
+        "difficulty_tier": 0,
+        "active_editable_files": [
+          "inv_erm/representation.py",
+          "inv_erm/irm_solver.py",
+          "inv_erm/calibrator.py"
+        ],
+        "scaffolded_modules": [],
+        "scaffolded_functions": {},
+        "edit_summary": "Initial composite seed task",
+        "pass_rate": "3/6",
+        "in_band": true,
+        "mean_reward": 0.5
+      }
+    ],
+    "rsi-shape-surrogate-trust-opt-v0": [
+      {
+        "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+        "rev_num": 0,
+        "direction": "seed",
+        "difficulty_tier": 0,
+        "active_editable_files": [
+          "surrogate_opt/noise_filter.py",
+          "surrogate_opt/quadratic_model.py",
+          "surrogate_opt/trust_step.py"
+        ],
+        "scaffolded_modules": [],
+        "scaffolded_functions": {},
+        "edit_summary": "Initial composite seed task",
+        "pass_rate": "1/6",
+        "in_band": true,
+        "mean_reward": 0.1667
+      }
+    ],
+    "rsi-shape-tiled-logsumexp-autograd-v0": [
+      {
+        "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+        "rev_num": 0,
+        "direction": "seed",
+        "difficulty_tier": 0,
+        "active_editable_files": [
+          "tiled_attn/mask_tiles.py",
+          "tiled_attn/online_fwd.py",
+          "tiled_attn/tiled_bwd.py"
+        ],
+        "scaffolded_modules": [],
+        "scaffolded_functions": {},
+        "edit_summary": "Initial composite seed task",
+        "pass_rate": "5/6",
+        "in_band": true,
+        "mean_reward": 0.8333
+      }
+    ]
+  }
+}

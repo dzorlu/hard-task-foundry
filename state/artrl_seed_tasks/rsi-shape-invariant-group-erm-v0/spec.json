@@ -1,0 +1,10 @@
+{
+  "task_id": "rsi-shape-invariant-group-erm-v0",
+  "track": "OOD Generalization",
+  "editable_files": [
+    "inv_erm/representation.py",
+    "inv_erm/irm_solver.py",
+    "inv_erm/calibrator.py"
+  ],
+  "hardware": "cpu"
+}

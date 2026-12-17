@@ -641,7 +641,7 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
         f"| **Active Suite** | **`{tot_cal}`** | **`{tot_eval}`** | **`{tot_runs}`** | **`{tot_hard}`** | **{tot_sr}** | **{tot_br}** |"
     )
     t3_lines.append("")
-    t3_lines.append(": **Table 1.** Active suite evaluation on `Inkling 2 Mini`.")
+    t3_lines.append(": **Table 2.** Initial baseline evaluation of the 34-task Foundry suite on `Inkling 2 Mini`.")
 
     evo_pairs = [
         ("routed-moe-lora-kernel-v0", "routed-moe-lora-bwd-v1", "Fused bwd + mem"),
@@ -660,7 +660,7 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
         h_txt = f"`{hr['wins']}/{hr['n']}`" if hr["n"] else "`calibrated`"
         t4_lines.append(f"| `{s_id}` | {s_txt} | `{h_id}` | {h_txt} | {reason} |")
     t4_lines.append("")
-    t4_lines.append(": **Table 2.** Hardening solved forward seeds with backward, memory, and distributed invariants.")
+    t4_lines.append(": **Table 3.** Hardening solved forward seeds with backward, memory, and distributed invariants.")
 
     opus_lines: list[str] = []
     if opus_by_task:
@@ -683,7 +683,7 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
                 f"| `{tid}` | {t1_txt} | `{opr['wins']}/{opr['n']}` | `{max(opr['refs']):.2f} / 1.00` | {verdict_lbl} |"
             )
         opus_lines.append("")
-        opus_lines.append(": **Table 3.** Same-harness Tier-2 (`claude-opus-5-5`) escalation across hard and newly calibrated tasks.")
+        opus_lines.append(": **Table 4.** Same-harness Tier-2 (`claude-opus-5-5`) escalation across zero-solve tasks.")
 
     widget_html = build_sampled_widget_html(ov, uop_map, by_task)
     tables = {
@@ -691,6 +691,41 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
         "TABLE_2": "\n".join(t4_lines),
         "TABLE_3": "\n".join(opus_lines),
     }
+    artrl_res_p = ROOT / "state" / "rsi_campaign" / "artrl_hillclimb_results.json"
+    if artrl_res_p.is_file():
+        ares = json.loads(artrl_res_p.read_text(encoding="utf-8"))
+        models = ares.get("models") or {}
+        row_specs = [
+            ("base_inkling2_mini", "**Base `Inkling 2 Mini`**", "Untouched base"),
+            ("fixed_task_rl", "**Fixed-Task `RL`**", "Static seed pool"),
+            ("artrl_round_1", "**`ArtRL-HTF` Round 1**", "Online scaffolded pool"),
+            ("artrl_round_2", "**`ArtRL-HTF` Round 2**", "Online evolved pool"),
+        ]
+        t5_lines = [
+            "| Model | Training Tasks | `RSI-Exam` Mean | `CUDA Kernels` Solved | `RSI-Bench` Mean | `Foundry-6` Solved | Overall Solved | Submit Rate |",
+            "|---|---|---:|---:|---:|---:|---:|---:|",
+        ]
+        for m_key, m_lbl, train_desc in row_specs:
+            m = models.get(m_key)
+            if not m:
+                continue
+            suites = m.get("suites") or {}
+            rsi_exam_m = suites.get("rsi_exam", {}).get("mean_score_pct", 0.0)
+            cuda_s = suites.get("frontier_rsi_l4", {}).get("tasks_solved_pass_at_k", 0)
+            cuda_n = suites.get("frontier_rsi_l4", {}).get("num_tasks", 2)
+            scale_m = suites.get("scale_rsi", {}).get("mean_score_pct", 0.0)
+            htf6_s = suites.get("htf_heldout6", {}).get("tasks_solved_pass_at_k", 0)
+            htf6_n = suites.get("htf_heldout6", {}).get("num_tasks", 6)
+            tot_s = m.get("total_tasks_solved_pass_at_k", 0)
+            tot_n = m.get("total_tasks", 14)
+            sub_r = m.get("submit_rate_pct", 0.0)
+            t5_lines.append(
+                f"| {m_lbl} | {train_desc} | `{rsi_exam_m:.1f}%` | `{cuda_s}/{cuda_n}` | "
+                f"`{scale_m:.1f}%` | `{htf6_s}/{htf6_n}` | `{tot_s}/{tot_n}` | `{sub_r:.1f}%` |"
+            )
+        t5_lines.append("")
+        t5_lines.append(": **Table 5.** Closed-loop RL hillclimbing across four sealed executable RSI benchmark suites.")
+        tables["TABLE_4"] = "\n".join(t5_lines)
     return tables, widget_html
 
 

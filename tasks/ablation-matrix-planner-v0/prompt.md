@@ -6,8 +6,8 @@ Design and execute a multi-round parallel ablation study over four binary archit
 
 - `ablation_env.py` (read-only): Experiment simulator and dataclasses (`TrialRequest`, `TrialResult`, `AttributionReport`, `WinnerDecision`, `AblationRunner`, `run_ablation_session`, `ALL_CONFIGS`).
 - `baselines.py` (read-only): Reference naive baselines (unpaired random scheduler, naive group-mean attribution, raw in-distribution proxy selector).
-- `run_local.py` and `./val.sh` (read-only): Local validation harness on a development world.
-- Editable files (modify only these three files):
+- `run_local.py` and `./val.sh` (read-only): Visible experiment testbed for local self-checking.
+- Allowed editable modules (`ablation_lab/`):
   - `ablation_lab/scheduler.py`
   - `ablation_lab/attribution.py`
   - `ablation_lab/pareto_select.py`

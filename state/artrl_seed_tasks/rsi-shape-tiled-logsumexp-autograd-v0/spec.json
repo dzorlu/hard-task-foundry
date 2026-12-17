@@ -1,0 +1,10 @@
+{
+  "task_id": "rsi-shape-tiled-logsumexp-autograd-v0",
+  "track": "Kernels & Autograd",
+  "editable_files": [
+    "tiled_attn/mask_tiles.py",
+    "tiled_attn/online_fwd.py",
+    "tiled_attn/tiled_bwd.py"
+  ],
+  "hardware": "cpu"
+}

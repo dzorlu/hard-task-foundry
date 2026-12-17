@@ -1,0 +1,10 @@
+{
+  "task_id": "rsi-shape-surrogate-trust-opt-v0",
+  "track": "Autonomous Optimization",
+  "editable_files": [
+    "surrogate_opt/noise_filter.py",
+    "surrogate_opt/quadratic_model.py",
+    "surrogate_opt/trust_step.py"
+  ],
+  "hardware": "cpu"
+}

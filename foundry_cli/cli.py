@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Sequence
 
 from . import __version__
+from . import artrl
 from . import core
 from . import daemon
 from . import providers
@@ -144,6 +145,18 @@ def build_parser() -> argparse.ArgumentParser:
     sp_inst.add_argument("--project-dir", default="", help="Workspace project directory (default: parent of foundry root).")
     sp_inst.add_argument("--python", default=sys.executable, help="Python interpreter for the MCP server entry.")
     sp_inst.add_argument("--json", action="store_true")
+
+    sp_hc = sub.add_parser(
+        "hillclimb",
+        help="ArtRL-style closed-loop benchmark hillclimber: diagnose benchmark failure shapes, rewrite tasks online for mixed pass@k, and train via RL.",
+    )
+    sp_hc.add_argument("--init-seeds", action="store_true", help="Materialize and verify 13-gram-clean shape-matched 3-module RSI seed tasks.")
+    sp_hc.add_argument("--status", action="store_true", help="Show latest hillclimbing round metrics, in-band share, and task revision lineages.")
+    sp_hc.add_argument("--launch", action="store_true", help="Launch the Modal + free Tinker closed-loop ArtRL hillclimbing campaign.")
+    sp_hc.add_argument("--rounds", type=int, default=2, help="Closed-loop benchmark hillclimbing rounds (default: 2).")
+    sp_hc.add_argument("--steps-per-round", type=int, default=5, help="Online RL + adaptive task-rewriting steps per round (default: 5).")
+    sp_hc.add_argument("--group-size", type=int, default=6, help="Rollout group size k for mixed pass@k (default: 6).")
+    sp_hc.add_argument("--json", action="store_true")
 
     return p
 
@@ -417,6 +430,54 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"Installed Hard-Task Foundry ({res['target']}, scope={res['scope']}):")
             for fp in res["files_written"]:
                 print(f"  + {fp}")
+        return 0
+
+    if args.cmd == "hillclimb":
+        ext_root = root / "state" / "external_rsi_benchmarks"
+        bench_dirs = [
+            ext_root / "rsi_exam_1_0" / "tasks",
+            ext_root / "frontier-rsi" / "tasks",
+            ext_root / "scale_rsi_bench" / "tasks",
+        ]
+        guard = artrl.DecontaminationGuard.from_benchmark_dirs([d for d in bench_dirs if d.exists()])
+        seed_dir = root / "state" / "artrl_seed_tasks"
+        if args.init_seeds:
+            built = artrl.ensure_shape_matched_rsi_seed_tasks(seed_dir, decontam_guard=guard)
+            payload = {
+                "initialized_seeds": [d.name for d in built],
+                "benchmark_files_indexed": guard.indexed_files,
+                "decontamination_13gram_clean": True,
+            }
+            print(json.dumps(payload, indent=2) if args.json else f"Initialized {len(built)} clean 3-module RSI seed tasks in {seed_dir}")
+            return 0
+        if args.launch:
+            core.mine_candidates(root)
+            artrl.ensure_shape_matched_rsi_seed_tasks(seed_dir, decontam_guard=guard)
+            uv_bin = shutil.which("uv") or str(Path.home() / ".local" / "bin" / "uv")
+            cmd = [
+                uv_bin,
+                "run",
+                "--with",
+                "modal",
+                "modal",
+                "run",
+                str(root / "training" / "modal_artrl_hillclimb.py"),
+                "--rounds",
+                str(args.rounds),
+                "--steps-per-round",
+                str(args.steps_per_round),
+                "--group-size",
+                str(args.group_size),
+            ]
+            return subprocess.call(cmd)
+
+        res_p = root / "state" / "rsi_campaign" / "artrl_hillclimb_results.json"
+        summary = json.loads(res_p.read_text(encoding="utf-8")) if res_p.is_file() else {
+            "status": "ready",
+            "benchmark_files_indexed": guard.indexed_files,
+            "seed_tasks_dir": str(seed_dir),
+        }
+        print(json.dumps(summary, indent=2))
         return 0
 
     return 1

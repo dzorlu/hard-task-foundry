@@ -1,6 +1,7 @@
-"""Generate crisp 2x-Retina publication PNG (`pipeline_diagram.png`) for the Hard-Task Foundry blog post."""
+"""Generate crisp 2x-Retina publication PNG (`pipeline_diagram.png`) for the Hard-Task Foundry system design."""
 from __future__ import annotations
 
+import math
 import os
 import shutil
 from pathlib import Path
@@ -17,12 +18,17 @@ def load_font(path: str, size: int, index: int = 0) -> ImageFont.FreeTypeFont:
     return ImageFont.truetype(path, size=size, index=index)
 
 
-def draw_arrow(draw: ImageDraw.ImageDraw, p0: tuple[int, int], p1: tuple[int, int], color: str, width: int, head: int) -> None:
-    import math
+def draw_arrow(
+    draw: ImageDraw.ImageDraw,
+    p0: tuple[int, int],
+    p1: tuple[int, int],
+    color: str,
+    width: int,
+    head: int,
+) -> None:
     x0, y0 = p0
     x1, y1 = p1
     ang = math.atan2(y1 - y0, x1 - x0)
-    # Shorten line slightly so thick stroke doesn't poke past arrow tip
     sx1 = x1 - int(head * 0.55 * math.cos(ang))
     sy1 = y1 - int(head * 0.55 * math.sin(ang))
     draw.line([(x0, y0), (sx1, sy1)], fill=color, width=width)
@@ -36,24 +42,19 @@ def draw_arrow(draw: ImageDraw.ImageDraw, p0: tuple[int, int], p1: tuple[int, in
     draw.polygon(pts, fill=color)
 
 
-def draw_dashed_Orthogonal_feedback(
+def draw_dashed_feedback(
     draw: ImageDraw.ImageDraw,
-    x_start: int,
-    y_start: int,
-    y_mid: int,
-    x_end: int,
-    y_end: int,
+    waypoints: list[tuple[int, int]],
     color: str,
     width: int,
     dash: int,
     gap: int,
     head: int,
 ) -> None:
-    def dashed_seg(ax: int, ay: int, bx: int, by: int) -> None:
-        import math
+    for (ax, ay), (bx, by) in zip(waypoints[:-1], waypoints[1:]):
         dist = math.hypot(bx - ax, by - ay)
         if dist < 1:
-            return
+            continue
         ux, uy = (bx - ax) / dist, (by - ay) / dist
         pos = 0.0
         while pos < dist:
@@ -64,184 +65,261 @@ def draw_dashed_Orthogonal_feedback(
                 width=width,
             )
             pos += dash + gap
-
-    dashed_seg(x_start, y_start, x_start, y_mid)
-    dashed_seg(x_start, y_mid, x_end, y_mid)
-    dashed_seg(x_end, y_mid, x_end, y_end + head // 2)
+    (px, py), (tx, ty) = waypoints[-2], waypoints[-1]
+    ang = math.atan2(ty - py, tx - px)
+    a1 = ang + math.pi - 0.50
+    a2 = ang - math.pi + 0.50
     draw.polygon(
-        [(x_end, y_end), (x_end - int(head * 0.48), y_end + head), (x_end + int(head * 0.48), y_end + head)],
+        [
+            (tx, ty),
+            (int(tx + head * math.cos(a1)), int(ty + head * math.sin(a1))),
+            (int(tx + head * math.cos(a2)), int(ty + head * math.sin(a2))),
+        ],
         fill=color,
     )
 
 
 def build_png() -> Path:
-    S = 2  # Supersample factor on top of 2400x920 -> 4800x1840 drawn, Lanczos downsampled to 2400x920
-    W, H = 2400 * S, 845 * S
+    S = 2  # 4800x1800 drawn -> 2400x900 Lanczos Retina PNG
+    W, H = 2400 * S, 900 * S
     img = Image.new("RGB", (W, H), "#FAF9F5")
     draw = ImageDraw.Draw(img)
 
     helv_path = "/System/Library/Fonts/Helvetica.ttc"
     menlo_path = "/System/Library/Fonts/Menlo.ttc"
 
-    # Helvetica.ttc indices on macOS: 0=Regular, 1=Bold
-    f_hdr = load_font(helv_path, 33 * S, index=1)
-    f_sub = load_font(helv_path, 22 * S, index=0)
-    f_kicker = load_font(helv_path, 19 * S, index=1)
-    f_title = load_font(helv_path, 27 * S, index=1)
-    f_body = load_font(helv_path, 21 * S, index=0)
-    f_body_b = load_font(helv_path, 21 * S, index=1)
-    f_inner_t = load_font(helv_path, 21 * S, index=1)
-    f_inner_b = load_font(helv_path, 19 * S, index=0)
-    f_mono = load_font(menlo_path, 19 * S, index=0)
-    f_loop = load_font(helv_path, 21 * S, index=1)
+    f_hdr = load_font(helv_path, 32 * S, index=1)
+    f_sub = load_font(helv_path, 21 * S, index=0)
+    f_kicker = load_font(helv_path, 18 * S, index=1)
+    f_title = load_font(helv_path, 25 * S, index=1)
+    f_body = load_font(helv_path, 20 * S, index=0)
+    f_body_b = load_font(helv_path, 20 * S, index=1)
+    f_inner_t = load_font(helv_path, 20 * S, index=1)
+    f_inner_b = load_font(helv_path, 18 * S, index=0)
+    f_mono = load_font(menlo_path, 18 * S, index=0)
+    f_loop = load_font(helv_path, 20 * S, index=1)
 
-    # Subtle outer frame
     pad_o = 10 * S
-    draw.rounded_rectangle([pad_o, pad_o, W - pad_o, H - pad_o], radius=22 * S, fill="#FAF9F5", outline="#DCD8CC", width=2 * S)
+    draw.rounded_rectangle(
+        [pad_o, pad_o, W - pad_o, H - pad_o],
+        radius=22 * S,
+        fill="#FAF9F5",
+        outline="#DCD8CC",
+        width=2 * S,
+    )
 
-    # Top header
-    draw.text((48 * S, 36 * S), "Hard-Task Foundry: Turning Research Sessions Into GPU Benchmarks", fill="#18181B", font=f_hdr)
     draw.text(
-        (48 * S, 80 * S),
-        "Three extraction loops feed a multi-file task bundler, fresh-GPU reference verification, and configurable two-tier probing.",
+        (46 * S, 32 * S),
+        "Hard-Task Foundry + Online Task Rewriting: Closed-Loop Agentic RL Architecture",
+        fill="#18181B",
+        font=f_hdr,
+    )
+    draw.text(
+        (46 * S, 76 * S),
+        "Session-mined multi-file seeds evolve online to keep pass@k mixed while training in isolated sandboxes against blind RSI benchmarks.",
         fill="#52525B",
         font=f_sub,
     )
 
-    def card_with_accent(x0: int, y0: int, x1: int, y1: int, accent: str, bg: str = "#FFFFFF", border: str = "#D4D0C4") -> None:
-        # Soft drop shadow
+    def card_with_accent(
+        x0: int,
+        y0: int,
+        x1: int,
+        y1: int,
+        accent: str,
+        bg: str = "#FFFFFF",
+        border: str = "#D4D0C4",
+    ) -> None:
         draw.rounded_rectangle([x0 + 3 * S, y0 + 5 * S, x1 + 3 * S, y1 + 5 * S], radius=16 * S, fill="#ECEAE2")
         draw.rounded_rectangle([x0, y0, x1, y1], radius=16 * S, fill=bg, outline=border, width=2 * S)
-        # Left accent pill inside card
         draw.rounded_rectangle([x0 + 2 * S, y0 + 14 * S, x0 + 10 * S, y1 - 14 * S], radius=4 * S, fill=accent)
 
-    # ---------------- COLUMN 1: 3 EXTRACTION LOOPS ----------------
-    c1_x0, c1_x1 = 48 * S, 558 * S
-    loops = [
+    # ---------------- COLUMN 1: SESSION HARVESTING & VERSIONED POOL ----------------
+    c1_x0, c1_x1 = 46 * S, 566 * S
+    sources = [
         (
-            136 * S,
-            296 * S,
+            132 * S,
+            292 * S,
             "#0284C7",
-            "LOOP A · HUMAN CORRECTIONS",
-            "Session Steering & Pushback",
-            "Mine transcripts where you correct",
-            "model shortcuts or proxy drops",
+            "SOURCE A · LIVE CODING SESSIONS",
+            "User Pushbacks & Transcripts",
+            "Mine Gemini & Claude transcripts for",
+            "shortcut pushbacks and multi-file fixes",
         ),
         (
-            318 * S,
-            478 * S,
+            310 * S,
+            470 * S,
             "#0284C7",
-            "LOOP B · RESEARCH COMMITS",
-            "Repo Diffs & 2x2 Ablations",
-            "Pair naive/broken baselines with",
-            "working multi-file research commits",
+            "SOURCE B · RESEARCH COMMITS",
+            "Coupled 3-File Seed Tasks (r0)",
+            "Bundle 2-4 coupled files under shared",
+            "memory, latency, or accuracy budgets",
         ),
         (
-            500 * S,
-            660 * S,
-            "#7C3AED",
-            "LOOP C · TRACE FORENSICS",
-            "Blocked Hacks & Stumbles",
-            "Extract Tier-1 proxy collapses and",
-            "Tier-2 runtime bypass attempts",
+            488 * S,
+            664 * S,
+            "#0D9488",
+            "VERSIONED POOL · serve() / observe()",
+            "Two-Level Memory & Shape Router",
+            "Lineage (r0->r1->r2) + live in-band peers",
+            "Weight 5 failure shapes (train/dev only)",
         ),
     ]
-    for y0, y1, acc, kick, tit, l1, l2 in loops:
+    for y0, y1, acc, kick, tit, l1, l2 in sources:
         card_with_accent(c1_x0, y0, c1_x1, y1, acc)
-        lx = c1_x0 + 26 * S
+        lx = c1_x0 + 24 * S
         draw.text((lx, y0 + 16 * S), kick, fill=acc, font=f_kicker)
         draw.text((lx, y0 + 44 * S), tit, fill="#18181B", font=f_title)
-        draw.text((lx, y0 + 84 * S), l1, fill="#3F3F46", font=f_body)
-        draw.text((lx, y0 + 113 * S), l2, fill="#52525B", font=f_body)
+        draw.text((lx, y0 + 82 * S), l1, fill="#3F3F46", font=f_body)
+        draw.text((lx, y0 + 110 * S), l2, fill="#52525B", font=f_body)
 
-    # ---------------- COLUMNS 2-4: MAIN STAGES ----------------
-    st_y0, st_y1 = 148 * S, 648 * S
+    st_y0, st_y1 = 132 * S, 664 * S
 
-    # Stage 1: Compositional Bundler
-    c2_x0, c2_x1 = 648 * S, 1184 * S
-    card_with_accent(c2_x0, st_y0, c2_x1, st_y1, "#0D9488")
-    lx = c2_x0 + 28 * S
-    draw.text((lx, st_y0 + 24 * S), "1. COMPOSITIONAL BUNDLER", fill="#0F766E", font=f_kicker)
-    draw.text((lx, st_y0 + 58 * S), "Couple 2–4 Sub-Problems", fill="#18181B", font=f_title)
-    draw.text((lx, st_y0 + 104 * S), "• One shared memory / param / acc cap", fill="#27272A", font=f_body_b)
-    draw.text((lx, st_y0 + 140 * S), "• Local fix in file A breaks file B or C", fill="#3F3F46", font=f_body)
-    draw.text((lx, st_y0 + 182 * S), "compress.py + distill.py + io.py", fill="#0F766E", font=f_mono)
-    draw.text((lx, st_y0 + 214 * S), "mailbox.py + credit.py + trainer.py", fill="#0F766E", font=f_mono)
+    # ---------------- COLUMN 2: UNPRIVILEGED ROLLOUTS & TITO PPO ----------------
+    c2_x0, c2_x1 = 636 * S, 1172 * S
+    card_with_accent(c2_x0, st_y0, c2_x1, st_y1, "#059669")
+    lx = c2_x0 + 26 * S
+    draw.text((lx, st_y0 + 20 * S), "1. ISOLATED ROLLOUTS & TITO RL", fill="#047857", font=f_kicker)
+    draw.text((lx, st_y0 + 52 * S), "Parallel Unprivileged Sandboxes", fill="#18181B", font=f_title)
+    draw.text((lx, st_y0 + 94 * S), "• Runs as uid=1000 (zero oracle/tests)", fill="#27272A", font=f_body_b)
+    draw.text((lx, st_y0 + 128 * S), "• 5 tools + 50% budget submit nudge", fill="#3F3F46", font=f_body)
+    draw.text((lx, st_y0 + 162 * S), "• Salvages long turns (preserves CoT)", fill="#3F3F46", font=f_body)
+    draw.text((lx, st_y0 + 198 * S), "Binary {0, 1} outcome on submit only", fill="#047857", font=f_mono)
 
-    in_y0, in_y1 = st_y0 + 266 * S, st_y1 - 24 * S
-    draw.rounded_rectangle([c2_x0 + 22 * S, in_y0, c2_x1 - 22 * S, in_y1], radius=12 * S, fill="#F0FDFA", outline="#99F6E4", width=2 * S)
-    draw.text((lx + 8 * S, in_y0 + 18 * S), "Clean Baselines & Prompt Linter", fill="#115E59", font=f_inner_t)
-    draw.text((lx + 8 * S, in_y0 + 54 * S), "• Working competing baselines", fill="#134E4A", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 84 * S), "• Executable val.sh (zero BUG hints)", fill="#134E4A", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 114 * S), "• Open goal: zero recipes or cutoffs", fill="#134E4A", font=f_inner_b)
+    in_y0, in_y1 = st_y0 + 252 * S, st_y1 - 22 * S
+    draw.rounded_rectangle(
+        [c2_x0 + 20 * S, in_y0, c2_x1 - 20 * S, in_y1],
+        radius=12 * S,
+        fill="#ECFDF5",
+        outline="#A7F3D0",
+        width=2 * S,
+    )
+    draw.text((lx + 6 * S, in_y0 + 18 * S), "Mixed Group Filter -> TITO PPO", fill="#065F46", font=f_inner_t)
+    draw.text((lx + 6 * S, in_y0 + 54 * S), "• 1 <= passes <= k-1: strong gradient", fill="#064E3B", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 86 * S), "• Exact sampled token IDs & logprobs", fill="#064E3B", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 118 * S), "• 0/k or k/k: zero advantage -> rewrite", fill="#064E3B", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 150 * S), "• Updates LoRA weights online ($0 tier)", fill="#064E3B", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 184 * S), "• Never stalls waiting for task rewrites", fill="#064E3B", font=f_inner_b)
 
-    # Stage 2: Fresh GPU Reference Verification
-    c3_x0, c3_x1 = 1274 * S, 1794 * S
-    card_with_accent(c3_x0, st_y0, c3_x1, st_y1, "#059669")
-    lx = c3_x0 + 28 * S
-    draw.text((lx, st_y0 + 24 * S), "2. FRESH GPU VERIFIER GATE", fill="#047857", font=f_kicker)
-    draw.text((lx, st_y0 + 58 * S), "Verify Starter & Reference", fill="#18181B", font=f_title)
-    draw.text((lx, st_y0 + 104 * S), "• Starter workspace = 0.00", fill="#27272A", font=f_body_b)
-    draw.text((lx, st_y0 + 140 * S), "• 2-of-3 partial files = 0.00", fill="#3F3F46", font=f_body)
-    draw.text((lx, st_y0 + 176 * S), "• Reference commit = 1.00 (reachable)", fill="#27272A", font=f_body_b)
-    draw.text((lx, st_y0 + 212 * S), "• If ref fails -> htf fixes or rejects", fill="#52525B", font=f_body)
+    # ---------------- COLUMN 3: ASYNC TWO-AGENT TASK REWRITING ----------------
+    c3_x0, c3_x1 = 1242 * S, 1788 * S
+    card_with_accent(c3_x0, st_y0, c3_x1, st_y1, "#7C3AED")
+    lx = c3_x0 + 26 * S
+    draw.text((lx, st_y0 + 20 * S), "2. ASYNC TRACE-GUIDED REWRITING", fill="#6D28D9", font=f_kicker)
+    draw.text((lx, st_y0 + 52 * S), "Keep Tasks in Mixed pass@k Band", fill="#18181B", font=f_title)
+    draw.text((lx, st_y0 + 94 * S), "• 0/k All-Fail -> Easier Scaffolding:", fill="#27272A", font=f_body_b)
+    draw.text((lx, st_y0 + 126 * S), "  Pre-fills 2 of 3 files; isolates bottleneck", fill="#3F3F46", font=f_body)
+    draw.text((lx, st_y0 + 162 * S), "• k/k All-Pass -> Harder Tightening:", fill="#27272A", font=f_body_b)
+    draw.text((lx, st_y0 + 194 * S), "  Withdraws scaffold + adds domain edge", fill="#3F3F46", font=f_body)
 
-    draw.rounded_rectangle([c3_x0 + 22 * S, in_y0, c3_x1 - 22 * S, in_y1], radius=12 * S, fill="#ECFDF5", outline="#A7F3D0", width=2 * S)
-    draw.text((lx + 8 * S, in_y0 + 18 * S), "Isolated Clean-Room Grader", fill="#065F46", font=f_inner_t)
-    draw.text((lx + 8 * S, in_y0 + 54 * S), "• Copies editable files to fresh GPU", fill="#064E3B", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 84 * S), "• Unseen seeds & larger test scales", fill="#064E3B", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 114 * S), "• Speed, memory & anti-cheat hooks", fill="#064E3B", font=f_inner_b)
+    draw.rounded_rectangle(
+        [c3_x0 + 20 * S, in_y0, c3_x1 - 20 * S, in_y1],
+        radius=12 * S,
+        fill="#F5F3FF",
+        outline="#DDD6FE",
+        width=2 * S,
+    )
+    draw.text((lx + 6 * S, in_y0 + 18 * S), "Decoupled Blind Verifier + Replay Gate", fill="#5B21B6", font=f_inner_t)
+    draw.text((lx + 6 * S, in_y0 + 54 * S), "• Blind Verifier sees Env + Prompt ONLY", fill="#4C1D95", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 86 * S), "  (isolated from Oracle & rollout traces)", fill="#4C1D95", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 118 * S), "• Fresh container: Starter = 0, Oracle = 1", fill="#4C1D95", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 150 * S), "• Word-level 13-gram decontamination", fill="#4C1D95", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 184 * S), "• Up to 2 repair rounds or auto-rollback", fill="#4C1D95", font=f_inner_b)
 
-    # Stage 3: Configurable Two-Tier Probe & Export
-    c4_x0, c4_x1 = 1884 * S, 2352 * S
+    # ---------------- COLUMN 4: SEALED BLIND EXECUTABLE BENCHMARKS ----------------
+    c4_x0, c4_x1 = 1858 * S, 2354 * S
     card_with_accent(c4_x0, st_y0, c4_x1, st_y1, "#D97706")
-    lx = c4_x0 + 28 * S
-    draw.text((lx, st_y0 + 24 * S), "3. CONFIGURABLE 2-TIER PROBE", fill="#B45309", font=f_kicker)
-    draw.text((lx, st_y0 + 58 * S), "Tier 1: Fast / Cheap Model", fill="#18181B", font=f_title)
-    draw.text((lx, st_y0 + 98 * S), "Configurable model + offline GPU box", fill="#52525B", font=f_mono)
-    draw_arrow(draw, (lx + 10 * S, st_y0 + 136 * S), (lx + 10 * S, st_y0 + 165 * S), "#B45309", 4 * S, 13 * S)
-    draw.text((lx + 28 * S, st_y0 + 138 * S), "Only if Tier 1 = 0 (saves cost)", fill="#B45309", font=f_body_b)
-    draw.text((lx, st_y0 + 178 * S), "Tier 2: Stronger Validator", fill="#18181B", font=f_title)
-    draw.text((lx, st_y0 + 218 * S), "Same GPU container, tools & grader", fill="#3F3F46", font=f_body)
+    lx = c4_x0 + 26 * S
+    draw.text((lx, st_y0 + 20 * S), "3. BLIND RSI BENCHMARKS (T_eval)", fill="#B45309", font=f_kicker)
+    draw.text((lx, st_y0 + 52 * S), "Separate Verifier Containers", fill="#18181B", font=f_title)
+    draw.text((lx, st_y0 + 94 * S), "• RSI-Exam 1.0 (sealed hidden splits)", fill="#27272A", font=f_body_b)
+    draw.text((lx, st_y0 + 128 * S), "• Scale RSI-Bench (infra & graph search)", fill="#3F3F46", font=f_body)
+    draw.text((lx, st_y0 + 162 * S), "• CUDA Attention Kernels (fwd + bwd L4)", fill="#3F3F46", font=f_body)
+    draw.text((lx, st_y0 + 196 * S), "• Held-Out 3-File Foundry Suite", fill="#3F3F46", font=f_body)
 
-    draw.rounded_rectangle([c4_x0 + 22 * S, in_y0, c4_x1 - 22 * S, in_y1], radius=12 * S, fill="#FFFBEB", outline="#FDE68A", width=2 * S)
-    draw.text((lx + 8 * S, in_y0 + 18 * S), "Portable Benchmark Export", fill="#92400E", font=f_inner_t)
-    draw.text((lx + 8 * S, in_y0 + 54 * S), "• Uncapped 0.00 -> 1.00+ scoring", fill="#78350F", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 84 * S), "• Quarantines API / token cutoffs", fill="#78350F", font=f_inner_b)
-    draw.text((lx + 8 * S, in_y0 + 114 * S), "• Self-contained Harbor packages", fill="#78350F", font=f_inner_b)
+    draw.rounded_rectangle(
+        [c4_x0 + 20 * S, in_y0, c4_x1 - 20 * S, in_y1],
+        radius=12 * S,
+        fill="#FFFBEB",
+        outline="#FDE68A",
+        width=2 * S,
+    )
+    draw.text((lx + 6 * S, in_y0 + 18 * S), "Strict Zero-Leakage Evaluation", fill="#92400E", font=f_inner_t)
+    draw.text((lx + 6 * S, in_y0 + 54 * S), "• Only submitted artifact crosses over", fill="#78350F", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 86 * S), "• Zero T_eval traces fed to task router", fill="#78350F", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 118 * S), "• Hands-on code execution (no quizzes)", fill="#78350F", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 150 * S), "• Cheap CPU + L4 GPU sandboxes only", fill="#78350F", font=f_inner_b)
+    draw.text((lx + 6 * S, in_y0 + 184 * S), "• Portable Harbor export packages", fill="#78350F", font=f_inner_b)
 
     # ---------------- ARROWS ----------------
-    arr_col = "#0F766E"
-    draw_arrow(draw, (c1_x1 + 6 * S, 216 * S), (c2_x0 - 8 * S, 295 * S), arr_col, 4 * S, 18 * S)
-    draw_arrow(draw, (c1_x1 + 6 * S, 398 * S), (c2_x0 - 8 * S, 398 * S), arr_col, 4 * S, 18 * S)
-    draw_arrow(draw, (c1_x1 + 6 * S, 580 * S), (c2_x0 - 8 * S, 501 * S), arr_col, 4 * S, 18 * S)
+    draw_arrow(draw, ((c1_x0 + c1_x1) // 2, 294 * S), ((c1_x0 + c1_x1) // 2, 308 * S), "#0284C7", 4 * S, 13 * S)
+    draw_arrow(draw, ((c1_x0 + c1_x1) // 2, 472 * S), ((c1_x0 + c1_x1) // 2, 486 * S), "#0D9488", 4 * S, 13 * S)
 
-    draw_arrow(draw, (c2_x1 + 8 * S, 398 * S), (c3_x0 - 8 * S, 398 * S), arr_col, 5 * S, 20 * S)
-    draw_arrow(draw, (c3_x1 + 8 * S, 398 * S), (c4_x0 - 8 * S, 398 * S), arr_col, 5 * S, 20 * S)
+    def draw_orth_arrow(pts: list[tuple[int, int]], color: str, width: int, head: int) -> None:
+        for a, b in zip(pts[:-2], pts[1:-1]):
+            draw.line([a, b], fill=color, width=width)
+        draw_arrow(draw, pts[-2], pts[-1], color, width, head)
 
-    # Bottom Feedback Loop
-    fb_y = 732 * S
-    draw_dashed_Orthogonal_feedback(
+    # serve() arrow from Pool -> Rollouts
+    draw_arrow(draw, (c1_x1 + 6 * S, 576 * S), (c2_x0 - 8 * S, 420 * S), "#0D9488", 5 * S, 18 * S)
+    # 0/k or k/k arrow from Rollouts -> Async Rewriter
+    draw_arrow(draw, (c2_x1 + 8 * S, 398 * S), (c3_x0 - 8 * S, 398 * S), "#7C3AED", 5 * S, 18 * S)
+    # Orthogonal Checkpoints bridge from TITO PPO -> Blind Benchmarks (routed cleanly below cards, zero text overlap!)
+    ckpt_y = 698 * S
+    draw_orth_arrow(
+        [
+            ((c2_x0 + c2_x1) // 2, st_y1 + 6 * S),
+            ((c2_x0 + c2_x1) // 2, ckpt_y),
+            ((c4_x0 + c4_x1) // 2, ckpt_y),
+            ((c4_x0 + c4_x1) // 2, st_y1 + 8 * S),
+        ],
+        color="#059669",
+        width=4 * S,
+        head=17 * S,
+    )
+    ck_lbl = "Trained Policy Checkpoints (Zero T_eval Feedback)"
+    ck_bb = draw.textbbox((0, 0), ck_lbl, font=f_inner_b)
+    ck_w = ck_bb[2] - ck_bb[0]
+    ck_x = ((c3_x0 + c3_x1) // 2) + 30 * S
+    draw.rounded_rectangle(
+        [ck_x - 12 * S, ckpt_y - 16 * S, ck_x + ck_w + 12 * S, ckpt_y + 18 * S],
+        radius=7 * S,
+        fill="#ECFDF5",
+        outline="#A7F3D0",
+        width=2 * S,
+    )
+    draw.text((ck_x, ckpt_y - 11 * S), ck_lbl, fill="#065F46", font=f_inner_b)
+
+    # Bottom feedback loop: Hot-swap verified revisions r_{t+1} + train/dev failure-shape weights back into Versioned Pool
+    fb_y = 768 * S
+    draw_dashed_feedback(
         draw,
-        x_start=(c4_x0 + c4_x1) // 2,
-        y_start=st_y1 + 6 * S,
-        y_mid=fb_y,
-        x_end=(c1_x0 + c1_x1) // 2,
-        y_end=666 * S,
+        waypoints=[
+            ((c3_x0 + c3_x1) // 2 - 40 * S, st_y1 + 6 * S),
+            ((c3_x0 + c3_x1) // 2 - 40 * S, fb_y),
+            ((c1_x0 + c1_x1) // 2, fb_y),
+            ((c1_x0 + c1_x1) // 2, 670 * S),
+        ],
         color="#7C3AED",
         width=4 * S,
         dash=14 * S,
         gap=9 * S,
         head=18 * S,
     )
-    fb_label = "Closed-Loop Hardening: Feed solved seeds, blocked Tier-2 shortcuts, and single-proxy collapses back into Loop C & coupled v1 tasks"
+    fb_label = "Async Hot-Swap: Validated revisions (r1, r2, r3) + train/dev failure-shape weights return to Versioned Pool without stalling RL"
     bbox = draw.textbbox((0, 0), fb_label, font=f_loop)
     tw = bbox[2] - bbox[0]
-    tx = (W - tw) // 2 + 40 * S
-    draw.rounded_rectangle([tx - 16 * S, fb_y + 18 * S, tx + tw + 16 * S, fb_y + 58 * S], radius=8 * S, fill="#F5F3FF", outline="#DDD6FE", width=2 * S)
-    draw.text((tx, fb_y + 25 * S), fb_label, fill="#6D28D9", font=f_loop)
+    tx = (W - tw) // 2
+    draw.rounded_rectangle(
+        [tx - 18 * S, fb_y + 20 * S, tx + tw + 18 * S, fb_y + 58 * S],
+        radius=8 * S,
+        fill="#F5F3FF",
+        outline="#DDD6FE",
+        width=2 * S,
+    )
+    draw.text((tx, fb_y + 26 * S), fb_label, fill="#6D28D9", font=f_loop)
 
-    out = img.resize((2400, 845), Image.Resampling.LANCZOS)
+    out = img.resize((2400, 900), Image.Resampling.LANCZOS)
     dest = BLOG_DRAFT_DIR / "pipeline_diagram.png"
     dest.parent.mkdir(parents=True, exist_ok=True)
     out.save(dest, format="PNG", optimize=True)
@@ -251,9 +329,9 @@ def build_png() -> Path:
         shutil.copy2(dest, BLOG_SITE_DIR / "pipeline_diagram.png")
     if ARTIFACT_DIR is not None and ARTIFACT_DIR.exists():
         shutil.copy2(dest, ARTIFACT_DIR / "pipeline_diagram.png")
-    print(f"Wrote {dest} ({dest.stat().st_size // 1024} KB)")
     return dest
 
 
 if __name__ == "__main__":
-    build_png()
+    p = build_png()
+    print("Wrote Retina PNG:", p)

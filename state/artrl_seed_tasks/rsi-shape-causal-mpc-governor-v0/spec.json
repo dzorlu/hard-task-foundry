@@ -1,0 +1,10 @@
+{
+  "task_id": "rsi-shape-causal-mpc-governor-v0",
+  "track": "Causal Control & RL",
+  "editable_files": [
+    "causal_gov/observer.py",
+    "causal_gov/cost_to_go.py",
+    "causal_gov/actuator.py"
+  ],
+  "hardware": "cpu"
+}
