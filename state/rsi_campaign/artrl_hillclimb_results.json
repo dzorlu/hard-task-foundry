@@ -18,11 +18,11 @@
     ],
     "rejected": {
       "cl-hybrid-poison-gate-v0": "single_file_skipped",
-      "inkling-hs-settled-cache-v0": "13-gram contamination detected (10 overlaps): ['self w_up weight float g torch tanh f linear qn self w_g weight', 'f linear vn self w_k weight float p 2 dim 1 q f']"
+      "inkling-hs-settled-cache-v0": "13-gram contamination detected (10 overlaps): ['init constant_ self w_alpha bias 1 5 nn init zeros_ self w_beta weight', 'weight float k f normalize f linear vn self w_k weight flo"
     }
   },
   "config": {
-    "rounds": 2,
+    "rounds": 3,
     "steps_per_round": 3,
     "tasks_per_step": 2,
     "group_size": 6,
@@ -47,7 +47,7 @@
       "checkpoint": "tinker://8f3ae8fb-57f1-529c-a54a-8e6e2c985a5e:train:0/sampler_weights/htf-artrl-v3-r1",
       "total_tasks": 14,
       "total_tasks_solved_pass_at_k": 4,
-      "overall_mean_score_pct": 12.1,
+      "overall_mean_score_pct": 14.7,
       "submit_rate_pct": 57.1,
       "suites": {
         "rsi_exam": {
@@ -96,7 +96,7 @@
         "frontier_rsi_l4": {
           "num_tasks": 2,
           "tasks_solved_pass_at_k": 1,
-          "mean_score_pct": 50.0,
+          "mean_score_pct": 68.2,
           "tasks": {
             "kernel-causal-attention": {
               "avg_score": 1.0,
@@ -108,12 +108,12 @@
               ]
             },
             "kernel-masked-attention": {
-              "avg_score": 0.0,
-              "max_score": 0.0,
+              "avg_score": 0.364,
+              "max_score": 0.364,
               "pass_at_k": false,
               "submit_rate": 1.0,
               "rewards": [
-                0.0
+                0.364
               ]
             }
           }
@@ -210,8 +210,8 @@
       "tag": "artrl_round_2",
       "checkpoint": "tinker://f1e496fb-4702-5ae2-ba3a-c0e9f82aa727:train:0/sampler_weights/htf-artrl-v3-r2",
       "total_tasks": 14,
-      "total_tasks_solved_pass_at_k": 2,
-      "overall_mean_score_pct": 11.01,
+      "total_tasks_solved_pass_at_k": 3,
+      "overall_mean_score_pct": 18.15,
       "submit_rate_pct": 35.7,
       "suites": {
         "rsi_exam": {
@@ -259,8 +259,8 @@
         },
         "frontier_rsi_l4": {
           "num_tasks": 2,
-          "tasks_solved_pass_at_k": 1,
-          "mean_score_pct": 50.0,
+          "tasks_solved_pass_at_k": 2,
+          "mean_score_pct": 100.0,
           "tasks": {
             "kernel-causal-attention": {
               "avg_score": 1.0,
@@ -272,12 +272,12 @@
               ]
             },
             "kernel-masked-attention": {
-              "avg_score": 0.0,
-              "max_score": 0.0,
-              "pass_at_k": false,
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
               "submit_rate": 1.0,
               "rewards": [
-                0.0
+                1.0
               ]
             }
           }
@@ -370,12 +370,176 @@
         }
       }
     },
+    "artrl_round_3": {
+      "tag": "artrl_round_3",
+      "checkpoint": "tinker://e2bd2fff-64b2-536b-b4a6-25ca8eebf52f:train:0/sampler_weights/htf-artrl-v3-r3",
+      "total_tasks": 14,
+      "total_tasks_solved_pass_at_k": 4,
+      "overall_mean_score_pct": 21.76,
+      "submit_rate_pct": 78.6,
+      "suites": {
+        "rsi_exam": {
+          "num_tasks": 4,
+          "tasks_solved_pass_at_k": 2,
+          "mean_score_pct": 16.52,
+          "tasks": {
+            "bbo_noisy_continuous": {
+              "avg_score": 0.1557,
+              "max_score": 0.1557,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.1557
+              ]
+            },
+            "ems_causal_strategy": {
+              "avg_score": 0.5051,
+              "max_score": 0.5051,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.5051
+              ]
+            },
+            "johnson1991_leighton_graph_coloring": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "population_structure_robust_amr_prediction": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        },
+        "frontier_rsi_l4": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 2,
+          "mean_score_pct": 100.0,
+          "tasks": {
+            "kernel-causal-attention": {
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                1.0
+              ]
+            },
+            "kernel-masked-attention": {
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
+              "submit_rate": 1.0,
+              "rewards": [
+                1.0
+              ]
+            }
+          }
+        },
+        "scale_rsi": {
+          "num_tasks": 2,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 19.27,
+          "tasks": {
+            "online-feature-scheduling": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "projected-graph-navigation": {
+              "avg_score": 0.3854,
+              "max_score": 0.3854,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.3854
+              ]
+            }
+          }
+        },
+        "htf_heldout6": {
+          "num_tasks": 6,
+          "tasks_solved_pass_at_k": 0,
+          "mean_score_pct": 0.0,
+          "tasks": {
+            "baby-inkling-nocot-deep-hs-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "cl-online-feedback-plasticity-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "inkling2-cp-tp-fsdp2-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 0.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "moe-warmgraft-sv2-opd-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "scaling-laws-discovery-v0": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            },
+            "weight-edit-midlayer-ttt-v1": {
+              "avg_score": 0.0,
+              "max_score": 0.0,
+              "pass_at_k": false,
+              "submit_rate": 1.0,
+              "rewards": [
+                0.0
+              ]
+            }
+          }
+        }
+      }
+    },
     "base_inkling2_mini": {
       "tag": "base_inkling2_mini",
       "checkpoint": "tinker://da8df2cb-fa75-5f82-b5d5-4620438a5111:train:0/sampler_weights/htf-preflight-ready",
       "total_tasks": 14,
-      "total_tasks_solved_pass_at_k": 3,
-      "overall_mean_score_pct": 11.87,
+      "total_tasks_solved_pass_at_k": 4,
+      "overall_mean_score_pct": 19.01,
       "submit_rate_pct": 42.9,
       "suites": {
         "rsi_exam": {
@@ -423,8 +587,8 @@
         },
         "frontier_rsi_l4": {
           "num_tasks": 2,
-          "tasks_solved_pass_at_k": 1,
-          "mean_score_pct": 50.0,
+          "tasks_solved_pass_at_k": 2,
+          "mean_score_pct": 100.0,
           "tasks": {
             "kernel-causal-attention": {
               "avg_score": 1.0,
@@ -436,12 +600,12 @@
               ]
             },
             "kernel-masked-attention": {
-              "avg_score": 0.0,
-              "max_score": 0.0,
-              "pass_at_k": false,
+              "avg_score": 1.0,
+              "max_score": 1.0,
+              "pass_at_k": true,
               "submit_rate": 1.0,
               "rewards": [
-                0.0
+                1.0
               ]
             }
           }
@@ -540,7 +704,7 @@
       "total_tasks": 14,
       "total_tasks_solved_pass_at_k": 4,
       "overall_mean_score_pct": 13.75,
-      "submit_rate_pct": 57.1,
+      "submit_rate_pct": 50.0,
       "suites": {
         "rsi_exam": {
           "num_tasks": 4,
@@ -603,7 +767,7 @@
               "avg_score": 0.0,
               "max_score": 0.0,
               "pass_at_k": false,
-              "submit_rate": 1.0,
+              "submit_rate": 0.0,
               "rewards": [
                 0.0
               ]
@@ -707,63 +871,91 @@
       "coupled_module_partial_edit": 0.2,
       "baseline_inertia_local_tweak": 0.2
     },
-    "step_5_train_only": {
+    "step_7_train_only": {
       "total_rollouts": 12,
-      "passed_rollouts": 4,
-      "failed_rollouts": 8,
+      "passed_rollouts": 2,
+      "failed_rollouts": 10,
       "failure_shape_counts": {
-        "unsubmitted_budget_overrun": 3,
-        "proxy_overfit_generalization_gap": 2,
+        "unsubmitted_budget_overrun": 0,
+        "proxy_overfit_generalization_gap": 8,
+        "autograd_numerical_mask_failure": 2,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 0
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.0298,
+        "proxy_overfit_generalization_gap": 0.7106,
+        "autograd_numerical_mask_failure": 0.2,
+        "coupled_module_partial_edit": 0.0298,
+        "baseline_inertia_local_tweak": 0.0298
+      },
+      "dominant_shapes": [
+        "proxy_overfit_generalization_gap",
+        "autograd_numerical_mask_failure"
+      ],
+      "per_benchmark": {
+        "train_pool": {
+          "total": 12,
+          "passed": 2
+        }
+      }
+    },
+    "step_8_train_only": {
+      "total_rollouts": 24,
+      "passed_rollouts": 7,
+      "failed_rollouts": 17,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 0,
+        "proxy_overfit_generalization_gap": 14,
         "autograd_numerical_mask_failure": 3,
         "coupled_module_partial_edit": 0,
         "baseline_inertia_local_tweak": 0
       },
       "shape_weights": {
-        "unsubmitted_budget_overrun": 0.3436,
-        "proxy_overfit_generalization_gap": 0.241,
-        "autograd_numerical_mask_failure": 0.3436,
-        "coupled_module_partial_edit": 0.0359,
-        "baseline_inertia_local_tweak": 0.0359
+        "unsubmitted_budget_overrun": 0.0187,
+        "proxy_overfit_generalization_gap": 0.7653,
+        "autograd_numerical_mask_failure": 0.1787,
+        "coupled_module_partial_edit": 0.0187,
+        "baseline_inertia_local_tweak": 0.0187
       },
       "dominant_shapes": [
-        "unsubmitted_budget_overrun",
-        "autograd_numerical_mask_failure",
-        "proxy_overfit_generalization_gap"
-      ],
-      "per_benchmark": {
-        "train_pool": {
-          "total": 12,
-          "passed": 4
-        }
-      }
-    },
-    "step_6_train_only": {
-      "total_rollouts": 24,
-      "passed_rollouts": 9,
-      "failed_rollouts": 15,
-      "failure_shape_counts": {
-        "unsubmitted_budget_overrun": 4,
-        "proxy_overfit_generalization_gap": 5,
-        "autograd_numerical_mask_failure": 6,
-        "coupled_module_partial_edit": 0,
-        "baseline_inertia_local_tweak": 0
-      },
-      "shape_weights": {
-        "unsubmitted_budget_overrun": 0.2597,
-        "proxy_overfit_generalization_gap": 0.3194,
-        "autograd_numerical_mask_failure": 0.3791,
-        "coupled_module_partial_edit": 0.0209,
-        "baseline_inertia_local_tweak": 0.0209
-      },
-      "dominant_shapes": [
-        "autograd_numerical_mask_failure",
         "proxy_overfit_generalization_gap",
-        "unsubmitted_budget_overrun"
+        "autograd_numerical_mask_failure"
       ],
       "per_benchmark": {
         "train_pool": {
           "total": 24,
-          "passed": 9
+          "passed": 7
+        }
+      }
+    },
+    "step_9_train_only": {
+      "total_rollouts": 36,
+      "passed_rollouts": 12,
+      "failed_rollouts": 24,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 2,
+        "proxy_overfit_generalization_gap": 18,
+        "autograd_numerical_mask_failure": 4,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 0
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.0913,
+        "proxy_overfit_generalization_gap": 0.7126,
+        "autograd_numerical_mask_failure": 0.1689,
+        "coupled_module_partial_edit": 0.0136,
+        "baseline_inertia_local_tweak": 0.0136
+      },
+      "dominant_shapes": [
+        "proxy_overfit_generalization_gap",
+        "autograd_numerical_mask_failure",
+        "unsubmitted_budget_overrun"
+      ],
+      "per_benchmark": {
+        "train_pool": {
+          "total": 36,
+          "passed": 12
         }
       }
     }
@@ -771,26 +963,26 @@
   "blind_eval_failure_diagnostics": {
     "artrl_round_1": {
       "total_rollouts": 14,
-      "passed_rollouts": 4,
-      "failed_rollouts": 10,
+      "passed_rollouts": 5,
+      "failed_rollouts": 9,
       "failure_shape_counts": {
         "unsubmitted_budget_overrun": 6,
         "proxy_overfit_generalization_gap": 1,
-        "autograd_numerical_mask_failure": 2,
+        "autograd_numerical_mask_failure": 1,
         "coupled_module_partial_edit": 0,
         "baseline_inertia_local_tweak": 1
       },
       "shape_weights": {
-        "unsubmitted_budget_overrun": 0.5404,
-        "proxy_overfit_generalization_gap": 0.1149,
-        "autograd_numerical_mask_failure": 0.2,
-        "coupled_module_partial_edit": 0.0298,
-        "baseline_inertia_local_tweak": 0.1149
+        "unsubmitted_budget_overrun": 0.5907,
+        "proxy_overfit_generalization_gap": 0.1256,
+        "autograd_numerical_mask_failure": 0.1256,
+        "coupled_module_partial_edit": 0.0326,
+        "baseline_inertia_local_tweak": 0.1256
       },
       "dominant_shapes": [
         "unsubmitted_budget_overrun",
-        "autograd_numerical_mask_failure",
         "proxy_overfit_generalization_gap",
+        "autograd_numerical_mask_failure",
         "baseline_inertia_local_tweak"
       ],
       "per_benchmark": {
@@ -808,74 +1000,117 @@
         },
         "frontier_rsi_l4": {
           "total": 2,
-          "passed": 1
+          "passed": 2
         }
       }
     },
     "artrl_round_2": {
       "total_rollouts": 14,
-      "passed_rollouts": 2,
-      "failed_rollouts": 12,
-      "failure_shape_counts": {
-        "unsubmitted_budget_overrun": 9,
-        "proxy_overfit_generalization_gap": 1,
-        "autograd_numerical_mask_failure": 2,
-        "coupled_module_partial_edit": 0,
-        "baseline_inertia_local_tweak": 0
-      },
-      "shape_weights": {
-        "unsubmitted_budget_overrun": 0.68,
-        "proxy_overfit_generalization_gap": 0.0982,
-        "autograd_numerical_mask_failure": 0.1709,
-        "coupled_module_partial_edit": 0.0255,
-        "baseline_inertia_local_tweak": 0.0255
-      },
-      "dominant_shapes": [
-        "unsubmitted_budget_overrun",
-        "autograd_numerical_mask_failure",
-        "proxy_overfit_generalization_gap"
-      ],
-      "per_benchmark": {
-        "htf_heldout6": {
-          "total": 6,
-          "passed": 0
-        },
-        "scale_rsi": {
-          "total": 2,
-          "passed": 0
-        },
-        "rsi_exam": {
-          "total": 4,
-          "passed": 1
-        },
-        "frontier_rsi_l4": {
-          "total": 2,
-          "passed": 1
-        }
-      }
-    },
-    "base_inkling2_mini": {
-      "total_rollouts": 14,
       "passed_rollouts": 3,
       "failed_rollouts": 11,
       "failure_shape_counts": {
-        "unsubmitted_budget_overrun": 8,
+        "unsubmitted_budget_overrun": 9,
         "proxy_overfit_generalization_gap": 1,
-        "autograd_numerical_mask_failure": 2,
+        "autograd_numerical_mask_failure": 1,
         "coupled_module_partial_edit": 0,
         "baseline_inertia_local_tweak": 0
       },
       "shape_weights": {
-        "unsubmitted_budget_overrun": 0.6549,
+        "unsubmitted_budget_overrun": 0.7333,
         "proxy_overfit_generalization_gap": 0.1059,
-        "autograd_numerical_mask_failure": 0.1843,
+        "autograd_numerical_mask_failure": 0.1059,
         "coupled_module_partial_edit": 0.0275,
         "baseline_inertia_local_tweak": 0.0275
       },
       "dominant_shapes": [
         "unsubmitted_budget_overrun",
+        "proxy_overfit_generalization_gap",
+        "autograd_numerical_mask_failure"
+      ],
+      "per_benchmark": {
+        "rsi_exam": {
+          "total": 4,
+          "passed": 1
+        },
+        "scale_rsi": {
+          "total": 2,
+          "passed": 0
+        },
+        "htf_heldout6": {
+          "total": 6,
+          "passed": 0
+        },
+        "frontier_rsi_l4": {
+          "total": 2,
+          "passed": 2
+        }
+      }
+    },
+    "artrl_round_3": {
+      "total_rollouts": 14,
+      "passed_rollouts": 5,
+      "failed_rollouts": 9,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 3,
+        "proxy_overfit_generalization_gap": 4,
+        "autograd_numerical_mask_failure": 1,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 1
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.3116,
+        "proxy_overfit_generalization_gap": 0.4047,
+        "autograd_numerical_mask_failure": 0.1256,
+        "coupled_module_partial_edit": 0.0326,
+        "baseline_inertia_local_tweak": 0.1256
+      },
+      "dominant_shapes": [
+        "proxy_overfit_generalization_gap",
+        "unsubmitted_budget_overrun",
         "autograd_numerical_mask_failure",
-        "proxy_overfit_generalization_gap"
+        "baseline_inertia_local_tweak"
+      ],
+      "per_benchmark": {
+        "rsi_exam": {
+          "total": 4,
+          "passed": 2
+        },
+        "scale_rsi": {
+          "total": 2,
+          "passed": 1
+        },
+        "htf_heldout6": {
+          "total": 6,
+          "passed": 0
+        },
+        "frontier_rsi_l4": {
+          "total": 2,
+          "passed": 2
+        }
+      }
+    },
+    "base_inkling2_mini": {
+      "total_rollouts": 14,
+      "passed_rollouts": 4,
+      "failed_rollouts": 10,
+      "failure_shape_counts": {
+        "unsubmitted_budget_overrun": 8,
+        "proxy_overfit_generalization_gap": 1,
+        "autograd_numerical_mask_failure": 1,
+        "coupled_module_partial_edit": 0,
+        "baseline_inertia_local_tweak": 0
+      },
+      "shape_weights": {
+        "unsubmitted_budget_overrun": 0.7106,
+        "proxy_overfit_generalization_gap": 0.1149,
+        "autograd_numerical_mask_failure": 0.1149,
+        "coupled_module_partial_edit": 0.0298,
+        "baseline_inertia_local_tweak": 0.0298
+      },
+      "dominant_shapes": [
+        "unsubmitted_budget_overrun",
+        "proxy_overfit_generalization_gap",
+        "autograd_numerical_mask_failure"
       ],
       "per_benchmark": {
         "rsi_exam": {
@@ -892,7 +1127,7 @@
         },
         "frontier_rsi_l4": {
           "total": 2,
-          "passed": 1
+          "passed": 2
         }
       }
     },
@@ -901,36 +1136,36 @@
       "passed_rollouts": 4,
       "failed_rollouts": 10,
       "failure_shape_counts": {
-        "unsubmitted_budget_overrun": 6,
+        "unsubmitted_budget_overrun": 7,
         "proxy_overfit_generalization_gap": 0,
-        "autograd_numerical_mask_failure": 2,
+        "autograd_numerical_mask_failure": 1,
         "coupled_module_partial_edit": 0,
         "baseline_inertia_local_tweak": 2
       },
       "shape_weights": {
-        "unsubmitted_budget_overrun": 0.5404,
+        "unsubmitted_budget_overrun": 0.6255,
         "proxy_overfit_generalization_gap": 0.0298,
-        "autograd_numerical_mask_failure": 0.2,
+        "autograd_numerical_mask_failure": 0.1149,
         "coupled_module_partial_edit": 0.0298,
         "baseline_inertia_local_tweak": 0.2
       },
       "dominant_shapes": [
         "unsubmitted_budget_overrun",
-        "autograd_numerical_mask_failure",
-        "baseline_inertia_local_tweak"
+        "baseline_inertia_local_tweak",
+        "autograd_numerical_mask_failure"
       ],
       "per_benchmark": {
-        "htf_heldout6": {
-          "total": 6,
-          "passed": 0
+        "rsi_exam": {
+          "total": 4,
+          "passed": 3
         },
         "scale_rsi": {
           "total": 2,
           "passed": 0
         },
-        "rsi_exam": {
-          "total": 4,
-          "passed": 3
+        "htf_heldout6": {
+          "total": 6,
+          "passed": 0
         },
         "frontier_rsi_l4": {
           "total": 2,
@@ -1479,6 +1714,312 @@
         "baseline_inertia_local_tweak": 0.0209
       },
       "sec": 1088.73
+    },
+    {
+      "round": 3,
+      "step": 7,
+      "lr": 1.01e-05,
+      "ppo_datums": 58,
+      "trained_tokens": 22218,
+      "groups": [
+        {
+          "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+          "base_task_id": "rsi-shape-invariant-group-erm-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 2,
+          "submitted": 6,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0
+          ],
+          "pool_action": "keep_in_band"
+        },
+        {
+          "rev_id": "rsi-shape-surrogate-trust-opt-v0__r0",
+          "base_task_id": "rsi-shape-surrogate-trust-opt-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 0,
+          "submitted": 6,
+          "group_size": 6,
+          "in_band": false,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "queued_easier_rewrite"
+        }
+      ],
+      "rewrites": [
+        {
+          "step_idx": 7,
+          "base_task_id": "rsi-shape-surrogate-trust-opt-v0",
+          "from_rev": "rsi-shape-surrogate-trust-opt-v0__r0",
+          "direction": "easier",
+          "accepted": true,
+          "to_rev": "rsi-shape-surrogate-trust-opt-v0__r1",
+          "edit_summary": "Pre-built 1/3 coupled module(s) (surrogate_opt/noise_filter.py), isolating bottleneck `surrogate_opt/quadratic_model.py, surrogate_opt/trust_step.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+          "gate_report": {
+            "accepted": true,
+            "errors": [],
+            "prompt_words": 137,
+            "nop_reward": 0.0,
+            "oracle_reward": 1.0,
+            "decontamination": {
+              "clean": true,
+              "n": 13,
+              "overlap_count": 0,
+              "sample_overlaps": []
+            },
+            "repair_round": 0
+          }
+        }
+      ],
+      "peer_memory": {
+        "evaluated_peers": 3,
+        "in_band_peers": 3,
+        "in_band_share": 1.0,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 11.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+            "target_shape": "coupled_module_partial_edit",
+            "active_editable_count": 2,
+            "difficulty_tier": -1,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.0298,
+        "proxy_overfit_generalization_gap": 0.7106,
+        "autograd_numerical_mask_failure": 0.2,
+        "coupled_module_partial_edit": 0.0298,
+        "baseline_inertia_local_tweak": 0.0298
+      },
+      "sec": 1280.93
+    },
+    {
+      "round": 3,
+      "step": 8,
+      "lr": 8.5e-06,
+      "ppo_datums": 59,
+      "trained_tokens": 24181,
+      "groups": [
+        {
+          "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+          "base_task_id": "rsi-shape-causal-mpc-governor-v0",
+          "difficulty_tier": -1,
+          "active_editable_count": 2,
+          "passes": 5,
+          "submitted": 6,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            1.0,
+            1.0,
+            0.0,
+            1.0,
+            1.0,
+            1.0
+          ],
+          "pool_action": "keep_in_band"
+        },
+        {
+          "rev_id": "rsi-shape-budgeted-selfcheck-loop-v0__r1",
+          "base_task_id": "rsi-shape-budgeted-selfcheck-loop-v0",
+          "difficulty_tier": -1,
+          "active_editable_count": 2,
+          "passes": 0,
+          "submitted": 6,
+          "group_size": 6,
+          "in_band": false,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0
+          ],
+          "pool_action": "queued_easier_rewrite"
+        }
+      ],
+      "rewrites": [
+        {
+          "step_idx": 8,
+          "base_task_id": "rsi-shape-budgeted-selfcheck-loop-v0",
+          "from_rev": "rsi-shape-budgeted-selfcheck-loop-v0__r1",
+          "direction": "easier",
+          "accepted": true,
+          "to_rev": "rsi-shape-budgeted-selfcheck-loop-v0__r2",
+          "edit_summary": "Pre-built 2/3 coupled module(s) (exp_loop/fidelity_rung.py, exp_loop/regression_guard.py), isolating bottleneck `exp_loop/commit_manager.py`; pre-built 1 helper hook(s) in `exp_loop/commit_manager.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+          "gate_report": {
+            "accepted": true,
+            "errors": [],
+            "prompt_words": 138,
+            "nop_reward": 0.0,
+            "oracle_reward": 1.0,
+            "decontamination": {
+              "clean": true,
+              "n": 13,
+              "overlap_count": 0,
+              "sample_overlaps": []
+            },
+            "repair_round": 0
+          }
+        }
+      ],
+      "peer_memory": {
+        "evaluated_peers": 3,
+        "in_band_peers": 3,
+        "in_band_share": 1.0,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 10.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+            "target_shape": "coupled_module_partial_edit",
+            "active_editable_count": 2,
+            "difficulty_tier": -1,
+            "pass_rate": "5/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.0187,
+        "proxy_overfit_generalization_gap": 0.7653,
+        "autograd_numerical_mask_failure": 0.1787,
+        "coupled_module_partial_edit": 0.0187,
+        "baseline_inertia_local_tweak": 0.0187
+      },
+      "sec": 1255.15
+    },
+    {
+      "round": 3,
+      "step": 9,
+      "lr": 8e-06,
+      "ppo_datums": 110,
+      "trained_tokens": 39590,
+      "groups": [
+        {
+          "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+          "base_task_id": "rsi-shape-invariant-group-erm-v0",
+          "difficulty_tier": 0,
+          "active_editable_count": 3,
+          "passes": 3,
+          "submitted": 6,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            1.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0
+          ],
+          "pool_action": "keep_in_band"
+        },
+        {
+          "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+          "base_task_id": "rsi-shape-causal-mpc-governor-v0",
+          "difficulty_tier": -1,
+          "active_editable_count": 2,
+          "passes": 2,
+          "submitted": 4,
+          "group_size": 6,
+          "in_band": true,
+          "group_rewards": [
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            1.0
+          ],
+          "pool_action": "keep_in_band"
+        }
+      ],
+      "rewrites": [],
+      "peer_memory": {
+        "evaluated_peers": 3,
+        "in_band_peers": 3,
+        "in_band_share": 1.0,
+        "target_active_editable_files": 3,
+        "median_in_band_turns": 10.0,
+        "peer_anchors": [
+          {
+            "rev_id": "rsi-shape-causal-mpc-governor-v0__r1",
+            "target_shape": "coupled_module_partial_edit",
+            "active_editable_count": 2,
+            "difficulty_tier": -1,
+            "pass_rate": "2/6"
+          },
+          {
+            "rev_id": "rsi-shape-invariant-group-erm-v0__r0",
+            "target_shape": "proxy_overfit_generalization_gap",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "3/6"
+          },
+          {
+            "rev_id": "rsi-shape-tiled-logsumexp-autograd-v0__r0",
+            "target_shape": "autograd_numerical_mask_failure",
+            "active_editable_count": 3,
+            "difficulty_tier": 0,
+            "pass_rate": "5/6"
+          }
+        ]
+      },
+      "train_only_shape_weights": {
+        "unsubmitted_budget_overrun": 0.0913,
+        "proxy_overfit_generalization_gap": 0.7126,
+        "autograd_numerical_mask_failure": 0.1689,
+        "coupled_module_partial_edit": 0.0136,
+        "baseline_inertia_local_tweak": 0.0136
+      },
+      "sec": 1333.8
     }
   ],
   "rewrite_events": [
@@ -1586,6 +2127,52 @@
         "accepted": true,
         "errors": [],
         "prompt_words": 398,
+        "nop_reward": 0.0,
+        "oracle_reward": 1.0,
+        "decontamination": {
+          "clean": true,
+          "n": 13,
+          "overlap_count": 0,
+          "sample_overlaps": []
+        },
+        "repair_round": 0
+      }
+    },
+    {
+      "step_idx": 7,
+      "base_task_id": "rsi-shape-surrogate-trust-opt-v0",
+      "from_rev": "rsi-shape-surrogate-trust-opt-v0__r0",
+      "direction": "easier",
+      "accepted": true,
+      "to_rev": "rsi-shape-surrogate-trust-opt-v0__r1",
+      "edit_summary": "Pre-built 1/3 coupled module(s) (surrogate_opt/noise_filter.py), isolating bottleneck `surrogate_opt/quadratic_model.py, surrogate_opt/trust_step.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+      "gate_report": {
+        "accepted": true,
+        "errors": [],
+        "prompt_words": 137,
+        "nop_reward": 0.0,
+        "oracle_reward": 1.0,
+        "decontamination": {
+          "clean": true,
+          "n": 13,
+          "overlap_count": 0,
+          "sample_overlaps": []
+        },
+        "repair_round": 0
+      }
+    },
+    {
+      "step_idx": 8,
+      "base_task_id": "rsi-shape-budgeted-selfcheck-loop-v0",
+      "from_rev": "rsi-shape-budgeted-selfcheck-loop-v0__r1",
+      "direction": "easier",
+      "accepted": true,
+      "to_rev": "rsi-shape-budgeted-selfcheck-loop-v0__r2",
+      "edit_summary": "Pre-built 2/3 coupled module(s) (exp_loop/fidelity_rung.py, exp_loop/regression_guard.py), isolating bottleneck `exp_loop/commit_manager.py`; pre-built 1 helper hook(s) in `exp_loop/commit_manager.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+      "gate_report": {
+        "accepted": true,
+        "errors": [],
+        "prompt_words": 138,
         "nop_reward": 0.0,
         "oracle_reward": 1.0,
         "decontamination": {
@@ -1723,6 +2310,28 @@
         ],
         "scaffolded_functions": {},
         "edit_summary": "Pre-built 1/3 coupled module(s) (exp_loop/fidelity_rung.py), isolating bottleneck `exp_loop/regression_guard.py, exp_loop/commit_manager.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+        "pass_rate": "0/6",
+        "in_band": false,
+        "mean_reward": 0.0
+      },
+      {
+        "rev_id": "rsi-shape-budgeted-selfcheck-loop-v0__r2",
+        "rev_num": 2,
+        "direction": "easier",
+        "difficulty_tier": -2,
+        "active_editable_files": [
+          "exp_loop/commit_manager.py"
+        ],
+        "scaffolded_modules": [
+          "exp_loop/fidelity_rung.py",
+          "exp_loop/regression_guard.py"
+        ],
+        "scaffolded_functions": {
+          "exp_loop/commit_manager.py": [
+            "reserve_commit_budget"
+          ]
+        },
+        "edit_summary": "Pre-built 2/3 coupled module(s) (exp_loop/fidelity_rung.py, exp_loop/regression_guard.py), isolating bottleneck `exp_loop/commit_manager.py`; pre-built 1 helper hook(s) in `exp_loop/commit_manager.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
         "pass_rate": "untested",
         "in_band": false,
         "mean_reward": null
@@ -1798,9 +2407,27 @@
         "scaffolded_modules": [],
         "scaffolded_functions": {},
         "edit_summary": "Initial composite seed task",
-        "pass_rate": "1/6",
-        "in_band": true,
-        "mean_reward": 0.1667
+        "pass_rate": "0/6",
+        "in_band": false,
+        "mean_reward": 0.0
+      },
+      {
+        "rev_id": "rsi-shape-surrogate-trust-opt-v0__r1",
+        "rev_num": 1,
+        "direction": "easier",
+        "difficulty_tier": -1,
+        "active_editable_files": [
+          "surrogate_opt/quadratic_model.py",
+          "surrogate_opt/trust_step.py"
+        ],
+        "scaffolded_modules": [
+          "surrogate_opt/noise_filter.py"
+        ],
+        "scaffolded_functions": {},
+        "edit_summary": "Pre-built 1/3 coupled module(s) (surrogate_opt/noise_filter.py), isolating bottleneck `surrogate_opt/quadratic_model.py, surrogate_opt/trust_step.py`; added `proxy_overfit_generalization_gap` diagnostic focus",
+        "pass_rate": "untested",
+        "in_band": false,
+        "mean_reward": null
       }
     ],
     "rsi-shape-tiled-logsumexp-autograd-v0": [

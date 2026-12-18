@@ -20,6 +20,7 @@ Canonical Architecture (faithful to Figure 1 & Table 1 of the Hard-Task Foundry 
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import base64
 from collections import deque
@@ -30,6 +31,7 @@ import os
 from pathlib import Path
 import pwd
 import random
+import re
 import shutil
 import subprocess
 import sys
@@ -133,11 +135,11 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read lines from a file inside the workspace with line numbers.",
+            "description": "Read numbered lines from a file (or list files if given a directory) inside the workspace.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "File path relative to workspace root (or absolute inside workspace)."},
+                    "path": {"type": "string", "description": "File or directory path relative to workspace root."},
                     "start_line": {"type": "integer", "description": "1-indexed start line (default 1)."},
                     "end_line": {"type": "integer", "description": "1-indexed inclusive end line (default 240)."},
                 },
@@ -149,7 +151,7 @@ AGENT_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "write_file",
-            "description": "Create or overwrite a file inside the workspace.",
+            "description": "Create or overwrite an editable file inside the workspace (syntax-checked on `.py`).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -185,6 +187,92 @@ AGENT_TOOLS: list[dict[str, Any]] = [
                 "type": "object",
                 "properties": {
                     "summary": {"type": "string", "description": "Concise summary of your algorithm and self-check results."},
+                },
+                "required": ["summary"],
+            },
+        },
+    },
+]
+
+STRUCTURED_AGENT_SYSTEM_PROMPT = (
+    "You are an autonomous AI & ML research engineer working in an isolated offline container.\n"
+    "Workflow:\n"
+    "1. Use `read_file` / `search_code` to inspect `instruction.md` or `prompt.md` and the editable starter files in 2-3 turns.\n"
+    "2. Call `run_check` BEFORE and AFTER edits to measure baseline vs. candidate; every passing `run_check` after an edit automatically saves a `best_verified` snapshot.\n"
+    "3. Use `patch_file` for syntax-checked surgical edits, and `revert_edit` if an experiment regresses.\n"
+    "4. At least 2 turns before budget expires, call `submit` (pass `use_best_verified=true` if a late experiment broke your earlier verified candidate) — unsubmitted runs score 0."
+)
+
+STRUCTURED_AGENT_TOOLS: list[dict[str, Any]] = [
+    *AGENT_TOOLS[:2],
+    {
+        "type": "function",
+        "function": {
+            "name": "search_code",
+            "description": "Search workspace files for a regex or symbol pattern and return matching `file:line` snippets.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Regex or substring to search for."},
+                    "path": {"type": "string", "description": "Optional subdirectory or file relative to workspace root (default '.')."},
+                },
+                "required": ["pattern"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "patch_file",
+            "description": "Syntax-checked surgical string replacement in an editable workspace file (rejects Python SyntaxErrors before saving and shows nearby context on mismatch).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Editable file path relative to workspace root."},
+                    "old_str": {"type": "string", "description": "Exact existing string (must match once)."},
+                    "new_str": {"type": "string", "description": "Replacement text."},
+                },
+                "required": ["path", "old_str", "new_str"],
+            },
+        },
+    },
+    AGENT_TOOLS[2],
+    {
+        "type": "function",
+        "function": {
+            "name": "run_check",
+            "description": "Run the workspace's local validation script (`val.sh` / `selfcheck.py`) and automatically snapshot `best_verified` whenever validation exits 0 after an edit.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "args": {"type": "string", "description": "Optional extra CLI arguments for the validation script."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "revert_edit",
+            "description": "Roll back workspace files to `best_verified` (last passing `run_check` snapshot) or `starter`.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "enum": ["best_verified", "starter"], "description": "Snapshot to restore (default `best_verified`)."},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "submit",
+            "description": "Finalize and submit your workspace solution for sealed clean-room grading.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "summary": {"type": "string", "description": "Concise summary of your algorithm and `run_check` results."},
+                    "use_best_verified": {"type": "boolean", "description": "If true, restore the last passing `best_verified` snapshot before submitting."},
                 },
                 "required": ["summary"],
             },
@@ -406,14 +494,15 @@ async def _await_tinker_obj(x: Any) -> Any:
     return x
 
 
-def _openai_tools_to_renderer_specs() -> list[dict[str, Any]]:
+def _openai_tools_to_renderer_specs(tool_list: list[dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+    active = tool_list if tool_list is not None else STRUCTURED_AGENT_TOOLS
     return [
         {
             "name": t["function"]["name"],
             "description": t["function"]["description"],
             "parameters": t["function"]["parameters"],
         }
-        for t in AGENT_TOOLS
+        for t in active
     ]
 
 
@@ -518,6 +607,85 @@ def _resolve_root_path(ws_root: Path, raw_path: str, alias_root: str = "/workspa
     return cand
 
 
+def _snapshot_tree(ws_root: Path, snap_name: str) -> None:
+    snap_dir = ws_root / ".htf_snapshots" / snap_name
+    if snap_dir.exists():
+        shutil.rmtree(snap_dir)
+    snap_dir.mkdir(parents=True, exist_ok=True)
+    for fp in ws_root.rglob("*"):
+        if not fp.is_file() or fp.is_symlink():
+            continue
+        rel_parts = fp.relative_to(ws_root).parts
+        if any(p in (".htf_snapshots", "__pycache__", ".git", "selfcheck_results") for p in rel_parts):
+            continue
+        if fp.stat().st_size > 1_500_000:
+            continue
+        dst = snap_dir / fp.relative_to(ws_root)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fp, dst)
+
+
+def _restore_snapshot_tree(ws_root: Path, snap_name: str, drop_to_agent: bool) -> tuple[bool, int]:
+    snap_dir = ws_root / ".htf_snapshots" / snap_name
+    if not snap_dir.is_dir():
+        return False, 0
+    restored = 0
+    for fp in snap_dir.rglob("*"):
+        if not fp.is_file():
+            continue
+        dst = ws_root / fp.relative_to(snap_dir)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(fp, dst)
+        restored += 1
+    if drop_to_agent:
+        _grant_agent_ownership(ws_root)
+    return restored > 0, restored
+
+
+def _detect_local_check_command(ws_root: Path) -> str:
+    if (ws_root / "val.sh").is_file():
+        return "./val.sh"
+    if (ws_root / "validation" / "val.sh").is_file():
+        return "./validation/val.sh"
+    if (ws_root / "selfcheck.py").is_file():
+        return "python3 selfcheck.py"
+    if (ws_root / "check_kernel.py").is_file():
+        return "python3 check_kernel.py"
+    if (ws_root / "run_dev.py").is_file():
+        return "python3 run_dev.py"
+    return "./val.sh"
+
+
+def _validate_python_syntax_if_py(fp: Path, candidate_src: str) -> str | None:
+    if fp.suffix != ".py":
+        return None
+    try:
+        ast.parse(candidate_src, filename=str(fp.name))
+        return None
+    except SyntaxError as exc:
+        ln = exc.lineno or 1
+        src_lines = candidate_src.splitlines()
+        lo = max(1, ln - 2)
+        hi = min(len(src_lines), ln + 2)
+        ctx = "\n".join(f"{i:4d}: {src_lines[i-1]}" for i in range(lo, hi + 1))
+        return f"[syntax_error] Rejected edit to `{fp.name}` at line {ln}: {exc.msg}\n{ctx}"
+
+
+def _nearest_mismatch_context(src: str, old_s: str) -> str:
+    probes = [ln.strip() for ln in old_s.splitlines() if len(ln.strip()) >= 6]
+    if not probes:
+        return ""
+    anchor = max(probes, key=len)[:80]
+    lines = src.splitlines()
+    for idx, ln in enumerate(lines):
+        if anchor in ln or anchor[:24] in ln:
+            lo = max(1, idx + 1 - 6)
+            hi = min(len(lines), idx + 1 + 10)
+            body = "\n".join(f"{i:4d}: {lines[i-1]}" for i in range(lo, hi + 1))
+            return f"\nNearest matching lines ({lo}-{hi}):\n{body}"
+    return ""
+
+
 def execute_sandbox_tool(
     ws_root: Path,
     tool_name: str,
@@ -529,17 +697,73 @@ def execute_sandbox_tool(
     alias_root: str = "/workspace",
     extra_env: dict[str, str] | None = None,
     run_as_agent: bool = True,
+    allowed_editable: set[str] | None = None,
+    episode_state: dict[str, Any] | None = None,
+    bash_override_fn: Any = None,
 ) -> tuple[str, bool]:
-    """Execute one agent tool inside `ws_root` as unprivileged `agent` (`uid=1000`) with 50% & 85% nudges."""
+    """Execute one structured agent tool inside `ws_root` as unprivileged `agent` (`uid=1000`)."""
     submitted = False
     drop_to_agent = run_as_agent and _has_agent_user()
+    st = episode_state if episode_state is not None else {}
+
+    def _check_editable_guard(fp: Path) -> str | None:
+        if not allowed_editable:
+            return None
+        rel = str(fp.relative_to(ws_root))
+        if rel not in allowed_editable:
+            return f"[error] `{rel}` is read-only. Modify only allowed editable files: {sorted(allowed_editable)}"
+        return None
+
+    def _run_shell_cmd(cmd: str, t_out: int = 90) -> tuple[int, str]:
+        if bash_override_fn is not None:
+            return bash_override_fn(cmd, t_out)
+        if str(ws_root) != alias_root:
+            cmd = cmd.replace(alias_root, str(ws_root))
+        env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
+        for secret_key in ("TINKER_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "ANTHROPIC_API_KEY"):
+            env.pop(secret_key, None)
+        if drop_to_agent:
+            env["HOME"] = "/home/agent"
+            env["USER"] = AGENT_USER
+            env["LOGNAME"] = AGENT_USER
+        if extra_env:
+            env.update(extra_env)
+        run_kwargs: dict[str, Any] = {
+            "cwd": str(ws_root),
+            "env": env,
+            "capture_output": True,
+            "text": True,
+            "timeout": t_out,
+        }
+        if drop_to_agent:
+            run_kwargs["user"] = AGENT_UID
+            run_kwargs["group"] = AGENT_GID
+            run_kwargs["extra_groups"] = []
+        r = subprocess.run(["bash", "-lc", cmd], **run_kwargs)
+        combined = (r.stdout or "") + (("\n[stderr]\n" + r.stderr) if r.stderr else "")
+        if len(combined) > 4600:
+            combined = combined[:2400] + "\n...[truncated middle]...\n" + combined[-1800:]
+        return r.returncode, combined
+
     try:
         if tool_name == "submit":
-            out = f"SUBMITTED: {str(args.get('summary') or '')[:300]}"
+            restored_note = ""
+            if bool(args.get("use_best_verified", False)):
+                ok_r, cnt_r = _restore_snapshot_tree(ws_root, "best_verified", drop_to_agent)
+                if ok_r:
+                    restored_note = f" (restored {cnt_r} files from `best_verified` snapshot)"
+            out = f"SUBMITTED{restored_note}: {str(args.get('summary') or '')[:300]}"
             submitted = True
         elif tool_name == "read_file":
-            fp = _resolve_root_path(ws_root, str(args.get("path") or ""), alias_root=alias_root)
-            if not fp.is_file():
+            fp = _resolve_root_path(ws_root, str(args.get("path") or "."), alias_root=alias_root)
+            if fp.is_dir():
+                entries = sorted(
+                    str(p.relative_to(ws_root))
+                    for p in fp.rglob("*")
+                    if p.is_file() and ".htf_snapshots" not in p.parts and "__pycache__" not in p.parts
+                )[:80]
+                out = f"[Directory listing of {fp.relative_to(ws_root) if fp != ws_root else '.'}]\n" + "\n".join(entries)
+            elif not fp.is_file():
                 out = f"[error] File not found: {args.get('path')}"
             else:
                 lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -547,17 +771,50 @@ def execute_sandbox_tool(
                 e_ln = min(len(lines), int(args.get("end_line") or (s_ln + 239)))
                 body = "\n".join(f"{i:4d}: {lines[i-1]}" for i in range(s_ln, e_ln + 1))
                 out = f"[{fp.relative_to(ws_root)} lines {s_ln}-{e_ln} of {len(lines)}]\n{body}"
+        elif tool_name == "search_code":
+            pat_str = str(args.get("pattern") or "").strip()
+            sub_root = _resolve_root_path(ws_root, str(args.get("path") or "."), alias_root=alias_root)
+            try:
+                rx = re.compile(pat_str)
+            except re.error:
+                rx = re.compile(re.escape(pat_str))
+            targets = [sub_root] if sub_root.is_file() else sorted(sub_root.rglob("*"))
+            hits: list[str] = []
+            for p in targets:
+                if not p.is_file() or ".htf_snapshots" in p.parts or "__pycache__" in p.parts:
+                    continue
+                if p.suffix.lower() not in (".py", ".md", ".sh", ".cpp", ".h", ".cu", ".json", ".txt") or p.stat().st_size > 400_000:
+                    continue
+                for lno, ln in enumerate(p.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+                    if rx.search(ln):
+                        hits.append(f"{p.relative_to(ws_root)}:{lno}: {ln[:160]}")
+                        if len(hits) >= 35:
+                            break
+                if len(hits) >= 35:
+                    break
+            out = "\n".join(hits) if hits else f"No matches for `{pat_str}`."
         elif tool_name == "write_file":
             fp = _resolve_root_path(ws_root, str(args.get("path") or ""), alias_root=alias_root)
-            fp.parent.mkdir(parents=True, exist_ok=True)
+            guard_err = _check_editable_guard(fp)
             content = str(args.get("content") or "")
-            fp.write_text(content, encoding="utf-8")
-            if drop_to_agent:
-                _grant_agent_ownership(fp.parent)
-            out = f"Wrote {len(content)} bytes to {fp.relative_to(ws_root)}."
-        elif tool_name == "edit_file":
+            syn_err = None if guard_err else _validate_python_syntax_if_py(fp, content)
+            if guard_err:
+                out = guard_err
+            elif syn_err:
+                out = syn_err
+            else:
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(content, encoding="utf-8")
+                st["has_edited"] = True
+                if drop_to_agent:
+                    _grant_agent_ownership(fp.parent)
+                out = f"Wrote {len(content)} bytes to {fp.relative_to(ws_root)} (syntax OK)."
+        elif tool_name in ("patch_file", "edit_file"):
             fp = _resolve_root_path(ws_root, str(args.get("path") or ""), alias_root=alias_root)
-            if not fp.is_file():
+            guard_err = _check_editable_guard(fp)
+            if guard_err:
+                out = guard_err
+            elif not fp.is_file():
                 out = f"[error] File not found: {args.get('path')}"
             else:
                 src = fp.read_text(encoding="utf-8")
@@ -565,44 +822,52 @@ def execute_sandbox_tool(
                 new_s = str(args.get("new_str") or "")
                 cnt = src.count(old_s)
                 if cnt == 0:
-                    out = "[error] `old_str` not found in file."
+                    hint_ctx = _nearest_mismatch_context(src, old_s)
+                    out = f"[error] `old_str` not found in {fp.relative_to(ws_root)}.{hint_ctx}"
                 elif cnt > 1:
-                    out = f"[error] `old_str` matched {cnt} times; include more surrounding context."
+                    out = f"[error] `old_str` matched {cnt} times in {fp.relative_to(ws_root)}; include 2-3 surrounding lines."
                 else:
-                    fp.write_text(src.replace(old_s, new_s, 1), encoding="utf-8")
-                    if drop_to_agent:
-                        _grant_agent_ownership(fp)
-                    out = f"Edited {fp.relative_to(ws_root)} cleanly."
+                    patched = src.replace(old_s, new_s, 1)
+                    syn_err = _validate_python_syntax_if_py(fp, patched)
+                    if syn_err:
+                        out = syn_err
+                    else:
+                        fp.write_text(patched, encoding="utf-8")
+                        st["has_edited"] = True
+                        if drop_to_agent:
+                            _grant_agent_ownership(fp)
+                        out = f"Patched {fp.relative_to(ws_root)} cleanly (syntax OK)."
+        elif tool_name == "run_check":
+            base_cmd = _detect_local_check_command(ws_root)
+            extra_a = str(args.get("args") or "").strip()
+            full_cmd = f"{base_cmd} {extra_a}".strip()
+            rc, combined = _run_shell_cmd(full_cmd, t_out=120)
+            st["ran_check"] = True
+            snap_msg = ""
+            if rc == 0 and st.get("has_edited"):
+                _snapshot_tree(ws_root, "best_verified")
+                st["has_best_verified"] = True
+                snap_msg = "\n[Snapshot saved: `best_verified` updated — call `submit` now or `revert_edit` if a later tweak regresses]"
+            out = f"[run_check `{full_cmd}` exit_code={rc}]\n{combined}{snap_msg}"
+        elif tool_name == "revert_edit":
+            tgt = str(args.get("target") or "best_verified")
+            if tgt not in ("best_verified", "starter"):
+                tgt = "best_verified"
+            ok_r, cnt_r = _restore_snapshot_tree(ws_root, tgt, drop_to_agent)
+            if not ok_r and tgt == "best_verified":
+                ok_r, cnt_r = _restore_snapshot_tree(ws_root, "starter", drop_to_agent)
+                tgt = "starter"
+            out = f"Restored {cnt_r} files from `{tgt}` snapshot." if ok_r else "[error] No snapshot available."
         elif tool_name == "bash":
             cmd = str(args.get("command") or "")
-            if str(ws_root) != alias_root:
-                cmd = cmd.replace(alias_root, str(ws_root))
             t_out = max(10, min(150, int(args.get("timeout_sec") or 75)))
-            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "PYTHONUNBUFFERED": "1"}
-            for secret_key in ("TINKER_API_KEY", "HF_TOKEN", "HUGGING_FACE_HUB_TOKEN", "ANTHROPIC_API_KEY"):
-                env.pop(secret_key, None)
-            if drop_to_agent:
-                env["HOME"] = "/home/agent"
-                env["USER"] = AGENT_USER
-                env["LOGNAME"] = AGENT_USER
-            if extra_env:
-                env.update(extra_env)
-            run_kwargs: dict[str, Any] = {
-                "cwd": str(ws_root),
-                "env": env,
-                "capture_output": True,
-                "text": True,
-                "timeout": t_out,
-            }
-            if drop_to_agent:
-                run_kwargs["user"] = AGENT_UID
-                run_kwargs["group"] = AGENT_GID
-                run_kwargs["extra_groups"] = []
-            r = subprocess.run(["bash", "-lc", cmd], **run_kwargs)
-            combined = (r.stdout or "") + (("\n[stderr]\n" + r.stderr) if r.stderr else "")
-            if len(combined) > 4600:
-                combined = combined[:2400] + "\n...[truncated middle]...\n" + combined[-1800:]
-            out = f"[exit_code={r.returncode}]\n{combined}"
+            rc, combined = _run_shell_cmd(cmd, t_out=t_out)
+            snap_msg = ""
+            if rc == 0 and st.get("has_edited") and any(k in cmd for k in ("val.sh", "selfcheck.py", "check_kernel.py", "run_dev.py")):
+                _snapshot_tree(ws_root, "best_verified")
+                st["has_best_verified"] = True
+                snap_msg = "\n[Snapshot saved: `best_verified`]"
+            out = f"[exit_code={rc}]\n{combined}{snap_msg}"
         else:
             out = f"[error] Unknown tool `{tool_name}`."
     except subprocess.TimeoutExpired:
@@ -616,9 +881,10 @@ def execute_sandbox_tool(
     nudge = ""
     if not submitted:
         if rem_turns <= 3:
-            nudge = " | WRAP-UP DEADLINE: verify your best saved file runs without error and call `submit` NOW (unsubmitted runs score 0)!"
+            snap_hint = " (pass `use_best_verified=true` if your latest tweak broke an earlier passing check)" if st.get("has_best_verified") else ""
+            nudge = f" | WRAP-UP DEADLINE: call `submit` NOW{snap_hint} — unsubmitted runs score 0!"
         elif turn_idx == half_turn or turn_idx == half_turn + 1:
-            nudge = " | 50% BUDGET CHECKPOINT: ensure your core algorithmic improvement is implemented and self-checked so you leave time to submit!"
+            nudge = " | 50% BUDGET CHECKPOINT: run `run_check` to lock in a `best_verified` snapshot and leave turns to `submit`!"
     out += f"\n[Budget: Turn {turn_idx}/{max_turns} | {rem_turns} turns left | {rem_min:.1f}m tool-CPU left{nudge}]"
     return out, submitted
 
@@ -636,12 +902,18 @@ async def run_agent_episode(
     extra_env: dict[str, str] | None = None,
     record_tito: bool = False,
     run_as_agent: bool = True,
+    structured_tools: bool = True,
+    allowed_editable: set[str] | None = None,
+    bash_override_fn: Any = None,
 ) -> dict[str, Any]:
-    """Run one multi-turn agent rollout as `uid=1000` with over-long turn salvaging (ArtRL Appendix C)."""
+    """Run one multi-turn agent rollout as `uid=1000` with structured research tools & turn salvaging."""
+    _snapshot_tree(ws_root, "starter")
     if run_as_agent:
         _grant_agent_ownership(ws_root)
-    tool_specs = _openai_tools_to_renderer_specs()
-    conv: list[Any] = list(sampler.rend.create_conversation_prefix_with_tools(tool_specs, AGENT_SYSTEM_PROMPT))
+    active_tools = STRUCTURED_AGENT_TOOLS if structured_tools else AGENT_TOOLS
+    sys_prompt = STRUCTURED_AGENT_SYSTEM_PROMPT if structured_tools else AGENT_SYSTEM_PROMPT
+    tool_specs = _openai_tools_to_renderer_specs(active_tools)
+    conv: list[Any] = list(sampler.rend.create_conversation_prefix_with_tools(tool_specs, sys_prompt))
     conv.append({"role": "user", "content": user_prompt})
 
     trace_steps: list[dict[str, Any]] = []
@@ -649,6 +921,7 @@ async def run_agent_episode(
     submitted = False
     ran_check = False
     tool_cpu_sec = 0.0
+    ep_state: dict[str, Any] = {"has_edited": False, "has_best_verified": False, "ran_check": False}
 
     for turn in range(1, max_turns + 1):
         if tool_cpu_sec >= budget_sec:
@@ -678,9 +951,10 @@ async def run_agent_episode(
         # Salvage over-long or action-missing turns without terminating with 0 (ArtRL Appendix C)
         if not tcalls:
             rem = max_turns - turn
+            tool_names = "`read_file`, `search_code`, `patch_file`, `run_check`, `revert_edit`, `bash`, or `submit`" if structured_tools else "`bash`, `read_file`, `write_file`, `edit_file`, or `submit`"
             salvage = (
                 f"Your previous turn did not emit a tool call. Keep reasoning brief and emit one tool call "
-                f"(`bash`, `read_file`, `write_file`, `edit_file`, or `submit`). {rem} turns remaining."
+                f"({tool_names}). {rem} turns remaining."
             )
             conv.append({"role": "user", "content": salvage})
             continue
@@ -692,7 +966,9 @@ async def run_agent_episode(
                 targs = json.loads(fn.get("arguments") or "{}")
             except Exception:
                 targs = {}
-            if tname == "bash":
+            if tname == "run_check":
+                ran_check = True
+            elif tname == "bash":
                 cmd_s = str(targs.get("command") or "")
                 if any(k in cmd_s for k in ("val.sh", "selfcheck.py", "check_kernel.py", "run_dev.py")):
                     ran_check = True
@@ -708,6 +984,9 @@ async def run_agent_episode(
                 alias_root=alias_root,
                 extra_env=extra_env,
                 run_as_agent=run_as_agent,
+                allowed_editable=allowed_editable,
+                episode_state=ep_state,
+                bash_override_fn=bash_override_fn,
             )
             tool_cpu_sec += max(0.0, time.time() - t_t0)
             conv.append(
@@ -727,7 +1006,7 @@ async def run_agent_episode(
 
     return {
         "submitted": submitted,
-        "ran_check": ran_check,
+        "ran_check": ran_check or bool(ep_state.get("ran_check")),
         "turns_used": sum(1 for s in trace_steps if s["role"] == "assistant"),
         "tool_cpu_sec": round(tool_cpu_sec, 2),
         "trace_steps": trace_steps,
@@ -956,9 +1235,11 @@ def _grade_frontier_rsi_l4_submission(task_name: str, candidate_py: Path) -> dic
     import torch
 
     src_root = Path("/opt/benchmarks/frontier_rsi/gpu-kernels") / task_name
+    # Stage `/app/practice_cases.json` + `/opt/runtime` cleanly for this task so `practice_inputs` never hits FileNotFoundError!
+    _prepare_frontier_rsi_l4_workspace(task_name, Path("/app"))
     rt_dir = str(src_root / "environment" / "runtime")
-    if rt_dir not in sys.path:
-        sys.path.insert(0, rt_dir)
+    sys.path[:] = [p for p in sys.path if "/frontier_rsi/gpu-kernels/" not in p and p != "/opt/runtime"]
+    sys.path.insert(0, rt_dir)
     for mod_name in ("restricted", "kernel_ops", "practice_inputs", "practice_cases"):
         sys.modules.pop(mod_name, None)
     import kernel_ops  # type: ignore
@@ -1298,6 +1579,8 @@ def rollout_training_agent_cpu(
                         alias_root="/workspace",
                         record_tito=True,
                         run_as_agent=True,
+                        structured_tools=True,
+                        allowed_editable=set(active_editable_files),
                     ),
                     timeout=1250.0,
                 )
@@ -1618,90 +1901,40 @@ def rollout_frontier_rsi_agent_l4(
             f"### `/app/instruction.md`\n\n{inst_txt}\n\n"
             "Note: `/app/submission/candidate.py` is loaded through `/opt/runtime/restricted.py` (only pure numerical "
             "`torch`, `torch.nn.functional`, and `triton` / `triton.language` APIs are permitted; no OS/file/timer imports). "
-            "Run `./val.sh` (`python3 check_kernel.py`) to test forward + backward gradient NRMSE (<= 0.01) and latency, "
-            "optimize `/app/submission/candidate.py`, re-verify with `./val.sh`, and call `submit`."
+            "Use `run_check` (or `./val.sh`) to test forward + backward gradient NRMSE (<= 0.01) and latency, "
+            "optimize `/app/submission/candidate.py` with `patch_file`, re-verify with `run_check`, and call `submit`."
         )
-        tool_specs = _openai_tools_to_renderer_specs()
-        conv: list[Any] = list(ns.rend.create_conversation_prefix_with_tools(tool_specs, AGENT_SYSTEM_PROMPT))
-        conv.append({"role": "user", "content": user_msg})
-        trace_steps: list[dict[str, Any]] = []
-        submitted = False
-        ran_check = False
-        tool_sec = 0.0
         temp = 0.20 if seed == 0 else (0.45 + 0.12 * (seed % 2))
 
-        for turn in range(1, max_turns + 1):
-            if tool_sec >= budget_sec:
-                break
-            parsed_msg, oai_msg, _, s_ids, _ = await ns.sample_turn_tito(
-                conv=conv, temperature=temp, max_tokens=2816, effort=0.25
-            )
-            conv.append(parsed_msg)
-            tcalls = oai_msg.get("tool_calls") or []
-            trace_steps.append(
-                {
-                    "turn": turn,
-                    "role": "assistant",
-                    "out_tokens": len(s_ids),
-                    "tool_calls": tcalls,
-                }
-            )
-            if not tcalls:
-                conv.append(
-                    {
-                        "role": "user",
-                        "content": f"Emit one tool call (`bash`, `read_file`, `write_file`, `edit_file`, or `submit`). {max_turns - turn} turns remaining.",
-                    }
-                )
-                continue
-            for tc in tcalls:
-                fn = tc.get("function") or {}
-                tname = str(fn.get("name") or "")
-                try:
-                    targs = json.loads(fn.get("arguments") or "{}")
-                except Exception:
-                    targs = {}
-                t_t0 = time.time()
-                if tname == "bash":
-                    cmd_s = str(targs.get("command") or "")
-                    if any(k in cmd_s for k in ("val.sh", "check_kernel.py")):
-                        ran_check = True
-                    ws_b64 = _pack_dir_files_b64(ws, only_rel_paths=["submission/candidate.py", "check_kernel.py", "val.sh"])
-                    l4_res = await exec_frontier_rsi_l4_bash.remote.aio(
-                        task_name, ws_b64, cmd_s, int(targs.get("timeout_sec") or 75)
-                    )
-                    if l4_res.get("candidate_py"):
-                        (ws / "submission" / "candidate.py").write_text(l4_res["candidate_py"], encoding="utf-8")
-                        _grant_agent_ownership(ws / "submission" / "candidate.py")
-                    rem_turns = max(0, max_turns - turn)
-                    nudge = " | WRAP-UP DEADLINE: call `submit` NOW!" if rem_turns <= 3 else ""
-                    obs = f"{l4_res['output']}\n[Budget: Turn {turn}/{max_turns} | {rem_turns} turns left{nudge}]"
-                    is_sub = False
-                else:
-                    obs, is_sub = execute_sandbox_tool(
-                        ws_root=ws, tool_name=tname, args=targs, turn_idx=turn,
-                        max_turns=max_turns, used_tool_sec=tool_sec, budget_sec=budget_sec,
-                        alias_root="/app", run_as_agent=True,
-                    )
-                tool_sec += max(0.0, time.time() - t_t0)
-                conv.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": str(tc.get("id") or f"call_{turn}"),
-                        "name": tname,
-                        "content": obs,
-                    }
-                )
-                trace_steps.append({"turn": turn, "role": f"tool:{tname}", "obs_preview": obs[:320]})
-                if is_sub:
-                    submitted = True
-                    break
-            if submitted:
-                break
+        def _l4_bash_bridge(cmd_s: str, t_out: int) -> tuple[int, str]:
+            ws_b64 = _pack_dir_files_b64(ws, only_rel_paths=["submission/candidate.py", "check_kernel.py", "val.sh"])
+            l4_res = exec_frontier_rsi_l4_bash.remote(task_name, ws_b64, cmd_s, t_out)
+            if l4_res.get("candidate_py"):
+                (ws / "submission" / "candidate.py").write_text(l4_res["candidate_py"], encoding="utf-8")
+                _grant_agent_ownership(ws / "submission" / "candidate.py")
+            raw_out = str(l4_res.get("output") or "")
+            rc = 0 if raw_out.startswith("[exit_code=0]") else 1
+            return rc, raw_out
+
+        ep = await run_agent_episode(
+            sampler=ns,
+            ws_root=ws,
+            user_prompt=user_msg,
+            max_turns=max_turns,
+            budget_sec=budget_sec,
+            temperature=temp,
+            max_tokens=2816,
+            effort=0.25,
+            alias_root="/app",
+            run_as_agent=True,
+            structured_tools=True,
+            allowed_editable={"submission/candidate.py"},
+            bash_override_fn=_l4_bash_bridge,
+        )
 
         cand_code = ""
         cand_p = ws / "submission" / "candidate.py"
-        if submitted and cand_p.is_file():
+        if ep["submitted"] and cand_p.is_file():
             cand_code = cand_p.read_text(encoding="utf-8", errors="replace")
         return {
             "tag": tag,
@@ -1709,11 +1942,11 @@ def rollout_frontier_rsi_agent_l4(
             "benchmark": "frontier_rsi_l4",
             "task_name": task_name,
             "seed": seed,
-            "submitted": submitted,
-            "ran_check": ran_check,
-            "turns_used": sum(1 for s in trace_steps if s["role"] == "assistant"),
+            "submitted": ep["submitted"],
+            "ran_check": ep["ran_check"],
+            "turns_used": ep["turns_used"],
             "rollout_elapsed_sec": round(time.time() - t0, 2),
-            "trace_steps": trace_steps,
+            "trace_steps": ep["trace_steps"],
             "candidate_py": cand_code,
         }
 
@@ -1826,7 +2059,11 @@ def _launch_and_collect_full_benchmark_wave(
             cp = _cache_path("frontier_rsi_l4", t, s)
             if cp.is_file():
                 prev = json.loads(cp.read_text(encoding="utf-8"))
-                if prev.get("completed") and prev.get("isolated_uid1000"):
+                if (
+                    prev.get("completed")
+                    and prev.get("isolated_uid1000")
+                    and "FileNotFoundError" not in str(prev.get("score_detail") or "")
+                ):
                     results.append(prev)
                     continue
             gpu_rollout_args.append((model_id, tag, t, s, 14, 300.0))
@@ -1994,6 +2231,7 @@ def run_closed_loop_artrl_campaign(
     saved_checkpoints: dict[str, str] = {
         "base_inkling2_mini": FROZEN_BASE_SAMPLER_PATH,
         "fixed_task_rl": FIXED_GRPO_SAMPLER_PATH,
+        "artrl_round_2": "tinker://f1e496fb-4702-5ae2-ba3a-c0e9f82aa727:train:0/sampler_weights/htf-artrl-v3-r2",
     }
 
     async def _train_all_rounds() -> None:
@@ -2023,6 +2261,13 @@ def run_closed_loop_artrl_campaign(
             saved_checkpoints.update(r_doc.get("saved_checkpoints") or {})
             if (state_dir / "step_logs.json").is_file():
                 step_logs.extend(json.loads((state_dir / "step_logs.json").read_text(encoding="utf-8")))
+            # When advancing to Round 3 (Structured Action Space ablation), branch directly from Round 1's peak checkpoint
+            # (`htf-artrl-v3-r1` / `htf-artrl-v3-state-2`) while preserving all evolved `r1`/`r2` pool revisions!
+            if resumed_step == 6 and rounds >= 3 and "artrl_round_1" in saved_checkpoints:
+                cur_policy_path = saved_checkpoints["artrl_round_1"]
+                r1_prefix = cur_policy_path.split("/sampler_weights/")[0]
+                cur_state_path = f"{r1_prefix}/weights/htf-artrl-v3-state-2"
+                log(f"Branching Round 3 (Structured Research Action Space) from Round-1 peak checkpoint: {cur_policy_path}")
             # Re-queue any active `0/k` or `k/k` revision whose background rewrite was still in-flight when interrupted
             for b_id, r_id in list(pool.active_revisions.items()):
                 rec_m = memory.revisions.get(r_id)
@@ -2410,15 +2655,15 @@ def run_closed_loop_artrl_campaign(
                 if ppo_datums:
                     fb_fut = training.forward_backward(ppo_datums, loss_fn="ppo")
                     opt_fut = training.optim_step(tinker.types.AdamParams(learning_rate=cur_lr))
-                    await asyncio.wait_for(_await_tinker_obj(fb_fut), timeout=1800.0)
-                    await asyncio.wait_for(_await_tinker_obj(opt_fut), timeout=1800.0)
+                    await asyncio.wait_for(_await_tinker_obj(fb_fut), timeout=7200.0)
+                    await asyncio.wait_for(_await_tinker_obj(opt_fut), timeout=7200.0)
                     saved_step = await asyncio.wait_for(
                         _await_tinker_obj(training.save_weights_for_sampler(name=f"htf-artrl-v3-step-{global_step}")),
-                        timeout=1200.0,
+                        timeout=7200.0,
                     )
                     saved_state = await asyncio.wait_for(
                         _await_tinker_obj(training.save_state(name=f"htf-artrl-v3-state-{global_step}")),
-                        timeout=1200.0,
+                        timeout=7200.0,
                     )
                     cur_policy_path = str(saved_step.path)
                     cur_state_path = str(saved_state.path)
@@ -2473,11 +2718,27 @@ def run_closed_loop_artrl_campaign(
             else:
                 saved_rnd = await asyncio.wait_for(
                     _await_tinker_obj(training.save_weights_for_sampler(name=f"htf-artrl-v3-r{rnd}")),
-                    timeout=1200.0,
+                    timeout=7200.0,
                 )
                 rnd_path = str(saved_rnd.path)
                 cur_policy_path = rnd_path
                 saved_checkpoints[ckpt_tag] = rnd_path
+                resume_p.write_text(
+                    json.dumps(
+                        {
+                            "completed_step": global_step,
+                            "sampler_path": cur_policy_path,
+                            "state_path": cur_state_path,
+                            "active_revisions": dict(pool.active_revisions),
+                            "rewrite_events": list(pool.rewrite_events),
+                            "shape_weights": dict(shape_weights),
+                            "saved_checkpoints": dict(saved_checkpoints),
+                        },
+                        indent=2,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
             log(f"Saved Round {rnd} checkpoint -> {rnd_path}; launching blind 14-task RSI benchmark evaluation...")
 
             rnd_rollouts = await asyncio.to_thread(_launch_and_collect_full_benchmark_wave, rnd_path, ckpt_tag, eval_cache_dir, k_eval)

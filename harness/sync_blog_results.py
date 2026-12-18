@@ -700,9 +700,10 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
             ("fixed_task_rl", "**Fixed-Task `RL`**", "Static seed pool"),
             ("artrl_round_1", "**`ArtRL-HTF` Round 1**", "Online scaffolded pool"),
             ("artrl_round_2", "**`ArtRL-HTF` Round 2**", "Online evolved pool"),
+            ("artrl_round_3", "**`ArtRL-HTF` + Structured Tools**", "Online pool + 7 tools"),
         ]
         t5_lines = [
-            "| Model | Training Tasks | `RSI-Exam` Mean | `CUDA Kernels` Solved | `RSI-Bench` Mean | `Foundry-6` Solved | Overall Solved | Submit Rate |",
+            "| Model | Setup | `RSI-Exam` | `CUDA Kernels` | `RSI-Bench` | `Foundry-6` | Mean Score | Submit Rate |",
             "|---|---|---:|---:|---:|---:|---:|---:|",
         ]
         for m_key, m_lbl, train_desc in row_specs:
@@ -716,12 +717,11 @@ def build_live_tables_and_widget() -> tuple[dict[str, str], str]:
             scale_m = suites.get("scale_rsi", {}).get("mean_score_pct", 0.0)
             htf6_s = suites.get("htf_heldout6", {}).get("tasks_solved_pass_at_k", 0)
             htf6_n = suites.get("htf_heldout6", {}).get("num_tasks", 6)
-            tot_s = m.get("total_tasks_solved_pass_at_k", 0)
-            tot_n = m.get("total_tasks", 14)
+            mean_all = m.get("overall_mean_score_pct", 0.0)
             sub_r = m.get("submit_rate_pct", 0.0)
             t5_lines.append(
                 f"| {m_lbl} | {train_desc} | `{rsi_exam_m:.1f}%` | `{cuda_s}/{cuda_n}` | "
-                f"`{scale_m:.1f}%` | `{htf6_s}/{htf6_n}` | `{tot_s}/{tot_n}` | `{sub_r:.1f}%` |"
+                f"`{scale_m:.1f}%` | `{htf6_s}/{htf6_n}` | `{mean_all:.1f}%` | `{sub_r:.1f}%` |"
             )
         t5_lines.append("")
         t5_lines.append(": **Table 5.** Closed-loop RL hillclimbing across four sealed executable RSI benchmark suites.")
